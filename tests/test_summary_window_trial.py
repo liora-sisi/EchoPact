@@ -146,9 +146,106 @@ def test_related_reviewed_summary_keeps_uncited_original_searchable(pilot):
     assert page["content"] == original
 
 
+def test_room_preparation_funding_and_resume_bill_each_frozen_request_once(pilot, monkeypatch):
+    from decimal import Decimal
+    from shutil import copyfile
+    from scripts import summary_room_trial as room
+
+    gateway, pilot_dir, scope = pilot
+    directory = pilot_dir.parent / 'rooms' / 'fiction'
+    for i in range(5, 13):
+        add_row(pilot_dir.parent / 'source #.sqlite3', i, f'画画计划第{i}条。')
+    plan = room.prepare(gateway, directory, scope['source'], scope['room'])
+    assert [job['count'] for job in plan['jobs']] == [8, 2]
+    assert plan['records'] == 10
+    approved = trial.fingerprint(plan)
+    parent = pilot_dir.parent / 'parent-budget.json'
+    previous = dict(schema='echo-summary-budget-v1', provider='deepseek', limit_usd='0.05',
+                    prior_reserved_usd='0.04', reservations=[])
+    parent.write_text(json.dumps(previous), encoding='utf-8')
+    limits = dict(cumulative_limit=Decimal('1'), room_limit=Decimal('0.1'))
+    with pytest.raises(SummaryError, match='wrong_frozen'):
+        room.fund(directory, 'wrong-room', parent, **limits)
+    with pytest.raises(SummaryError, match='not_funded'):
+        room.run(gateway, directory, approved)
+    room.fund(directory, approved, parent, **limits)
+    room.fund(directory, approved, parent, **limits)
+    duplicate = directory.with_name('same-room-elsewhere')
+    assert room.prepare(gateway, duplicate, scope['source'], scope['room']) == plan
+    child = directory / 'room-budget.json'
+    copyfile(child, duplicate / child.name)
+    with pytest.raises(SummaryError, match='belongs_to_another_cabinet'):
+        room.fund(duplicate, approved, parent, **limits)
+    with pytest.raises(SummaryError, match='belongs_to_another_cabinet'):
+        room.run(gateway, duplicate, approved)
+    assert len(trial._read(parent)['reservations']) == 1
+    assert trial._read(next(directory.glob('prior-budget-*.json'))) == previous
+
+    calls = []
+    class FrozenDay(date):
+        @classmethod
+        def today(cls):
+            return cls(2026, 12, 1)
+    monkeypatch.setattr(cli, 'date', FrozenDay)
+    def respond(endpoint, payload=None):
+        if payload is None:
+            return {'data': [{'id': room.MODEL}]}
+        calls.append(payload)
+        return {'model': room.MODEL, 'choices': [{'finish_reason': 'stop', 'message': {
+            'content': json.dumps(draft(None))}}]}
+    def writer(*args, **kwargs):
+        client = type('Client', (), {'request': staticmethod(respond)})()
+        return cli.write_model(*args, **kwargs, client_factory=lambda *_: client, key_reader=lambda *a, **k: 'fake')
+    original_ledger = child.read_bytes()
+    wrong_request = trial._read(child)
+    wrong_request['requests'][plan['jobs'][0]['window']] = 'some-other-payload'
+    child.write_text(json.dumps(wrong_request), encoding='utf-8')
+    with pytest.raises(SummaryError, match='request_outside_funded_room'):
+        room.run(gateway, directory, approved, limit=1, writer=writer)
+    assert calls == [] and trial._read(child)['reservations'] == []
+    child.write_bytes(original_ledger)
+    assert room.run(gateway, directory, approved, limit=1, writer=writer)['windows']['pending'] == 1
+    last = room.run(gateway, directory, approved, writer=writer)
+    assert 'pending' not in last['windows'] and sum(last['records'].values()) == 10
+    assert room.run(gateway, directory, approved, writer=writer) == last
+    assert len(calls) == len(trial._read(directory / 'room-budget.json')['reservations']) == 2
+    assert all('review.json' not in {p.name for p in room.window_dir(directory, j['start']).iterdir()} for j in plan['jobs'])
+    audit = room.audit_room(gateway, directory, plan)
+    assert sum(audit['windows'].values()) == 2 and audit['exact_cited_spans'] > 0
+    assert audit['uncited_records_by_phase']['final_answer'] == 6
+    assert room.audit_room(gateway, directory, plan) == audit
+
+
+def test_room_directory_serves_only_reviewed_windows_with_current_source_access(pilot):
+    from scripts import summary_room_trial as room
+
+    gateway, pilot_dir, scope = pilot
+    directory = pilot_dir.parent / 'rooms' / 'fiction'
+    plan = room.prepare(gateway, directory, scope['source'], scope['room'])
+    start = plan['jobs'][0]['start']
+    case = room.window_dir(directory, start)
+    window = trial.current(gateway, case)
+    receipt = trial.submit(case, window[0], window=trial.fingerprint(window[0]),
+                           provider='human', model='fixture', answer=draft())
+    assert room.reviewed_directory(gateway, directory, plan)['windows'] == []
+    trial.record_review(case, window, answer_hash=receipt['first_answer'], passed=True, note='fixture')
+    result = room.reviewed_directory(gateway, directory, plan)
+    assert result['windows'] == [{'start': start, 'trial': case.name, 'edition': 'first_answer',
+                                  'events': [{'id': 'e1', 'topic': '画画的安排'}]}]
+    assert result['next_after'] is None and result['original_recall_available']
+    assert room.reviewed_directory(gateway, directory, plan, after=start)['windows'] == []
+    other = ReadonlyGateway(gateway.db_path, 'agt-peer')
+    with pytest.raises(SummaryError, match='invalid_room_directory'):
+        room.reviewed_directory(other, directory, plan)
+    set_owner('fiction-4', 'agt-peer', actor='test', db_path=gateway.db_path)
+    assert room.reviewed_directory(gateway, directory, plan)['windows'] == []
+
+
 @pytest.mark.parametrize(("phase", "role", "text", "required"), [
     ("reasoning_recap", "assistant", "已思考 3s", False),
     ("reasoning_recap", "assistant", "Thought for 12 seconds", False),
+    ("reasoning_recap", "assistant", "思考了 1m 03s", False),
+    ("reasoning_recap", "assistant", "思考了 1m 03s。明天记得画画。", True),
     ("reasoning_recap", "assistant", "已思考 3s。后来把预约取消了。", True),
     ("final_answer", "assistant", "已思考 3s", True),
     ("reasoning_recap", "user", "已思考 3s", True),

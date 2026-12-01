@@ -1,0 +1,365 @@
+"""Freeze and run a bounded, single-branch DeepSeek summary pilot in the private trial cabinet."""
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import closing
+from decimal import Decimal
+from itertools import islice
+import json
+from pathlib import Path
+import re
+import threading
+
+from backend.mcp.readonly_server import ReadonlyGateway
+from backend.memory import summary_window_trial as trial
+from backend.memory.caretaker_summary import SummaryError
+from backend.memory.records_v1 import _connect_readonly
+from backend.memory.summary_trial_budget import BudgetLedger
+from scripts import summary_window_trial as single
+
+
+PROVIDER = 'deepseek'
+MODEL = single.transport.PROVIDERS[PROVIDER]['model']
+LEDGER_NAME = 'deepseek-summary-budget-20261125.json'
+
+
+def window_dir(directory, start):
+    # Each window remains directly readable/reviewable via the existing single-window CLI.
+    return directory.parent.parent / 'real-summary-windows' / f'{directory.name}-p{start}'
+
+
+def prepare(gateway, directory, source, room):
+    with closing(_connect_readonly(gateway.db_path)) as conn:
+        rows = conn.execute('''SELECT b.branch_id,b.position,length(r.content) AS chars
+            FROM records_v1 r LEFT JOIN records_v1_branch_memberships b ON b.record_rowid=r.id
+            WHERE r.conversation_id=? AND r.source_kind=? ORDER BY b.position,r.id''', (room, source)).fetchall()
+    if not rows or rows[0]['position'] is None or len({r['branch_id'] for r in rows}) != 1:
+        raise SummaryError('single_complete_room_branch_required')
+    branch, first = rows[0]['branch_id'], rows[0]['position']
+    if any(r['position'] != first + i for i, r in enumerate(rows)):
+        raise SummaryError('room_positions_not_contiguous')
+    jobs, branch_hash, offset = [], None, 0
+    while offset < len(rows):
+        count = chars = 0
+        for row in rows[offset:offset+8]:
+            if chars + row['chars'] > trial.MAX_SOURCE_CHARS:
+                break
+            count += 1
+            chars += row['chars']
+        if not count:
+            raise SummaryError('whole_record_exceeds_window_limit')
+        start = first + offset
+        selector = dict(source=source, room=room, branch=branch, start=start, count=count)
+        manifest, _, prepared = trial.load_window(gateway, selector)
+        if branch_hash is not None and manifest['branch_sha256'] != branch_hash:
+            raise SummaryError('room_changed_during_preparation')
+        branch_hash = manifest['branch_sha256']
+        payload = single._request(prepared, PROVIDER, MODEL)
+        upper = single.reservation_usd(payload, PROVIDER)
+        if upper > Decimal('0.02'):
+            raise SummaryError('whole_window_exceeds_per_call_reservation')
+        case_dir = window_dir(directory, start)
+        case_dir.mkdir(parents=True, exist_ok=True)
+        path = case_dir / 'window.json'
+        if not trial._publish(path, manifest) and trial._read(path) != manifest:
+            raise SummaryError('saved_window_differs_from_room')
+        jobs.append(dict(start=start, count=count, chars=chars, window=trial.fingerprint(manifest),
+                         request=trial.fingerprint(payload), reserved_usd=str(upper)))
+        offset += count
+    plan = dict(schema='echo-room-summary-trial-v1', provider=PROVIDER, model=MODEL, room=room,
+                source=source, branch=branch, branch_sha256=branch_hash, principal=gateway.agent_id,
+                records=len(rows), chars=sum(r['chars'] for r in rows), jobs=jobs,
+                reserved_usd=str(sum(Decimal(j['reserved_usd']) for j in jobs)))
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / 'room-plan.json'
+    if not trial._publish(path, plan) and trial._read(path) != plan:
+        raise SummaryError('room_plan_changed_use_another_trial')
+    return plan
+
+
+def load_plan(directory, approved):
+    plan = trial._read(directory / 'room-plan.json')
+    if plan.get('model') != MODEL or plan.get('provider') != PROVIDER or trial.fingerprint(plan) != approved:
+        raise SummaryError('wrong_frozen_room_plan')
+    return plan
+
+
+def allocation_binding(directory, approved):
+    # Kept outside the room so a copied trial folder cannot spend the same allocation twice.
+    path = directory.parent / f'allocation-{approved}.json'
+    return path, {'plan': approved, 'cabinet': 'room-cabinet:' + trial.fingerprint(str(directory.resolve()))}
+
+
+def fund(directory, approved, parent_path, *, cumulative_limit, room_limit):
+    plan = load_plan(directory, approved)
+    amount = Decimal(plan['reserved_usd'])
+    if not (Decimal(0) < amount <= room_limit <= cumulative_limit <= Decimal(20)):
+        raise SummaryError('room_exceeds_authorized_limit')
+    child = directory / 'room-budget.json'
+    allocation = 'room-allocation:' + approved
+    binding_path, binding = allocation_binding(directory, approved)
+    cabinet_id = binding['cabinet']
+    requests = {j['window']: j['request'] for j in plan['jobs']}
+    with BudgetLedger(parent_path, maximum_limit=Decimal(20)) as parent:
+        if parent.data.get('provider') != PROVIDER:
+            raise SummaryError('wrong_parent_budget_provider')
+        if binding_path.exists() and trial._read(binding_path) != binding:
+            raise SummaryError('room_allocation_belongs_to_another_cabinet')
+        prior = [r for r in parent.data['reservations'] if r['run_id'] == allocation]
+        if prior:
+            if len(prior) != 1 or Decimal(prior[0]['reserved_usd']) != amount:
+                raise SummaryError('room_allocation_mismatch')
+            # The first local pilot already has its funded child account in place.
+            legacy = prior[0]['case_id'] == 'whole-room-allocation' and child.is_file()
+            if prior[0]['case_id'] != cabinet_id and not legacy:
+                raise SummaryError('room_allocation_belongs_to_another_cabinet')
+        else:
+            if child.exists() or parent.limit > cumulative_limit or parent.total + amount > cumulative_limit:
+                raise SummaryError('parent_budget_cannot_fund_room')
+            backup = directory / ('prior-budget-' + trial.fingerprint(parent.data) + '.json')
+            trial._publish(backup, parent.data)
+            # Raising the ceiling and reserving the whole room are one atomic parent-ledger write.
+            parent.data['limit_usd'] = str(cumulative_limit)
+            parent.reserve(amount=amount, run_id=allocation, model=MODEL, case_id=cabinet_id)
+        if not child.exists():
+            if any((window_dir(directory, j['start']) / 'model-attempt.json').exists() for j in plan['jobs']):
+                raise SummaryError('missing_used_room_ledger')
+            trial._publish(child, dict(schema='echo-summary-budget-v1', provider=PROVIDER, room_plan=approved,
+                requests=requests, limit_usd=str(amount), prior_reserved_usd='0', reservations=[]))
+        with BudgetLedger(child, maximum_limit=Decimal(20)) as ledger:
+            if (ledger.data.get('room_plan') != approved or ledger.data.get('requests') != requests
+                    or ledger.limit != amount or ledger.data.get('provider') != PROVIDER):
+                raise SummaryError('room_budget_binding_mismatch')
+        if not trial._publish(binding_path, binding) and trial._read(binding_path) != binding:
+            raise SummaryError('room_allocation_belongs_to_another_cabinet')
+        ceiling = parent.limit
+    return {'room_reserved_usd': str(amount), 'cumulative_ceiling_usd': str(ceiling)}
+
+
+def report(directory, plan):
+    counts = Counter()
+    records = Counter()
+    usage = Counter()
+    for job in plan['jobs']:
+        case_dir = window_dir(directory, job['start'])
+        result = case_dir / 'room-result.json'
+        if result.is_file():
+            saved = trial._read(result)
+            if saved['window'] != job['window']:
+                raise SummaryError('room_result_mismatch')
+            state = saved['state']
+            usage.update(saved.get('usage', {}))
+        else:
+            state = 'attempt_recorded' if (case_dir / 'model-attempt.json').exists() else 'pending'
+        counts[state] += 1
+        records[state] += job['count']
+    return {'windows': dict(counts), 'records': dict(records), 'usage': dict(usage)}
+
+
+def audit_room(gateway, directory, plan):
+    """Replay first drafts against current originals; keep omissions distinct from fact errors."""
+    groups, missing_phases, issues = Counter(), Counter(), Counter()
+    source_reviews = Counter()
+    details, cited_spans, source_records, source_chars = [], 0, 0, 0
+    for job in plan['jobs']:
+        case_dir = window_dir(directory, job['start'])
+        row = dict(start=job['start'], window=job['window'])
+        window = trial.current(gateway, case_dir)
+        if trial.fingerprint(window[0]) != job['window']:
+            raise SummaryError('room_window_no_longer_matches')
+        source_records += len(window[1])
+        source_chars += window[0]['source_chars']
+        if not (case_dir / 'first-answer.json').is_file():
+            row['state'] = 'no_parseable_first_draft'
+        else:
+            try:
+                receipt, audit, _, diagnostics, eligible = trial.inspect_answer(case_dir, window)
+            except SummaryError as exc:
+                row.update(state='invalid_draft', reason=str(exc))
+                issues[str(exc)] += 1
+            else:
+                sources = {r['record_id']: r for r in window[1]}
+                unused = set(audit['review']['uncited_spans'])
+                for sid, span in window[2]['catalog'].items():
+                    if sid not in unused:
+                        text = sources[span['record_id']]['content']
+                        if text[span['start']:span['end']] != span['quote']:
+                            raise SummaryError('cited_span_no_longer_exact')
+                        cited_spans += 1
+                missing = diagnostics['uncited_records']
+                phases = [sources[rid]['phase'] or sources[rid]['role'] for rid in missing]
+                missing_phases.update(phases)
+                codes = [item.get('code', name) if isinstance(item, dict) else name
+                         for name, values in diagnostics.items() if name != 'uncited_records' for item in values]
+                issues.update(codes)
+                if eligible:
+                    state = 'ready_for_source_review'
+                elif codes or audit['draft']['status'] != 'ok':
+                    state = 'requires_fact_or_structure_review'
+                elif set(phases) <= {'thoughts', 'commentary', 'reasoning_recap'}:
+                    state = 'only_uncited_process'
+                else:
+                    state = 'uncited_dialogue'
+                links = window[0]['links']
+                row.update(state=state, first_answer=trial.fingerprint(receipt), issues=codes,
+                           uncited_originals=[{'record_id': links[rid]['record_id'],
+                               'expected_content_sha256': links[rid]['sha256'], 'role': links[rid]['role'],
+                               'phase': links[rid]['phase']} for rid in missing])
+                review = case_dir / 'review.json'
+                if review.is_file():
+                    verdict = trial._read(review)
+                    if verdict['answer'] == row['first_answer']:
+                        source_reviews['first_pass' if verdict['passed'] else 'first_fail'] += 1
+                if (case_dir / 'revision-review.json').is_file():
+                    if trial.read_trial(case_dir, window).get('reviewed_for_window'):
+                        source_reviews['reviewed_local_revision'] += 1
+        groups[row['state']] += 1
+        details.append(row)
+    if (source_records, source_chars) != (plan['records'], plan['chars']):
+        raise SummaryError('room_window_totals_changed')
+    totals = dict(windows=dict(groups), source_records=source_records, source_chars=source_chars,
+                  uncited_records_by_phase=dict(missing_phases),
+                  diagnostic_counts=dict(issues), exact_cited_spans=cited_spans, source_reviews=dict(source_reviews))
+    saved = dict(schema='echo-room-summary-source-audit-v1', plan=trial.fingerprint(plan), totals=totals,
+                 first_drafts=details, semantic_approval_granted=False)
+    path = directory / ('audit-' + trial.fingerprint(saved) + '.json')
+    trial._publish(path, saved)
+    return {**totals, 'file': path.name}
+
+
+def reviewed_directory(gateway, directory, plan, *, after=-1, limit=8):
+    if gateway.agent_id != plan['principal'] or not 1 <= limit <= 20:
+        raise SummaryError('invalid_room_directory_request')
+    pages = []
+    for job in plan['jobs']:
+        case_dir = window_dir(directory, job['start'])
+        if job['start'] <= after or not any((case_dir / f).is_file() for f in ('review.json', 'revision-review.json')):
+            continue
+        try:
+            window = trial.current(gateway, case_dir)
+        except SummaryError as exc:
+            if str(exc) in ('original_window_unavailable', 'window_changed_use_original_recall'):
+                continue
+            raise
+        if trial.fingerprint(window[0]) != job['window']:
+            raise SummaryError('room_window_no_longer_matches')
+        card = trial.read_trial(case_dir, window)
+        if card.get('reviewed_for_window'):
+            if len(pages) == limit:
+                return {'windows': pages, 'next_after': pages[-1]['start'], 'original_recall_available': True}
+            pages.append({'start': job['start'], 'trial': case_dir.name, 'edition': card['edition'], 'events': card['events']})
+    return {'windows': pages, 'next_after': None, 'original_recall_available': True}
+
+
+def run(gateway, directory, approved, *, limit=None, workers=3, writer=single.write_model, progress=None):
+    plan = load_plan(directory, approved)
+    if plan['principal'] != gateway.agent_id or workers not in range(1, 5) or (limit is not None and limit < 1):
+        raise SummaryError('invalid_room_run')
+    ledger_path = directory / 'room-budget.json'
+    if not ledger_path.is_file():
+        raise SummaryError('room_budget_not_funded')
+    binding_path, binding = allocation_binding(directory, approved)
+    if not binding_path.is_file() or trial._read(binding_path) != binding:
+        raise SummaryError('room_allocation_belongs_to_another_cabinet')
+    lock = threading.Lock()
+
+    def write(job):
+        case_dir = window_dir(directory, job['start'])
+        window = trial.current(gateway, case_dir)
+        if trial.fingerprint(window[0]) != job['window']:
+            raise SummaryError('room_window_no_longer_matches')
+        try:
+            receipt = writer(case_dir, window, job['window'], PROVIDER, ledger_path=ledger_path,
+                             room_plan=approved, reservation_lock=lock)
+            check = receipt['first_answer_check']
+            state = 'needs_source_review' if check == 'needs_source_review' else 'requires_repair'
+            result = dict(window=job['window'], state=state, check=check, usage=receipt['usage'])
+        except SummaryError as exc:
+            # A terminal model reply may be truncated or invalid; keep its first version and usage.
+            final = case_dir / 'deepseek-final.json'
+            if final.is_file() and str(exc) in ('first_response_incomplete_use_original_recall',
+                    'first_response_invalid_use_original_recall', 'unsafe_or_oversize_answer'):
+                result = dict(window=job['window'], state='requires_repair', reason=str(exc),
+                              usage=trial._read(final)['final']['usage'])
+            elif (case_dir / 'deepseek-error.json').is_file() and not final.exists():
+                # Delivery may have happened; keep the receipt and never resend this window.
+                trial._publish(case_dir / 'room-result.json', dict(window=job['window'],
+                               state='attempt_without_answer', reason=str(exc)))
+                if str(exc) in ('deepseek_network_failure_no_retry', 'provider_invalid_json'):
+                    return
+                raise
+            elif str(exc) == 'previous_attempt_preserved_no_automatic_retry' and not final.exists():
+                # An interrupted call (or another runner still waiting) must not block other windows.
+                return
+            else:
+                raise
+        trial._publish(case_dir / 'room-result.json', result)
+
+    jobs = [j for j in plan['jobs'] if not (window_dir(directory, j['start']) / 'room-result.json').is_file()]
+    if limit is not None:
+        jobs = jobs[:limit]
+    queued = iter(jobs)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        active = {pool.submit(write, job) for job in islice(queued, workers)}
+        completed = 0
+        while active:
+            done, active = wait(active, return_when=FIRST_COMPLETED)
+            for task in done:
+                task.result()
+            if progress and (completed == 0 or (completed + len(done)) // 24 > completed // 24):
+                progress(report(directory, plan))
+            completed += len(done)
+            active.update(pool.submit(write, job) for job in islice(queued, len(done)))
+    return report(directory, plan)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--trial', required=True)
+    actions = parser.add_subparsers(dest='action', required=True)
+    prepare_cmd = actions.add_parser('prepare')
+    prepare_cmd.add_argument('--source', choices=sorted(trial.SOURCE_KINDS), required=True)
+    prepare_cmd.add_argument('--room', required=True)
+    approve = actions.add_parser('fund')
+    approve.add_argument('--plan', required=True)
+    approve.add_argument('--cumulative-limit', type=Decimal, required=True)
+    approve.add_argument('--room-limit', type=Decimal, required=True)
+    execute = actions.add_parser('run')
+    execute.add_argument('--plan', required=True)
+    execute.add_argument('--limit', type=int)
+    execute.add_argument('--workers', type=int, default=3)
+    actions.add_parser('status')
+    actions.add_parser('audit')
+    read = actions.add_parser('read')
+    read.add_argument('--after', type=int, default=-1)
+    args = parser.parse_args()
+    if not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,45}', args.trial):
+        parser.error('invalid trial name')
+    directory = single.transport.protected(single.PRIVATE_ROOT / 'real-summary-rooms' / args.trial)
+    if args.action == 'prepare':
+        plan = prepare(ReadonlyGateway.from_environment(), directory, args.source, args.room)
+        result = {k: plan[k] for k in ('records', 'chars', 'reserved_usd')}
+        result.update(plan=trial.fingerprint(plan), windows=len(plan['jobs']))
+    elif args.action == 'fund':
+        result = fund(directory, args.plan, single.PRIVATE_ROOT / LEDGER_NAME,
+                      cumulative_limit=args.cumulative_limit, room_limit=args.room_limit)
+    elif args.action == 'run':
+        result = run(ReadonlyGateway.from_environment(), directory, args.plan, limit=args.limit,
+                     workers=args.workers, progress=lambda row: print(json.dumps(row), flush=True))
+    elif args.action == 'audit':
+        result = audit_room(ReadonlyGateway.from_environment(), directory, trial._read(directory / 'room-plan.json'))
+    elif args.action == 'read':
+        result = reviewed_directory(ReadonlyGateway.from_environment(), directory,
+                                    trial._read(directory / 'room-plan.json'), after=args.after)
+    else:
+        result = report(directory, trial._read(directory / 'room-plan.json'))
+    print(json.dumps(result))
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except SummaryError as error:
+        raise SystemExit(str(error)) from None

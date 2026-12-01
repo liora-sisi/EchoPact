@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 from datetime import date
 from decimal import Decimal
 import json
@@ -35,14 +36,24 @@ def _request(prepared, provider, model):
             "thinking": {"type": "disabled"}, "response_format": {"type": "json_object"}}
 
 
+def reservation_usd(payload, provider):
+    rates = {"openai": (Decimal(8), Decimal(40)), "deepseek": (Decimal("0.30"), Decimal("1.20"))}
+    input_rate, output_rate = rates[provider]
+    input_bound = len(json.dumps(payload).encode()) + 2048
+    output_limit = payload["max_output_tokens"] if provider == "openai" else payload["max_tokens"]
+    return (input_bound * input_rate + output_limit * output_rate) / 1_000_000
+
+
 def write_model(directory, window, authorized_window, provider, *, client_factory=transport.Client,
-                key_reader=transport.read_dpapi_key, ledger_path=None):
+                key_reader=transport.read_dpapi_key, ledger_path=None, room_plan=None, reservation_lock=None):
     manifest, _, prepared = window
     stamp = fingerprint(manifest)
     if stamp != authorized_window:
         raise SummaryError("this_exact_window_needs_authorization")
     if provider not in {"openai", "deepseek"}:
         raise SummaryError("unsupported_trial_provider")
+    if room_plan is not None and (provider != "deepseek" or ledger_path is None):
+        raise SummaryError("wrong_room_trial_provider_or_ledger")
     model = transport.PROVIDERS[provider]["model"]
     run_id = manifest["edition"] + ":" + model + ":" + stamp
     final_path = directory / f"{provider}-final.json"
@@ -67,23 +78,30 @@ def write_model(directory, window, authorized_window, provider, *, client_factor
         payload = _request(prepared, provider, model)
         # The transport serializes unescaped UTF-8. Using the larger escaped form
         # also bounds the string escaping and a small amount of request framing.
-        input_bound = len(json.dumps(payload).encode()) + 2048
         if provider == "openai":
-            input_ceiling, output_ceiling = Decimal(8), Decimal(40)
             max_call, ledger_limit = Decimal("0.30"), Decimal("20")
             key_name, ledger_name = "openai-caretaker-key.dpapi", "openai-budget-20261110.json"
         else:
             # Peak, cache miss. https://api-docs.deepseek.com/quick_start/pricing
-            input_ceiling, output_ceiling = Decimal("0.30"), Decimal("1.20")
-            max_call, ledger_limit = Decimal("0.02"), Decimal("0.05")
+            max_call = Decimal("0.02")
+            ledger_limit = Decimal("20")
             key_name, ledger_name = "deepseek-summary-key.dpapi", "deepseek-summary-budget-20261125.json"
-        upper = (input_bound*input_ceiling + 2800*output_ceiling)/1_000_000
+        upper = reservation_usd(payload, provider)
         if upper > max_call:
             raise SummaryError("whole_window_exceeds_per_call_reservation")
         ledger_path = ledger_path or PRIVATE_ROOT / ledger_name
-        with BudgetLedger(ledger_path, maximum_limit=ledger_limit) as ledger:
+        with reservation_lock or nullcontext(), BudgetLedger(ledger_path, maximum_limit=ledger_limit) as ledger:
             if ledger.data.get("provider") != provider or ledger.total + upper > ledger.limit:
                 raise SummaryError("wrong_or_exhausted_ledger")
+            if ledger.data.get("room_plan") != room_plan or (room_plan is not None and
+                    ledger.data.get("requests", {}).get(stamp) != fingerprint(payload)):
+                raise SummaryError("request_outside_funded_room")
+            if provider == "deepseek" and room_plan is None:
+                # A room-specific allocation cannot enlarge the original standalone trial allowance.
+                standalone = Decimal(ledger.data["prior_reserved_usd"]) + sum(Decimal(r["reserved_usd"])
+                    for r in ledger.data["reservations"] if not r["run_id"].startswith("room-allocation:"))
+                if standalone + upper > Decimal("0.05"):
+                    raise SummaryError("wrong_or_exhausted_ledger")
             if any(x.get("run_id") == run_id for x in ledger.data["reservations"]):
                 raise SummaryError("previous_attempt_preserved_no_automatic_retry")
             client = client_factory(provider, key_reader(PRIVATE_ROOT / key_name, provider=provider))

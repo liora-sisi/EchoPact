@@ -30,9 +30,10 @@ MAX_SOURCE_CHARS = 8000
 MESSAGE_CLOCK = re.compile(
     r"\s*(?:(?:\*\*|__|\[)\s*)?(?:\d{4}-\d{1,2}-\d{1,2}|\d{4}年\d{1,2}月\d{1,2}日)"
     r"\s+\d{1,2}:\d{2}(?::\d{2})?(?:\s*[（(][^\r\n()（）]{1,24}[）)])?\s*(?:\*\*|__|\])?\s*")
+_DURATION_NUMBER = r"(?:几|\d+(?:\.\d+)?)"
 DURATION_BADGE = re.compile(
-    r"(?:已?思考了?\s*(?:几|\d+(?:\.\d+)?)\s*(?:秒钟?|分钟|[sm])"
-    r"|thought for\s+\d+(?:\.\d+)?\s*(?:seconds?|minutes?|[sm]))[。.]?", re.I)
+    rf"(?:已?思考了?\s*{_DURATION_NUMBER}\s*(?:(?:分钟|m)(?:\s*{_DURATION_NUMBER}\s*(?:秒钟?|s))?|秒钟?|s)"
+    r"|thought for\s+\d+(?:\.\d+)?\s*(?:(?:minutes?|m)(?:\s*\d+(?:\.\d+)?\s*(?:seconds?|s))?|seconds?|s))[。.]?", re.I)
 SECRET_MARKER = re.compile(
     r"sk-[A-Za-z0-9_-]{12,}|VENICE_INFERENCE_KEY_\w+|Bearer\s+[\w./+=-]{8,}|"
     r"-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----|gh[pousr]_[\w]{20,}|github_pat_\w+|"
