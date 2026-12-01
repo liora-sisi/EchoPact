@@ -198,6 +198,10 @@ TOOLS = (
                 },
                 "offset": {"type": "integer", "minimum": 0, "default": 0},
                 "length": {"type": "integer", "minimum": 1, "maximum": MAX_CONTENT_CHARS, "default": 2000},
+                "include_event_time": {
+                    "type": "boolean", "default": False,
+                    "description": "Include the source-bound event clock for the whole record. A known clock has a [start, end) source span; check that it describes the event in question.",
+                },
             },
             "required": ["record_id"],
             "additionalProperties": False,
@@ -356,8 +360,11 @@ class ReadonlyGateway:
         return brief_result(result) if detail == "brief" else _bounded_result(result)
 
     def expand(self, arguments: Mapping[str, Any]) -> Dict[str, Any]:
-        if set(arguments) - {"record_id", "expected_content_sha256", "offset", "length"}:
+        if set(arguments) - {"record_id", "expected_content_sha256", "offset", "length", "include_event_time"}:
             raise ValueError("unknown expand_record arguments")
+        include_event_time = arguments.get("include_event_time", False)
+        if type(include_event_time) is not bool:
+            raise ValueError("include_event_time must be a boolean")
         record_id = _required_text(arguments.get("record_id"), "record_id")
         if len(record_id) > MAX_RECORD_ID_CHARS or json_bytes(record_id) > 512:
             raise ValueError("record_id exceeds its size limit")
@@ -386,7 +393,7 @@ class ReadonlyGateway:
             record = dict(conn.execute("SELECT * FROM records_v1 WHERE id = ?", (row["id"],)).fetchone())
             if expected is not None and content_hash(record["content"]) != expected:
                 raise ValueError("record fingerprint changed; obtain a fresh preview")
-            return record_page(record, offset=offset, length=length)
+            return record_page(record, offset=offset, length=length, include_event_time=include_event_time)
         except IdentityError:
             # Disabled identity, hidden row and absent row reveal no existence.
             raise ValueError("record unavailable") from None

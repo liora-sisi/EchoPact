@@ -29,6 +29,9 @@ MAX_SOURCE_CHARS = 8000
 MESSAGE_CLOCK = re.compile(
     r"\s*(?:(?:\*\*|__|\[)\s*)?(?:\d{4}-\d{1,2}-\d{1,2}|\d{4}年\d{1,2}月\d{1,2}日)"
     r"\s+\d{1,2}:\d{2}(?::\d{2})?(?:\s*[（(][^\r\n()（）]{1,24}[）)])?\s*(?:\*\*|__|\])?\s*")
+DURATION_BADGE = re.compile(
+    r"(?:已?思考了?\s*(?:几|\d+(?:\.\d+)?)\s*(?:秒钟?|分钟|[sm])"
+    r"|thought for\s+\d+(?:\.\d+)?\s*(?:seconds?|minutes?|[sm]))[。.]?", re.I)
 SECRET_MARKER = re.compile(
     r"sk-[A-Za-z0-9_-]{12,}|VENICE_INFERENCE_KEY_\w+|Bearer\s+[\w./+=-]{8,}|"
     r"-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----|gh[pousr]_[\w]{20,}|github_pat_\w+|"
@@ -205,9 +208,14 @@ def inspect_answer(directory, window, *, revised=False):
                               author={"provider": receipt["provider"], "model": receipt["model"], "recipe": author.RECIPE,
                                       "prompt_sha256": hashlib.sha256(prepared["messages"][0]["content"].encode()).hexdigest()})
     booklet = book._pack_events(audit, card_bytes=4096)
+    # Preserve the archived row and its position. The UI's elapsed-time label
+    # alone is not a missing fact; substantive recaps still require coverage.
+    badges = {row["record_id"] for row in records if row["phase"] == "reasoning_recap"
+              and row["role"] == "assistant" and DURATION_BADGE.fullmatch(row["content"].strip())}
     diagnostics = {"date": dates["errors"], "structure": audit["review"]["structural_errors"],
                    "text_dates": evidence_author.inspect_text_dates(projected, prepared["catalog"], join_contiguous=True),
-                   "uncited_records": audit["review"]["uncited_records"], "blocked_events": booklet["blocked_events"]}
+                   "uncited_records": [rid for rid in audit["review"]["uncited_records"] if rid not in badges],
+                   "blocked_events": booklet["blocked_events"]}
     # A dated message may describe earlier events. V5 already binds each date
     # to its exact occurrence; use that offset to distinguish standalone clocks
     # from a date actually stated in the narrative, even on the same day.

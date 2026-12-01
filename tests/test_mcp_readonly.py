@@ -571,6 +571,7 @@ def test_exact_expansion_hidden_absent_disabled_and_revoked_are_unavailable(mcp_
     {"offset": -1}, {"offset": True}, {"offset": 0.5}, {"offset": 2**100},
     {"length": 0}, {"length": MAX_CONTENT_CHARS + 1}, {"length": False},
     {"offset": 1}, {"expected_content_sha256": "invalid"}, {"agent_id": OUTSIDER},
+    {"include_event_time": "true"}, {"include_event_time": 1},
 ])
 def test_expand_rejects_invalid_inputs_before_database_open(monkeypatch, args):
     from backend.mcp import readonly_server

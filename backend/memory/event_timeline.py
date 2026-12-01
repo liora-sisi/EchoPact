@@ -20,7 +20,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 
 EVENT_TIMELINE_SCHEMA_VERSION = "echo-pact-event-timeline-v1"
-EVENT_TIMELINE_GENERATOR_VERSION = "event-timeline-query-time-v1.2"
+EVENT_TIMELINE_GENERATOR_VERSION = "event-timeline-query-time-v1.3"
 MAX_ORDINARY_TIMELINE_NODES = 12
 MAX_TIMELINE_EXCERPT_CHARS = 480
 CHENGDU_TIMEZONE_NAME = "Asia/Shanghai"
@@ -143,25 +143,15 @@ _CJK_MONTH_DAY_RE = re.compile(
     r"(?P<day>[一二三四五六七八九十]{1,3})(?:日|号)"
 )
 _AROUND_DATE_MARKERS = ("前后", "左右", "附近", "那几天")
-_OCCURRENCE_BINDING_MARKERS = (
-    "发生在",
-    "发生于",
-    "事情发生",
-    "事件发生",
-    "时间是",
-    "时间为",
-    "日期是",
-    "日期为",
+_CLOCK_CLAUSE = re.compile(r"[^，,。；;！？!?\r\n]+")
+_CLOCK_VALUE = re.compile(_AWARE_ISO_RE.pattern + "|" + _FULL_DATE_RE.pattern, re.I)
+_EVENT_PREFIX = re.compile(r"(?:发生[在于]|(?:事情|事件)发生[：:]|(?:时间|日期)(?:是|为|[：:]))[：:\s“「]*$")
+_EVENT_SUFFIX = re.compile(r"^[\s”」]*(?:是|为)(?:这件事|事情|事件)发生的?(?:时间|日期)")
+_RECORD_TIME = re.compile(
+    r"(?:发送|发言|留言|记录|记下|落款|入库|导出|补写|补记|保存|创建|写入)的?(?:时间|日期)"
 )
-_OCCURRENCE_NEGATION_MARKERS = (
-    "不代表",
-    "不等于",
-    "并不表示",
-    "不是事情发生",
-    "不是事件发生",
-    "并非事情发生",
-    "并非事件发生",
-)
+_UNCONFIRMED_TIME = re.compile(r"不是|并非|不代表|不等于|并不表示|没有发生|没发生|计划|预计|可能|大约|也许|如果")
+_TIME_BOUNDARY = re.compile(r"^\s*(?:[~～—–]|到|至|或|左右|前后|附近|之[前后]|以[前后])")
 
 
 def _normalize_text(value: Any) -> str:
@@ -552,57 +542,52 @@ def resolve_query_calendar_scope(
     }
 
 
-def _explicit_event_clock(content: str) -> Dict[str, Any]:
-    """Extract only source-written absolute clocks; never infer an instant."""
-
-    def is_bound_to_occurrence(match: re.Match[str]) -> bool:
-        window = re.sub(
-            r"\s+",
-            "",
-            content[max(0, match.start() - 24) : match.end() + 24],
-        )
-        if any(marker in window for marker in _OCCURRENCE_NEGATION_MARKERS):
-            return False
-        return any(marker in window for marker in _OCCURRENCE_BINDING_MARKERS)
-
-    instant_match = _AWARE_ISO_RE.search(content)
-    if instant_match and is_bound_to_occurrence(instant_match):
-        parsed = _parse_aware_instant(instant_match.group("value"))
-        if parsed is not None:
-            return {
-                "occurred_at": _utc_iso(parsed),
-                "occurred_at_local": _local_iso(parsed),
-                "occurred_on": None,
-                "occurred_at_status": "explicit_timezone_aware_source_time",
-                "occurred_at_precision": "instant",
-            }
-
-    date_match = _FULL_DATE_RE.search(content)
-    if date_match and is_bound_to_occurrence(date_match):
-        try:
-            calendar_date = datetime(
-                int(date_match.group("year")),
-                int(date_match.group("month")),
-                int(date_match.group("day")),
-            ).date()
-        except ValueError:
-            calendar_date = None
-        if calendar_date is not None:
-            return {
-                "occurred_at": None,
-                "occurred_at_local": None,
-                "occurred_on": calendar_date.isoformat(),
-                "occurred_at_status": "calendar_date_without_reliable_timezone",
-                "occurred_at_precision": "day",
-            }
-
-    return {
+def explicit_event_clock(content: str, *, include_source_span: bool = False) -> Dict[str, Any]:
+    """A record-level clock needs one unambiguous, explicitly dated event clause."""
+    unknown = {
         "occurred_at": None,
         "occurred_at_local": None,
         "occurred_on": None,
         "occurred_at_status": "unknown",
         "occurred_at_precision": None,
     }
+    found = None
+    source_span = None
+    for clause in _CLOCK_CLAUSE.finditer(content):
+        line = clause.group()
+        ending = content[clause.end():clause.end() + 1]
+        if ending in ("?", "？") or _RECORD_TIME.search(line) or _UNCONFIRMED_TIME.search(line):
+            continue
+        matches = _CLOCK_VALUE.finditer(line)
+        match = next(matches, None)
+        if match is None:
+            continue
+        suffix = line[match.end():]
+        if not (_EVENT_PREFIX.search(line[:match.start()]) or _EVENT_SUFFIX.match(suffix)):
+            continue
+        # An interval, alternative or second dated event cannot be reduced to one clock.
+        if _TIME_BOUNDARY.match(suffix) or next(matches, None) is not None:
+            return unknown
+        if match["value"]:
+            instant = _parse_aware_instant(match["value"])
+            if instant is None:
+                continue
+            clock = {**unknown, "occurred_at": _utc_iso(instant), "occurred_at_local": _local_iso(instant),
+                     "occurred_at_status": "explicit_timezone_aware_source_time", "occurred_at_precision": "instant"}
+        else:
+            try:
+                day = date(int(match["year"]), int(match["month"]), int(match["day"]))
+            except ValueError:
+                continue
+            clock = {**unknown, "occurred_on": day.isoformat(),
+                     "occurred_at_status": "calendar_date_without_reliable_timezone", "occurred_at_precision": "day"}
+        if found is not None and clock != found:
+            return unknown
+        if found is None:
+            found, source_span = clock, clause.span()
+    if found is not None and include_source_span:
+        found["source_span"] = list(source_span)
+    return found if found is not None else unknown
 
 
 def classify_mention_types(content: Any, role: Any = None) -> List[str]:
@@ -654,7 +639,7 @@ def _timeline_node(memory: Mapping[str, Any]) -> Dict[str, Any]:
     content = str(memory.get("content") or "")
     mention_types = classify_mention_types(content, memory.get("role"))
     mentioned = _parse_aware_instant(memory.get("created_at"))
-    event_clock = _explicit_event_clock(content)
+    event_clock = explicit_event_clock(content)
     record_id = str(memory.get("record_id") or "")
     branch_ids = list(memory.get("branch_ids") or [])
     if not branch_ids and memory.get("branch_id"):

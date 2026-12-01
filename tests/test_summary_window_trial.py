@@ -12,11 +12,11 @@ from backend.memory.records_v1 import import_record_package
 from scripts import summary_window_trial as cli
 
 
-def add_row(db, index, body):
+def add_row(db, index, body, *, phase="final_answer", role="assistant"):
     row = {"record_id": f"fiction-{index}", "source_kind": "chatgpt-official-export-v1",
-           "source_ref": f"fixture://{index}?phase=final_answer", "conversation_id": "fiction-room",
+           "source_ref": f"fixture://{index}?phase={phase}", "conversation_id": "fiction-room",
            "branch_memberships": [{"branch_id": "fiction-branch", "position": index}],
-           "message_id": f"m{index}", "role": "assistant", "content": body,
+           "message_id": f"m{index}", "role": role, "content": body,
            "created_at": "2040-04-07T05:00:00Z", "verified": False, "authority": "synthetic",
            "source_cutoff_at": "2040-04-09T00:00:00Z", "conflict_group_id": None}
     package = db.parent / f"fiction-{index}.json"
@@ -91,6 +91,27 @@ def test_later_row_invalidates_even_when_selected_bodies_did_not_change(pilot):
     add_row(directory.parent / "source #.sqlite3", 5, "后面又改了安排。")
     with pytest.raises(SummaryError, match="window_changed"):
         trial.current(gateway, directory)
+
+
+@pytest.mark.parametrize(("phase", "role", "text", "required"), [
+    ("reasoning_recap", "assistant", "已思考 3s", False),
+    ("reasoning_recap", "assistant", "Thought for 12 seconds", False),
+    ("reasoning_recap", "assistant", "已思考 3s。后来把预约取消了。", True),
+    ("final_answer", "assistant", "已思考 3s", True),
+    ("reasoning_recap", "user", "已思考 3s", True),
+])
+def test_only_a_duration_badge_can_remain_uncited(pilot, phase, role, text, required):
+    gateway, directory, scope = pilot
+    add_row(directory.parent / "source #.sqlite3", 5, text, phase=phase, role=role)
+    directory = directory.parent / "extended"
+    trial.freeze(gateway, directory, {**scope, "count": 3})
+    window = trial.current(gateway, directory)
+    trial.submit(directory, window[0], window=trial.fingerprint(window[0]),
+                 provider="human", model="test", answer=draft())
+    _, audit, _, diagnostics, eligible = trial.inspect_answer(directory, window)
+    assert "m3" in audit["review"]["uncited_records"]
+    assert ("m3" in diagnostics["uncited_records"]) == required
+    assert eligible == (not required)
 
 
 @pytest.mark.parametrize("provider", ["openai", "deepseek"])

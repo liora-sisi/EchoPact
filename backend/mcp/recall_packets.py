@@ -11,6 +11,7 @@ import hashlib
 import json
 from typing import Any, Mapping
 
+from backend.memory.event_timeline import explicit_event_clock
 from backend.memory.records_v1 import _content_phase
 from backend.memory.source_provenance import source_channel_for_kind
 
@@ -227,7 +228,7 @@ def brief_result(raw: Mapping[str, Any]) -> dict:
     return packet
 
 
-def record_page(record: Mapping, *, offset: int, length: int) -> dict:
+def record_page(record: Mapping, *, offset: int, length: int, include_event_time: bool = False) -> dict:
     content = record["content"]
     if offset > len(content):
         raise ValueError("offset exceeds record length")
@@ -244,6 +245,8 @@ def record_page(record: Mapping, *, offset: int, length: int) -> dict:
         "content_truncated": False,
         "evidence_notice": "Original text only; created_at is message time, not proof of event time.",
     }
+    if include_event_time:
+        packet["event_time"] = explicit_event_clock(content, include_source_span=True)
     while True:
         end = offset + len(packet["content"])
         packet["end_offset"] = end

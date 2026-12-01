@@ -176,6 +176,14 @@ Use `expand_record` to obtain one selected **original**, without running another
 search. Inputs are `record_id`, optional `expected_content_sha256`, `offset`
 (default 0) and `length` (default 2,000; maximum 4,000 code points).
 
+For a question about when something happened, `expand_record` also accepts
+`include_event_time: true`. Its optional `event_time` describes the whole
+original. A resolved date or instant includes `source_span`, a Unicode
+`[start, end)` range in that original. Check the clause against the action
+being asked about. If it is on another page, fetch that span with the same
+fingerprint. A message heading, a later diary entry or conflicting event
+dates can leave the clock unknown. The original can still establish order.
+
 ```json
 {"query":"a natural memory question","limit":5,"detail":"brief"}
 ```

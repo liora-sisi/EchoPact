@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from backend.mcp.readonly_server import ReadonlyGateway
 from backend.memory.event_timeline import (
     EVENT_TIMELINE_SCHEMA_VERSION,
@@ -363,6 +365,40 @@ def test_unbound_dates_and_relative_wording_do_not_invent_event_instants():
     assert by_id["unbound-date"]["occurred_on"] is None
     assert by_id["relative-only"]["occurred_at"] is None
     assert by_id["relative-only"]["occurred_on"] is None
+
+
+@pytest.mark.parametrize(("narrative", "instant", "day"), [
+    ("2040-03-03 08:40（成都）\n事情发生在醒来以后。", None, None),
+    ("留言时间是2040-03-03T08:40:00+08:00。喝汤发生在醒来以后。", None, None),
+    ("补记日期为2040年3月3日，喝汤发生在2040年3月2日。", None, "2040-03-02"),
+    ("2040-03-03 08:40（成都）\n喝汤发生在2040-03-02T00:15:00+08:00。",
+     "2040-03-01T16:15:00Z", None),
+    ("炖汤发生在2040年3月1日。喝汤发生在2040年3月2日。", None, None),
+    ("喝汤发生在2040年3月2日之后。", None, None),
+    ("喝汤发生在2040年3月1日到3日。", None, None),
+    ("喝汤时间是2040年3月2日？", None, None),
+    ("喝汤不是发生在2040年3月1日，而是发生在2040年3月2日。", None, "2040-03-02"),
+])
+def test_event_clock_belongs_to_its_own_statement(narrative, instant, day):
+    row = _record("kitchen", narrative, "2040-03-03T08:40:00+08:00")
+    entry, = build_event_timeline("喝汤", [row])["mentions"]
+    assert entry["occurred_at"] == instant
+    assert entry["occurred_on"] == day
+
+
+def test_expanded_clock_can_be_traced_to_its_clause_even_from_a_short_page(tmp_path):
+    gateway = ReadonlyGateway(str(_database(tmp_path)), OWNER)
+    first = gateway.expand({"record_id": "picnic-clock", "length": 2, "include_event_time": True})
+    clock = first["event_time"]
+    assert clock["occurred_at"] == "2026-06-01T00:45:00Z"
+    start, end = clock["source_span"]
+    evidence = gateway.expand({"record_id": "picnic-clock", "expected_content_sha256": first["content_sha256"],
+                               "offset": start, "length": end - start})
+    assert "星桥晚餐发生在2026-06-01T08:45:00+08:00" in evidence["content"]
+    assert "event_time" not in evidence
+    retold = gateway.expand({"record_id": "picnic-retelling", "include_event_time": True})
+    assert retold["record"]["created_at"] and retold["event_time"]["occurred_at_precision"] is None
+    assert "source_span" not in retold["event_time"]
 
 
 def test_repeated_gateway_calls_have_identical_semantic_timeline(tmp_path):

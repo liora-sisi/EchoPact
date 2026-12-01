@@ -45,6 +45,11 @@ become a midnight instant. Relative phrases such as “昨晚” remain unresolv
 without a reliable timezone-aware anchor. Import time, Room Ferry export time,
 `firstImportedAt`, and `lastImportedAt` are never substituted for event time.
 
+The query timeline and optional event clock in an expanded original use the
+same rule. A date must belong to the clause that identifies the occurrence.
+An event clause cannot borrow its date from a separate message heading. If several
+distinct event dates compete for the record's single clock, it stays unknown.
+
 M6.2.2 uses a separate `query_clock` for supported caller-relative phrases.
 With a reliable reference instant, `今天`、`昨天`、`前天`、`昨晚`、`上周X`、
 `上周` / `上星期`, `上个月`, and `最近一个月` / `过去一个月` resolve against
