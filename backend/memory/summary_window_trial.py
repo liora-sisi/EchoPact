@@ -26,6 +26,11 @@ FIRST_EDITION = "private-contiguous-event-trial-v1"
 BODY_DATES_EDITION = "private-contiguous-event-trial-v2"
 CLOCKS_EDITION = "private-contiguous-event-trial-v3"
 EDITION = "private-contiguous-event-trial-v4"
+FIRST_JOINED_EDITION = "private-contiguous-event-trial-joined-v1"
+JOINED_EDITION = "private-contiguous-event-trial-joined-v2"
+JOINED_EDITIONS = {FIRST_JOINED_EDITION, JOINED_EDITION}
+MAX_WINDOW_RECORDS = 8
+MAX_JOINED_WINDOWS = 3
 SOURCE_KINDS = {"chatgpt-official-export-v1", "codex-app-server-v1"}
 MAX_SOURCE_CHARS = 8000
 PROCESS_PHASES = {"thoughts", "reasoning_recap", "commentary"}
@@ -147,13 +152,15 @@ def process_originals(window, *, record=None, offset=0):
 
 
 def load_window(gateway, selector, *, edition=EDITION):
-    if edition not in {FIRST_EDITION, BODY_DATES_EDITION, CLOCKS_EDITION, EDITION}:
+    if edition not in {FIRST_EDITION, BODY_DATES_EDITION, CLOCKS_EDITION, EDITION, *JOINED_EDITIONS}:
         raise SummaryError("unknown_private_trial_edition")
     if set(selector) != {"source", "room", "branch", "start", "count"}:
         raise SummaryError("invalid_window_selector")
     source, room, branch, start, count = (selector[k] for k in ("source", "room", "branch", "start", "count"))
+    max_count = MAX_WINDOW_RECORDS * MAX_JOINED_WINDOWS if edition in JOINED_EDITIONS else MAX_WINDOW_RECORDS
     if (source not in SOURCE_KINDS or any(not isinstance(x, str) or not 1 <= len(x) <= 300 for x in (room, branch))
-            or type(start) is not int or not 0 <= start <= 2**63-9 or type(count) is not int or not 1 <= count <= 8):
+            or type(count) is not int or not 1 <= count <= max_count
+            or type(start) is not int or not 0 <= start <= min(2**63-9, 2**63-count)):
         raise SummaryError("invalid_window_selector")
     join = """FROM records_v1_branch_memberships b JOIN records_v1 r ON r.id=b.record_rowid
               WHERE b.branch_id=? AND r.conversation_id=? AND r.source_kind=?"""
@@ -203,23 +210,46 @@ def load_window(gateway, selector, *, edition=EDITION):
         prepared["messages"][0]["content"] += (
             "\n单独成行的消息落款只表示发言时间。原文说“你说过”时，保留谁在转述谁；"
             "区分问候语和人的名字。角色清楚时写出发言者或被指的人，不猜姓名。")
-    if edition in {CLOCKS_EDITION, EDITION}:
+    split_clocks = edition in {CLOCKS_EDITION, EDITION, *JOINED_EDITIONS}
+    label_process = edition in {EDITION, *JOINED_EDITIONS}
+    if split_clocks:
         prepared["messages"][0]["content"] += (
             "\nleading_clock 单列了发言开头的钟点，recorded_at 是消息记录时间。写事情发生在哪天，"
             "看 text 里怎样交代。只有留言时间时，事件日期留空，事实句直接写谁做了什么。同一天在正文另有明确依据时，"
             "照常引用正文。")
-    if edition == EDITION:
+    if label_process:
         prepared["messages"][0]["content"] += (
             "\n标记为 activity_label 或 elapsed_time 的显示记录可以从原文附页查看，可略写。"
             "工具标题只能说明界面显示了这条活动。其余有字的过程记录仍须读到、保留重要内容及出处。"
             "事件标题也核对谁做了什么。引述另一人的发言标为转述，问句保留未确认的意思。"
             "已经发生与准备去做的事分成两条事实。")
+    if edition in JOINED_EDITIONS:
+        prepared["messages"][0]["content"] += (
+            "\n这是按发言顺序接在一起的相邻原文。先读到末尾，再按事情写一份短摘要。"
+            "遇到改口，用更正后的主体和动作拟标题。分清谁提出要求、谁实际做了什么、动作指向谁。"
+            "旧话在前面出现过时，supersedes.evidence_ids 引前面真正说错的那句；"
+            "本条 evidence_ids 同时列那句和后来明确改口的原文。把被纠正的说法留在更正历史里。"
+            "别人的猜测和某人一闪而过的念头各归其主，分清想过、说过、做过。"
+            "合并重复描述，保留双方说法、关键感受、状态和末尾的变化；疑点记一次。"
+            "路径或附件名可随出处展开，标题和事实用自然语言概括。")
+    if edition == JOINED_EDITION:
+        event_schema = prepared["response_schema"]["properties"]["events"]["items"]
+        event_schema["properties"]["topic_ref"] = {"type": "string", "enum": list(prepared["catalog"])}
+        event_schema["required"].append("topic_ref")
+        event_schema["properties"]["topic"].update(minLength=4, maxLength=48)
+        prepared["messages"][0]["content"] += (
+            "\n本次 topic 直接摘 4 到 48 字有辨识度、连续的原话，并给出 topic_ref。"
+            "在支持该事件事实的一个 s 片段内照抄，保留人称、空格与标点，不加引号或省略号。"
+            "先核对最终说法，再选能代表它的原句。每个事件通常写一到三条简短事实，"
+            "可以把同一经过的多个出处合在一条里。显示活动只记成一条简短说明并合引。"
+            "只在确有疑点的事件内记一次，留足位置写到末尾。")
+        prepared["max_output_tokens"] = 4200
     # The writer only sees temporary IDs. Do not repeat source text in the date index.
     payload = json.loads(prepared["messages"][1]["content"])
     for row, original in zip(payload["records"], records, strict=True):
-        if edition in {CLOCKS_EDITION, EDITION}:
+        if split_clocks:
             _label_leading_clock(row["spans"], original)
-        if edition == EDITION and (kind := process_record_kind(original)) is not None:
+        if label_process and (kind := process_record_kind(original)) is not None:
             row["process_kind"] = kind
         del row["source_kind"]
         if row["phase"]:
@@ -232,6 +262,8 @@ def load_window(gateway, selector, *, edition=EDITION):
                 "branch_sha256": revision.hexdigest(), "links": links, "source_chars": sum(r["chars"] for r in rows),
                 "recipe": author.RECIPE, "input_sha256": fingerprint(prepared["messages"]),
                 "contract_sha256": fingerprint(prepared["response_schema"])}
+    if edition == JOINED_EDITION:
+        manifest["max_output_tokens"] = prepared["max_output_tokens"]
     return manifest, records, prepared
 
 
@@ -280,6 +312,23 @@ def submit(directory, manifest, *, window, provider, model, answer, revision_of=
     return {"revised_answer" if revision_of else "first_answer": fingerprint(receipt), "reused": not created}
 
 
+def correction_target_findings(draft, catalog):
+    """Check validated relations that explicitly cite a displaced statement."""
+    events = {e["event_id"]: e for e in draft["events"]}
+    errors = []
+    for relation in draft["relations"]:
+        if relation["kind"] != "corrects":
+            continue
+        newer, earlier = events[relation["from_event"]], events[relation["to_event"]]
+        history = {sid for fact in newer["facts"] if fact["supersedes"] for sid in fact["supersedes"]["evidence_ids"]}
+        cited_history = {catalog[sid]["record_id"] for sid in history.intersection(relation["evidence_ids"])}
+        target_records = {catalog[sid]["record_id"] for fact in earlier["facts"] for sid in fact["evidence_ids"]}
+        if cited_history and cited_history.isdisjoint(target_records):
+            errors.append({"code": "correction_target_lacks_cited_history", "event_id": newer["event_id"],
+                           "to_event": earlier["event_id"]})
+    return errors
+
+
 def inspect_answer(directory, window, *, revised=False):
     manifest, records, prepared = window
     first = _read(directory / "first-answer.json")
@@ -289,17 +338,35 @@ def inspect_answer(directory, window, *, revised=False):
     if revised and receipt.get("revision_of") != fingerprint(first):
         raise SummaryError("wrong_revision_parent")
     projected, dates = author.project_prepared(receipt["answer"], records, prepared)
+    topic_sources, joined_errors = {}, []
+    if manifest["edition"] == JOINED_EDITION:
+        for event in projected["events"]:
+            sid = event.pop("topic_ref")
+            span = prepared["catalog"][sid]
+            topic = event["topic"]
+            cited = any(sid in item["evidence_ids"] for item in event["facts"])
+            if not cited or span["quote"].count(topic) != 1:
+                joined_errors.append({"event_id": event["event_id"], "code": "topic_needs_exact_cited_original"})
+                continue
+            start = span["start"] + span["quote"].index(topic)
+            link = manifest["links"][span["record_id"]]
+            topic_sources[event["event_id"]] = dict(record_id=link["record_id"], expected_content_sha256=link["sha256"],
+                                                    offset=start, length=len(topic))
     identity = {"source_namespace": manifest["selector"]["source"], "room_id": manifest["selector"]["room"],
                 "branch_id": manifest["selector"]["branch"]}
     audit = book._audit_draft(projected, records=records, catalog=prepared["catalog"], identity=identity,
                               author={"provider": receipt["provider"], "model": receipt["model"], "recipe": author.RECIPE,
                                       "prompt_sha256": hashlib.sha256(prepared["messages"][0]["content"].encode()).hexdigest()})
+    if manifest["edition"] == JOINED_EDITION:
+        joined_errors.extend(correction_target_findings(projected, prepared["catalog"]))
+    if topic_sources:
+        audit["topic_sources"] = topic_sources
     booklet = book._pack_events(audit, card_bytes=4096)
     # Display labels are delivered directly in the window's source supplement.
     # Keep the author's original (possibly incomplete) citation inventory in the audit.
     source_labels = {row["record_id"] for row in records
                      if process_record_kind(row) in {"elapsed_time", "activity_label"}}
-    diagnostics = {"date": dates["errors"], "structure": audit["review"]["structural_errors"],
+    diagnostics = {"date": dates["errors"], "structure": audit["review"]["structural_errors"] + joined_errors,
                    "text_dates": evidence_author.inspect_text_dates(projected, prepared["catalog"], join_contiguous=True),
                    "uncited_records": [rid for rid in audit["review"]["uncited_records"] if rid not in source_labels],
                    "blocked_events": booklet["blocked_events"]}
@@ -361,7 +428,11 @@ def read_trial(directory, window, *, event=None, item=None, reviewing=False, fir
                             recorded_at=metadata["recorded_at"], role=link["role"], phase=link["phase"])
             del packet["records"]
     elif event:
-        packet = book._select_events(audit, booklet, event_ids=[event], identity=audit["source"], max_bytes=8192)
+        topic_source = audit.get("topic_sources", {}).get(event)
+        budget = 8192 - len(compact({"topic_source": topic_source})) if topic_source else 8192
+        packet = book._select_events(audit, booklet, event_ids=[event], identity=audit["source"], max_bytes=budget)
+        if topic_source and "events" in packet:
+            packet["topic_source"] = topic_source
     else:
         packet = {"events": [{"id": e["event_id"], "topic": e["topic"]} for e in audit["draft"]["events"]],
                   "record_count": len(records), "source_kind": manifest["selector"]["source"], **supplement}

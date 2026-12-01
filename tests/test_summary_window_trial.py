@@ -421,6 +421,124 @@ def test_audit_pairs_a_correction_within_the_selected_range_only(pilot):
         room.audit_room(gateway, directory, plan)
 
 
+def test_joined_writer_sees_neighbouring_originals_and_expands_both_sides(pilot):
+    from scripts import summary_room_trial as room
+
+    gateway, pilot_dir, scope = pilot
+    db = pilot_dir.parent / "source #.sqlite3"
+    bodies = {10: "我记得画架是小柏订的。", 19: "刚才说反了，画架是阿榛订的。"}
+    for position in range(5, 21):
+        add_row(db, position, bodies.get(position, f"画室来信第{position}条。"))
+    source = pilot_dir.parent / "rooms" / "initial"
+    baseline = room.prepare(gateway, source, scope["source"], scope["room"])
+    destination = source.with_name("adjacent")
+    for starts in ([3], [11, 3], [3, 3], [3, 19], [3, 11, 99], [3, 11, 19, 27]):
+        with pytest.raises(SummaryError, match="adjacent_windows_required"):
+            room.prepare_joined(gateway, destination, source, starts)
+    assert not destination.exists() and not room.window_dir(destination, 3).exists()
+    plan = room.prepare_joined(gateway, destination, source, [3, 11, 19])
+    assert plan["records"] == 18 and len(plan["jobs"]) == 1
+    assert room.prepare_joined(gateway, destination, source, [3, 11, 19]) == plan
+    assert trial._read(source / "room-plan.json") == baseline
+    case = room.window_dir(destination, 3)
+    window = trial.current(gateway, case)
+    manifest, records, prepared = window
+    assert manifest["edition"] == trial.JOINED_EDITION and len(manifest["links"]) == len(records)
+    with pytest.raises(SummaryError, match="invalid_window_selector"):
+        trial.load_window(gateway, manifest["selector"], edition=trial.EDITION)
+    with pytest.raises(SummaryError, match="use_another_trial"):
+        room.prepare(gateway, destination, scope["source"], scope["room"], start=3, count=18)
+    request = cli._request(prepared, room.PROVIDER, room.MODEL)
+    assert trial.fingerprint(request) == plan["jobs"][0]["request"]
+    assert request["max_tokens"] == manifest["max_output_tokens"] == 4200
+    rows = json.loads(request["messages"][1]["content"])["records"]
+    assert [r["record_id"] for r in rows] == [f"m{n}" for n in range(1, 19)]
+    old, corrected = [rows[pos-3]["spans"][0] for pos in (10, 19)]
+    assert [old["text"], corrected["text"]] == list(bodies.values())
+    refs = [old["id"], corrected["id"]]
+    answer = draft(None)
+    answer["events"][0].update(topic="画架是阿榛订的", topic_ref=corrected["id"])
+    answer["events"][0]["facts"][0].update(
+        text="据更正，画架是阿榛订的。", event={"status": "happened", "occurred_at_ref": None},
+        statement_role="correction", evidence_ids=refs, supersedes={"text": "先前说是小柏订的。", "evidence_ids": refs[:1]})
+    trial.submit(case, manifest, window=trial.fingerprint(manifest), provider="human", model="fixture", answer=answer)
+    preview = trial.read_trial(case, window, reviewing=True, first_only=True, item="e1.f1")
+    assert preview["history_refs"] == refs[:1] and preview["current_refs"] == refs
+    event = trial.read_trial(case, window, reviewing=True, first_only=True, event="e1")
+    assert gateway.expand(event["topic_source"])["content"] == "画架是阿榛订的"
+    first = trial._read(case / "first-answer.json")
+    answer["events"][0]["topic"] = "阿榛带小柏去画室"
+    unrelated = draft(None)["events"][0]
+    unrelated.update(event_id="e2", topic=rows[2]["spans"][0]["text"], topic_ref=rows[2]["spans"][0]["id"])
+    unrelated["facts"][0].update(text="画室来信。", evidence_ids=[unrelated["topic_ref"]])
+    answer["events"].append(unrelated)
+    answer["relations"] = [{"kind": "corrects", "from_event": "e1", "to_event": "e2", "evidence_ids": refs}]
+    trial.submit(case, manifest, window=trial.fingerprint(manifest), provider="human", model="fixture", answer=answer,
+                 revision_of=trial.fingerprint(first))
+    bad = trial.read_trial(case, window, reviewing=True, event="e1")
+    assert "topic_source" not in bad
+    assert {"event_id": "e1", "code": "topic_needs_exact_cited_original"} in bad["diagnostics"]["structure"]
+    assert {"event_id": "e1", "to_event": "e2", "code": "correction_target_lacks_cited_history"} in bad["diagnostics"]["structure"]
+    for sid, position in zip(refs, bodies, strict=True):
+        evidence = preview["evidence"][sid]
+        link = {k: evidence[k] for k in ("record_id", "expected_content_sha256")}
+        assert gateway.expand(link)["content"] == bodies[position]
+    assert trial.read_trial(case, window)["status"] == "use_original_recall"
+    set_owner("fiction-10", "agt-peer", actor="test", db_path=gateway.db_path)
+    with pytest.raises(SummaryError, match="unavailable"):
+        trial.current(gateway, case)
+    with pytest.raises(SummaryError, match="unavailable"):
+        room.prepare_joined(gateway, source.with_name("denied"), source, [3, 11])
+
+
+def test_joined_window_keeps_whole_source_character_limit(pilot):
+    from scripts import summary_room_trial as room
+
+    gateway, pilot_dir, scope = pilot
+    for position in (5, 6):
+        add_row(pilot_dir.parent / "source #.sqlite3", position, "x" * 4200)
+    source = pilot_dir.parent / "rooms" / "long"
+    baseline = room.prepare(gateway, source, scope["source"], scope["room"])
+    starts = [job["start"] for job in baseline["jobs"]]
+    assert len(starts) == 2
+    joined = source.with_name("too-long")
+    with pytest.raises(SummaryError, match="whole_window_exceeds_trial_budget"):
+        room.prepare_joined(gateway, joined, source, starts)
+    assert not joined.exists() and not room.window_dir(joined, starts[0]).exists()
+
+
+def test_room_audit_can_recheck_the_target_of_an_older_correction(pilot):
+    from scripts import summary_room_trial as room
+
+    gateway, pilot_dir, scope = pilot
+    db = pilot_dir.parent / "source #.sqlite3"
+    add_row(db, 5, "我以为画架是小柏订的。")
+    add_row(db, 6, "刚才说反了，是阿榛订的。")
+    directory = pilot_dir.parent / "rooms" / "old-links"
+    plan = room.prepare(gateway, directory, scope["source"], scope["room"])
+    case = room.window_dir(directory, 3)
+    window = trial.current(gateway, case)
+    answer = draft(None)
+    correction = draft(None)["events"][0]
+    correction.update(event_id="e2", topic="更正订画架的人")
+    correction["facts"][0].update(
+        text="据更正，画架是阿榛订的。", statement_role="correction", evidence_ids=["s3", "s4"],
+        event={"status": "happened", "occurred_at_ref": None},
+        supersedes={"text": "先前以为小柏订了画架。", "evidence_ids": ["s3"]})
+    answer["events"].append(correction)
+    answer["relations"] = [{"kind": "corrects", "from_event": "e2", "to_event": "e1", "evidence_ids": ["s3", "s4"]}]
+    trial.submit(case, window[0], window=trial.fingerprint(window[0]), provider="human", model="fixture", answer=answer)
+    report = room.audit_room(gateway, directory, plan)
+    row = trial._read(directory / report["file"])["first_drafts"][0]
+    assert row["state"] == "ready_for_source_review" and report["correction_targets_to_review"] == 1
+    assert row["correction_targets_to_review"][0]["to_event"] == "e1"
+    assert not (case / "review.json").exists()
+    earlier_facts = answer["events"][0]["facts"]
+    earlier_facts.append({**earlier_facts[0], "text": "先前以为小柏订了画架。", "evidence_ids": ["s3"],
+                          "event": {"status": "not_applicable"}})
+    assert not trial.correction_target_findings(answer, window[2]["catalog"])
+
+
 @pytest.mark.parametrize("provider", ["openai", "deepseek"])
 def test_same_material_first_call_only(pilot, monkeypatch, provider):
     gateway, directory, _ = pilot

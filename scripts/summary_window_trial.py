@@ -22,9 +22,10 @@ from scripts.summary_event_author_trial import provider_schema
 
 def _request(prepared, provider, model):
     schema = provider_schema(prepared["response_schema"])
+    output_limit = prepared.get("max_output_tokens", 2800)
     if provider == "openai":
         return {"model": model, "input": prepared["messages"], "store": False, "stream": False,
-                "service_tier": "default", "reasoning": {"effort": "low"}, "max_output_tokens": 2800,
+                "service_tier": "default", "reasoning": {"effort": "low"}, "max_output_tokens": output_limit,
                 "text": {"format": {"type": "json_schema", "name": "echo_event_booklet",
                                      "strict": True, "schema": schema}}}
     # The existing Flash transport uses JSON-object mode. Supply the same
@@ -32,7 +33,7 @@ def _request(prepared, provider, model):
     system, source = prepared["messages"]
     return {"model": model, "messages": [{"role": "system", "content": system["content"] +
             "\nJSON Schema:\n" + json.dumps(schema, ensure_ascii=False, separators=(",", ":"))}, source],
-            "stream": False, "temperature": 0, "n": 1, "max_tokens": 2800,
+            "stream": False, "temperature": 0, "n": 1, "max_tokens": output_limit,
             "thinking": {"type": "disabled"}, "response_format": {"type": "json_object"}}
 
 
