@@ -79,6 +79,11 @@ kind 为 corrects 或 updates；未解决冲突为 conflicts，仅普通关联�
 def prepare_author_window(records):
     """Prepare the whole bounded synthetic window, with no grading material or API call."""
     facts.validate_synthetic_window(records)
+    return _encode_window(records)
+
+
+def _encode_window(records):
+    """Encode records already validated at the synthetic or private source boundary."""
     catalog, prepared = {}, []
     for record in records:
         spans = []
@@ -87,8 +92,9 @@ def prepare_author_window(records):
             text = record["content"][start:start + 240]
             catalog[sid] = {"record_id": record["record_id"], "quote": text, "start": start, "end": start + len(text)}
             spans.append({"id": sid, "text": text})
-        prepared.append({"record_id": record["record_id"], "recorded_at": record["recorded_at"],
-                         "source_kind": "synthetic", "spans": spans})
+        header = {key: record[key] for key in ("record_id", "recorded_at", "source_kind", "role", "phase")
+                  if key in record}
+        prepared.append({**header, "spans": spans})
     return {"recipe": RECIPE, "source_window_sha256": reading.fingerprint(records), "catalog": catalog,
             "messages": [{"role": "system", "content": SYSTEM_PROMPT},
                          {"role": "user", "content": json.dumps({"records": prepared}, ensure_ascii=False)}],
@@ -166,6 +172,11 @@ def _timeline_errors(event, catalog):
 def make_audit(draft, *, records, catalog, identity, author):
     reading._identity(identity)
     reading._sources(records, catalog, extended=True)
+    return _audit_draft(draft, records=records, catalog=catalog, identity=identity, author=author)
+
+
+def _audit_draft(draft, *, records, catalog, identity, author):
+    """The caller supplies a checked source and its exact span catalogue."""
     if (not isinstance(author, dict) or set(author) != {"provider", "model", "recipe", "prompt_sha256"}
             or any(not isinstance(v, str) or not 1 <= len(v) <= 120 for v in author.values())
             or author["recipe"] not in AUTHOR_RECIPES or not re.fullmatch(r"[0-9a-f]{64}", author["prompt_sha256"])):
@@ -277,6 +288,10 @@ def _card(audit, book_id, number, events):
 
 def build_booklet(audit, *, card_bytes=4096):
     _check_audit(audit)
+    return _pack_events(audit, card_bytes=card_bytes)
+
+
+def _pack_events(audit, *, card_bytes):
     if type(card_bytes) is not int or not 512 <= card_bytes <= 64000:
         raise SummaryError("event_booklet_invalid_card_budget")
     book_id = reading.fingerprint({"audit": reading.fingerprint(audit), "layout": BOOK_SCHEMA, "card_bytes": card_bytes})
@@ -385,6 +400,10 @@ def read_events(audit, booklet, *, event_ids, current_records, identity, max_byt
     Fact text and item IDs match the existing cards and expand() interface.
     """
     _current(audit, booklet, current_records, identity)
+    return _select_events(audit, booklet, event_ids=event_ids, identity=identity, max_bytes=max_bytes)
+
+
+def _select_events(audit, booklet, *, event_ids, identity, max_bytes):
     draft = audit["draft"]
     known = {e["event_id"] for e in draft["events"]}
     if (not isinstance(event_ids, list) or not event_ids
@@ -424,6 +443,11 @@ def read_events(audit, booklet, *, event_ids, current_records, identity, max_byt
 
 def expand(audit, booklet, *, item_id, current_records, identity, max_bytes=8192):
     _current(audit, booklet, current_records, identity)
+    return _expand_item(audit, booklet, item_id=item_id, current_records=current_records,
+                        identity=identity, max_bytes=max_bytes)
+
+
+def _expand_item(audit, booklet, *, item_id, current_records, identity, max_bytes):
     if not isinstance(item_id, str):
         raise SummaryError("event_booklet_unknown_item")
     current_refs, history_refs, update_refs, update_items = [], [], [], []

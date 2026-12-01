@@ -49,7 +49,10 @@ statement_role 区分 direct、retelling、correction。纠正只用于确有旧
 
 
 def prepare_author_window(records):
-    prepared = previous.prepare_author_window(records)
+    return bind_timeline(previous.prepare_author_window(records))
+
+
+def bind_timeline(prepared):
     prepared["recipe"] = RECIPE
     prepared["messages"][0]["content"] = SYSTEM_PROMPT
     dates = prepared["date_catalog"]
@@ -73,6 +76,10 @@ def inspect_and_project(raw, records, catalog):
     prepared = prepare_author_window(records)
     if prepared["catalog"] != catalog:
         raise SummaryError("timeline_catalog_changed")
+    return project_prepared(raw, records, prepared)
+
+
+def project_prepared(raw, records, prepared):
     if list(Draft202012Validator(prepared["response_schema"]).iter_errors(raw)):
         raise SummaryError("timeline_invalid_shape")
     dates = prepared["date_catalog"]

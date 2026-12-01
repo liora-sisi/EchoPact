@@ -1,4 +1,6 @@
 import copy
+from datetime import date
+from functools import partial
 import json
 from pathlib import Path
 
@@ -57,6 +59,10 @@ def fake_model(monkeypatch, ledger, *, fail=False):
                     "text": json.dumps({"status": "planned", "intent": "procedure", "topic_terms": ["陶艺"]})}]}],
                 "usage": {"input_tokens": 500, "output_tokens": 50}}
     monkeypatch.setattr(cli.api.transport, "OpenAIClient", Client)
+    # The fake model and its fake ledger belong to this archived price sheet.
+    transport = cli.api.transport
+    monkeypatch.setattr(transport, "preflight",
+                        partial(transport.preflight, today=date.fromisoformat(transport.PRICE_VERIFIED_ON)))
     monkeypatch.setattr(cli, "read_dpapi_key", lambda *a, **k: "synthetic never sent")
     return requests
 

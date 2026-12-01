@@ -59,7 +59,10 @@ def date_catalog(records, catalog):
 
 def prepare_author_window(records):
     prepared = previous.prepare_author_window(records)
-    dates = date_catalog(records, prepared["catalog"])
+    return bind_dates(prepared, date_catalog(records, prepared["catalog"]))
+
+
+def bind_dates(prepared, dates):
     prepared.update(recipe=RECIPE, date_catalog=dates)
     prepared["messages"][0]["content"] = SYSTEM_PROMPT
     payload = json.loads(prepared["messages"][1]["content"])

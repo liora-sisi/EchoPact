@@ -33,7 +33,10 @@ relations 只写原文明确支持的事件联系；仅仅出现在同一窗口�
 
 
 def prepare_author_window(records):
-    prepared = book.prepare_author_window(records)
+    return bind_evidence(book.prepare_author_window(records), records)
+
+
+def bind_evidence(prepared, records):
     prepared["recipe"] = RECIPE
     prepared["messages"][0]["content"] = SYSTEM_PROMPT
     schema = copy.deepcopy(prepared["response_schema"])

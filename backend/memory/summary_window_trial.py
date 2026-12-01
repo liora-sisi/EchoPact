@@ -1,0 +1,290 @@
+"""Read a consecutive, permission-checked window into a separate local trial.
+
+Only the selector, fingerprints, the first author response and its review are
+persisted. Every preview reopens the original under the currently bound identity.
+"""
+from __future__ import annotations
+
+from contextlib import closing
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import tempfile
+
+from . import summary_event_author_v2 as evidence_author
+from . import summary_event_author_v4 as date_author
+from . import summary_event_author_v5 as author
+from . import summary_event_booklet as book
+from .caretaker_summary import SummaryError
+from .identity import IdentityError, can_read_record
+from .records_v1 import _connect_readonly, _content_phase
+from .summary_reading_card import compact, fingerprint
+
+FIRST_EDITION = "private-contiguous-event-trial-v1"
+EDITION = "private-contiguous-event-trial-v2"
+SOURCE_KINDS = {"chatgpt-official-export-v1", "codex-app-server-v1"}
+MAX_SOURCE_CHARS = 8000
+MESSAGE_CLOCK = re.compile(
+    r"\s*(?:(?:\*\*|__|\[)\s*)?(?:\d{4}-\d{1,2}-\d{1,2}|\d{4}年\d{1,2}月\d{1,2}日)"
+    r"\s+\d{1,2}:\d{2}(?::\d{2})?(?:\s*[（(][^\r\n()（）]{1,24}[）)])?\s*(?:\*\*|__|\])?\s*")
+SECRET_MARKER = re.compile(
+    r"sk-[A-Za-z0-9_-]{12,}|VENICE_INFERENCE_KEY_\w+|Bearer\s+[\w./+=-]{8,}|"
+    r"-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----|gh[pousr]_[\w]{20,}|github_pat_\w+|"
+    r"\b\d{6,12}:[\w-]{28,}|(?:password|api[_ -]?key|access[_ -]?token)\s*[:=]\s*[^\s]{8,}", re.I)
+
+
+def _publish(path, value):
+    """Publish a complete JSON file once, including under concurrent writers."""
+    if path.exists():
+        return False
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            stream.write(compact(value))
+            stream.flush()
+            os.fsync(stream.fileno())
+        except BaseException:
+            stream.close()
+            temporary.unlink(missing_ok=True)
+            raise
+    try:
+        if os.name == "nt":
+            # On Windows rename atomically refuses an existing destination.
+            os.rename(temporary, path)
+        else:
+            os.link(temporary, path)
+        return True
+    except FileExistsError:
+        return False
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _read(path):
+    return json.loads(path.read_bytes())
+
+
+def _is_message_clock(body, offset):
+    line = body[body.rfind("\n", 0, offset)+1:].split("\n", 1)[0]
+    return MESSAGE_CLOCK.fullmatch(line) is not None
+
+
+def load_window(gateway, selector, *, edition=EDITION):
+    if edition not in {FIRST_EDITION, EDITION}:
+        raise SummaryError("unknown_private_trial_edition")
+    if set(selector) != {"source", "room", "branch", "start", "count"}:
+        raise SummaryError("invalid_window_selector")
+    source, room, branch, start, count = (selector[k] for k in ("source", "room", "branch", "start", "count"))
+    if (source not in SOURCE_KINDS or any(not isinstance(x, str) or not 1 <= len(x) <= 300 for x in (room, branch))
+            or type(start) is not int or not 0 <= start <= 2**63-9 or type(count) is not int or not 1 <= count <= 8):
+        raise SummaryError("invalid_window_selector")
+    join = """FROM records_v1_branch_memberships b JOIN records_v1 r ON r.id=b.record_rowid
+              WHERE b.branch_id=? AND r.conversation_id=? AND r.source_kind=?"""
+    with closing(_connect_readonly(gateway.db_path)) as conn:
+        conn.execute("BEGIN")
+        rows = conn.execute("""SELECT b.position,r.id,r.record_id,r.role,r.source_ref,r.created_at,
+            r.content_sha256,length(r.content) AS chars """ + join +
+            " AND b.position BETWEEN ? AND ? ORDER BY b.position,r.id",
+            (branch, room, source, start, start+count-1)).fetchall()
+        try:
+            if ([r["position"] for r in rows] != list(range(start, start+count))
+                    or not all(can_read_record(conn, gateway.agent_id, r["id"]) for r in rows)):
+                raise SummaryError("original_window_unavailable")
+        except IdentityError:
+            raise SummaryError("original_window_unavailable") from None
+        if sum(r["chars"] for r in rows) > MAX_SOURCE_CHARS:
+            raise SummaryError("whole_window_exceeds_trial_budget")
+        # Original memberships and record bodies are append-only. A later change
+        # in this branch can qualify an earlier fact even outside the four turns.
+        revision = hashlib.sha256()
+        for member in conn.execute("SELECT b.position,r.record_id,r.content_sha256 " + join +
+                                   " ORDER BY b.position,r.record_id", (branch, room, source)):
+            revision.update(compact(list(member)) + b"\n")
+        records, links = [], {}
+        for i, row in enumerate(rows, 1):
+            body = conn.execute("SELECT content FROM records_v1 WHERE id=?", (row["id"],)).fetchone()[0]
+            if hashlib.sha256(body.encode()).hexdigest() != row["content_sha256"]:
+                raise SummaryError("original_fingerprint_mismatch")
+            if not body.strip() or SECRET_MARKER.search(body):
+                raise SummaryError("whole_window_requires_private_inspection")
+            alias = f"m{i}"
+            phase = _content_phase(source, row["source_ref"])
+            records.append({"record_id": alias, "source_kind": source, "role": row["role"],
+                            "recorded_at": row["created_at"], "phase": phase, "content": body})
+            links[alias] = {"record_id": row["record_id"], "sha256": row["content_sha256"],
+                            "position": row["position"], "role": row["role"], "phase": phase}
+    prepared = book._encode_window(records)
+    evidence_author.bind_evidence(prepared, records)
+    dates = date_author.date_catalog(records, prepared["catalog"])
+    if edition == EDITION:
+        bodies = {row["record_id"]: row["content"] for row in records}
+        dates = {tid: entry for tid, entry in dates.items()
+                 if not _is_message_clock(bodies[entry["record_id"]], entry["date_start"])}
+    date_author.bind_dates(prepared, dates)
+    author.bind_timeline(prepared)
+    if edition == EDITION:
+        prepared["messages"][0]["content"] += (
+            "\n单独成行的消息落款只表示发言时间。原文说“你说过”时，保留谁在转述谁；"
+            "区分问候语和人的名字。角色清楚时写出发言者或被指的人，不猜姓名。")
+    # The writer only sees temporary IDs. Do not repeat source text in the date index.
+    payload = json.loads(prepared["messages"][1]["content"])
+    for row in payload["records"]:
+        del row["source_kind"]
+        if row["phase"]:
+            row["role"] += "/" + row["phase"]
+        del row["phase"]
+    for entry in payload["date_catalog"].values():
+        del entry["quote"]
+    prepared["messages"][1]["content"] = json.dumps(payload, ensure_ascii=False)
+    manifest = {"edition": edition, "selector": selector, "principal": gateway.agent_id,
+                "branch_sha256": revision.hexdigest(), "links": links, "source_chars": sum(r["chars"] for r in rows),
+                "recipe": author.RECIPE, "input_sha256": fingerprint(prepared["messages"]),
+                "contract_sha256": fingerprint(prepared["response_schema"])}
+    return manifest, records, prepared
+
+
+def freeze(gateway, directory, selector):
+    path = directory / "window.json"
+    edition = _read(path)["edition"] if path.is_file() else EDITION
+    manifest, _, _ = load_window(gateway, selector, edition=edition)
+    directory.mkdir(parents=True, exist_ok=True)
+    created = _publish(path, manifest)
+    if not created and _read(path) != manifest:
+        raise SummaryError("trial_already_bound_to_another_window")
+    return {"window": fingerprint(manifest), "records": len(manifest["links"]),
+            "source_chars": manifest["source_chars"], "reused": not created}
+
+
+def current(gateway, directory):
+    saved = _read(directory / "window.json")
+    if saved["principal"] != gateway.agent_id:
+        raise SummaryError("original_window_unavailable")
+    manifest, records, prepared = load_window(gateway, saved["selector"], edition=saved["edition"])
+    if manifest != saved:
+        raise SummaryError("window_changed_use_original_recall")
+    return manifest, records, prepared
+
+
+def submit(directory, manifest, *, window, provider, model, answer, revision_of=None):
+    if window != fingerprint(manifest):
+        raise SummaryError("wrong_author_window")
+    if not all(isinstance(x, str) and re.fullmatch(r"[\w.-]{1,96}", x) for x in (provider, model)):
+        raise SummaryError("invalid_author_identity")
+    if len(compact(answer)) > book.MAX_DRAFT_BYTES or SECRET_MARKER.search(compact(answer).decode()):
+        raise SummaryError("unsafe_or_oversize_answer")
+    receipt = {"window": window, "provider": provider, "model": model, "answer": answer}
+    path = directory / "first-answer.json"
+    if revision_of is None and provider in {"codex-session", "human"} and any(directory.glob("*-attempt.json")):
+        raise SummaryError("model_attempt_already_owns_first_answer")
+    if revision_of is not None:
+        first = _read(path)
+        if first["window"] != window or fingerprint(first) != revision_of:
+            raise SummaryError("wrong_revision_parent")
+        receipt["revision_of"] = revision_of
+        path = directory / "revised-answer.json"
+    created = _publish(path, receipt)
+    if not created and _read(path) != receipt:
+        raise SummaryError("recorded_answer_preserved")
+    return {"revised_answer" if revision_of else "first_answer": fingerprint(receipt), "reused": not created}
+
+
+def inspect_answer(directory, window, *, revised=False):
+    manifest, records, prepared = window
+    first = _read(directory / "first-answer.json")
+    receipt = _read(directory / "revised-answer.json") if revised else first
+    if first["window"] != fingerprint(manifest) or receipt["window"] != first["window"]:
+        raise SummaryError("wrong_author_window")
+    if revised and receipt.get("revision_of") != fingerprint(first):
+        raise SummaryError("wrong_revision_parent")
+    projected, dates = author.project_prepared(receipt["answer"], records, prepared)
+    identity = {"source_namespace": manifest["selector"]["source"], "room_id": manifest["selector"]["room"],
+                "branch_id": manifest["selector"]["branch"]}
+    audit = book._audit_draft(projected, records=records, catalog=prepared["catalog"], identity=identity,
+                              author={"provider": receipt["provider"], "model": receipt["model"], "recipe": author.RECIPE,
+                                      "prompt_sha256": hashlib.sha256(prepared["messages"][0]["content"].encode()).hexdigest()})
+    booklet = book._pack_events(audit, card_bytes=4096)
+    diagnostics = {"date": dates["errors"], "structure": audit["review"]["structural_errors"],
+                   "text_dates": evidence_author.inspect_text_dates(projected, prepared["catalog"], join_contiguous=True),
+                   "uncited_records": audit["review"]["uncited_records"], "blocked_events": booklet["blocked_events"]}
+    # A dated message may describe earlier events. V5 already binds each date
+    # to its exact occurrence; use that offset to distinguish standalone clocks
+    # from a date actually stated in the narrative, even on the same day.
+    bodies = {row["record_id"]: row["content"] for row in records}
+    for entry in dates["entries"]:
+        if not entry["date_roles"]:
+            continue
+        body = bodies[entry["record_id"]]
+        if _is_message_clock(body, entry["date_start"]):
+            diagnostics["date"].append({"code": "message_clock_used_as_event_date",
+                                        "item_id": entry["item_id"], "date_ref": entry["date_ref"]})
+    eligible = projected["status"] == "ok" and not any(diagnostics.values())
+    return receipt, audit, booklet, diagnostics, eligible
+
+
+def record_review(directory, window, *, answer_hash, passed, note, revised=False):
+    receipt, _, _, _, eligible = inspect_answer(directory, window, revised=revised)
+    if (fingerprint(receipt) != answer_hash or not isinstance(passed, bool) or not isinstance(note, str)
+            or not 1 <= len(note.strip()) <= 1200 or SECRET_MARKER.search(note)):
+        raise SummaryError("invalid_review")
+    if passed and not eligible:
+        raise SummaryError("mechanical_checks_require_original_fallback")
+    review = {"answer": answer_hash, "passed": passed, "note": note}
+    path = directory / ("revision-review.json" if revised else "review.json")
+    if not _publish(path, review) and _read(path) != review:
+        raise SummaryError("first_review_preserved")
+    return {"accepted_for_this_window": passed}
+
+
+def read_trial(directory, window, *, event=None, item=None, reviewing=False, first_only=False):
+    manifest, records, _ = window
+    if not (directory / "first-answer.json").is_file():
+        return {"status": "use_original_recall", "reason": "no_summary"}
+    revised = not first_only and (directory / "revised-answer.json").is_file()
+    try:
+        receipt, audit, booklet, diagnostics, eligible = inspect_answer(directory, window, revised=revised)
+    except SummaryError as exc:
+        return {"status": "use_original_recall", "reason": str(exc)}
+    review_path = directory / ("revision-review.json" if revised else "review.json")
+    review = _read(review_path) if review_path.is_file() else None
+    accepted = eligible and review and review["passed"] is True and review["answer"] == fingerprint(receipt)
+    if not accepted and not reviewing:
+        return {"status": "use_original_recall", "reason": "awaiting_or_failed_review"}
+    if event and item:
+        raise SummaryError("select_one_read_action")
+    if item:
+        packet = book._expand_item(audit, booklet, item_id=item, current_records=records,
+                                   identity=audit["source"], max_bytes=8192)
+        if "evidence" in packet:
+            for span in packet["evidence"].values():
+                link = manifest["links"][span["record_id"]]
+                metadata = packet["records"][span["record_id"]]
+                span.update(record_id=link["record_id"], expected_content_sha256=link["sha256"],
+                            recorded_at=metadata["recorded_at"], role=link["role"], phase=link["phase"])
+            del packet["records"]
+    elif event:
+        packet = book._select_events(audit, booklet, event_ids=[event], identity=audit["source"], max_bytes=8192)
+    else:
+        packet = {"events": [{"id": e["event_id"], "topic": e["topic"]} for e in audit["draft"]["events"]],
+                  "record_count": len(records), "source_kind": manifest["selector"]["source"]}
+        if audit["draft"]["uncertainties"]:
+            packet["global_uncertainties"] = audit["draft"]["uncertainties"]
+    if reviewing:
+        packet["diagnostics"] = diagnostics
+        packet["answer_fingerprint"] = fingerprint(receipt)
+    elif packet.get("status") == "unapproved_preview":
+        # The local caller already selected this window. Send the evidence and
+        # any necessary peers, without repeating the bookkeeping on each hop.
+        for key in ("schema", "book_id", "source", "semantic_passed", "production_accepted", "notice",
+                    "requested_event_ids", "author_status"):
+            packet.pop(key, None)
+        for key in ("relations", "global_uncertainties", "declared_gaps", "structural_errors", "history_refs"):
+            if not packet.get(key):
+                packet.pop(key, None)
+    packet["edition"] = "reviewer_revision" if revised else "first_answer"
+    packet.setdefault("status", "trial_directory")
+    if accepted and packet["status"] == "unapproved_preview":
+        packet["status"] = "reviewed_trial"
+    packet["reviewed_for_window"] = bool(accepted)
+    return packet
