@@ -222,6 +222,11 @@ def test_room_directory_serves_only_reviewed_windows_with_current_source_access(
     gateway, pilot_dir, scope = pilot
     directory = pilot_dir.parent / 'rooms' / 'fiction'
     plan = room.prepare(gateway, directory, scope['source'], scope['room'])
+    unanswered = room.audit_room(gateway, directory, plan)
+    assert unanswered['windows'] == {'no_parseable_first_draft': 1} and unanswered['source_records'] == 2
+    pointers = trial._read(directory / unanswered['file'])['first_drafts'][0]['fallback_originals']
+    assert [p['record_id'] for p in pointers] == ['fiction-3', 'fiction-4']
+    assert all(gateway.expand({k: p[k] for k in ('record_id', 'expected_content_sha256')})['content'] for p in pointers)
     start = plan['jobs'][0]['start']
     case = room.window_dir(directory, start)
     window = trial.current(gateway, case)

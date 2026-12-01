@@ -171,8 +171,14 @@ def audit_room(gateway, directory, plan):
             raise SummaryError('room_window_no_longer_matches')
         source_records += len(window[1])
         source_chars += window[0]['source_chars']
+        pointers = {rid: {'record_id': link['record_id'], 'expected_content_sha256': link['sha256'],
+                          'role': link['role'], 'phase': link['phase']} for rid, link in window[0]['links'].items()}
         if not (case_dir / 'first-answer.json').is_file():
             row['state'] = 'no_parseable_first_draft'
+            result_path = case_dir / 'room-result.json'
+            if result_path.is_file():
+                result = trial._read(result_path)
+                row['reason'] = result.get('reason', result['state'])
         else:
             try:
                 receipt, audit, _, diagnostics, eligible = trial.inspect_answer(case_dir, window)
@@ -202,11 +208,8 @@ def audit_room(gateway, directory, plan):
                     state = 'only_uncited_process'
                 else:
                     state = 'uncited_dialogue'
-                links = window[0]['links']
                 row.update(state=state, first_answer=trial.fingerprint(receipt), issues=codes,
-                           uncited_originals=[{'record_id': links[rid]['record_id'],
-                               'expected_content_sha256': links[rid]['sha256'], 'role': links[rid]['role'],
-                               'phase': links[rid]['phase']} for rid in missing])
+                           uncited_originals=[pointers[rid] for rid in missing])
                 review = case_dir / 'review.json'
                 if review.is_file():
                     verdict = trial._read(review)
@@ -215,6 +218,8 @@ def audit_room(gateway, directory, plan):
                 if (case_dir / 'revision-review.json').is_file():
                     if trial.read_trial(case_dir, window).get('reviewed_for_window'):
                         source_reviews['reviewed_local_revision'] += 1
+        if row['state'] in ('no_parseable_first_draft', 'invalid_draft'):
+            row['fallback_originals'] = [pointers[record['record_id']] for record in window[1]]
         groups[row['state']] += 1
         details.append(row)
     if (source_records, source_chars) != (plan['records'], plan['chars']):
