@@ -358,6 +358,69 @@ def test_old_room_preparation_reuses_frozen_writer_input_after_upgrade(pilot):
     assert "leading_clock" in rows[0]["spans"][0]
 
 
+def test_consecutive_sample_freezes_only_the_requested_positions(pilot):
+    from scripts import summary_room_trial as room
+
+    gateway, pilot_dir, scope = pilot
+    for i in range(5, 15):
+        add_row(pilot_dir.parent / "source #.sqlite3", i, f"第{i}段画画安排。")
+    directory = pilot_dir.parent / "rooms" / "excerpt"
+    args = gateway, directory, scope["source"], scope["room"]
+    for start, count in ((4, None), (None, 9), (2, 2), (4, 0), (4, 12)):
+        with pytest.raises(SummaryError, match="invalid_contiguous_trial_range"):
+            room.prepare(*args, start=start, count=count)
+    assert not directory.exists()
+    plan = room.prepare(*args, start=4, count=9)
+    assert plan["selection"] == {"start": 4, "count": 9}
+    assert plan["records"] == 9 and [(j["start"], j["count"]) for j in plan["jobs"]] == [(4, 8), (12, 1)]
+    positions = []
+    for job in plan["jobs"]:
+        manifest = trial.current(gateway, room.window_dir(directory, job["start"]))[0]
+        positions += sorted(link["position"] for link in manifest["links"].values())
+    assert positions == list(range(4, 13))
+    assert room.prepare(*args, start=4, count=9) == plan
+    with pytest.raises(SummaryError, match="use_another_trial"):
+        room.prepare(*args)
+    assert not room.window_dir(directory, 3).exists()
+    complete = directory.with_name("complete")
+    full_args = gateway, complete, scope["source"], scope["room"]
+    assert room.prepare(*full_args) == room.prepare(*full_args, start=3, count=12)
+
+
+def test_audit_pairs_a_correction_within_the_selected_range_only(pilot):
+    from scripts import summary_room_trial as room
+
+    gateway, pilot_dir, scope = pilot
+    db = pilot_dir.parent / "source #.sqlite3"
+    for position in range(5, 11):
+        add_row(db, position, "在等画室回复。")
+    add_row(db, 11, "之前我说桌子是小柏订的。")
+    add_row(db, 12, "我说反了，桌子是阿榛订的。")
+    for name, selection in (("whole", {}), ("last-two", {"start": 11, "count": 2})):
+        directory = pilot_dir.parent / "rooms" / name
+        plan = room.prepare(gateway, directory, scope["source"], scope["room"], **selection)
+        case = room.window_dir(directory, 11)
+        window = trial.current(gateway, case)
+        answer = draft(None)
+        answer["events"][0]["topic"] = "订桌的人"
+        fact = answer["events"][0]["facts"][0]
+        fact.update(text="据更正，桌子是阿榛订的。", statement_role="correction",
+                    event={"status": "happened", "occurred_at_ref": None},
+                    supersedes={"text": "先前说小柏订了桌子。", "evidence_ids": ["s1"]})
+        trial.submit(case, window[0], window=trial.fingerprint(window[0]), provider="human", model="test", answer=answer)
+        report = room.audit_room(gateway, directory, plan)
+        saved = trial._read(directory / report["file"])
+        expected = [] if selection else [{"previous_start": 3, "start": 11, "correction_items": ["e1.f1"]}]
+        assert saved["adjacent_correction_reviews"] == expected
+        assert report["adjacent_correction_pairs"] == len(expected)
+        assert saved["semantic_approval_granted"] is False and not room.reviewed_directory(gateway, directory, plan)["windows"]
+    with pytest.raises(SummaryError, match="room_window_no_longer_matches"):
+        room.audit_room(gateway, directory, {**plan, "branch": "other-branch"})
+    set_owner("fiction-12", "agt-peer", actor="test", db_path=gateway.db_path)
+    with pytest.raises(SummaryError, match="unavailable"):
+        room.audit_room(gateway, directory, plan)
+
+
 @pytest.mark.parametrize("provider", ["openai", "deepseek"])
 def test_same_material_first_call_only(pilot, monkeypatch, provider):
     gateway, directory, _ = pilot

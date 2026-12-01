@@ -30,7 +30,7 @@ def window_dir(directory, start):
     return directory.parent.parent / 'real-summary-windows' / f'{directory.name}-p{start}'
 
 
-def prepare(gateway, directory, source, room):
+def prepare(gateway, directory, source, room, *, start=None, count=None):
     with closing(_connect_readonly(gateway.db_path)) as conn:
         rows = conn.execute('''SELECT b.branch_id,b.position,length(r.content) AS chars
             FROM records_v1 r LEFT JOIN records_v1_branch_memberships b ON b.record_rowid=r.id
@@ -40,20 +40,34 @@ def prepare(gateway, directory, source, room):
     branch, first = rows[0]['branch_id'], rows[0]['position']
     if any(r['position'] != first + i for i, r in enumerate(rows)):
         raise SummaryError('room_positions_not_contiguous')
+    selection = None
+    if start is not None or count is not None:
+        if (type(start) is not int or type(count) is not int or count < 1
+                or start < first or start - first + count > len(rows)):
+            raise SummaryError('invalid_contiguous_trial_range')
+        if count < len(rows):
+            selection = {'start': start, 'count': count}
+            rows = rows[start - first:start - first + count]
+            first = start
+    plan_path = directory / 'room-plan.json'
+    if plan_path.is_file():
+        saved = trial._read(plan_path)
+        if (saved['source'], saved['room'], saved.get('selection')) != (source, room, selection):
+            raise SummaryError('room_plan_changed_use_another_trial')
     first_manifest = window_dir(directory, first) / 'window.json'
     edition = trial._read(first_manifest)['edition'] if first_manifest.is_file() else trial.EDITION
     jobs, branch_hash, offset = [], None, 0
     while offset < len(rows):
-        count = chars = 0
+        window_count = chars = 0
         for row in rows[offset:offset+8]:
             if chars + row['chars'] > trial.MAX_SOURCE_CHARS:
                 break
-            count += 1
+            window_count += 1
             chars += row['chars']
-        if not count:
+        if not window_count:
             raise SummaryError('whole_record_exceeds_window_limit')
-        start = first + offset
-        selector = dict(source=source, room=room, branch=branch, start=start, count=count)
+        window_start = first + offset
+        selector = dict(source=source, room=room, branch=branch, start=window_start, count=window_count)
         manifest, _, prepared = trial.load_window(gateway, selector, edition=edition)
         if branch_hash is not None and manifest['branch_sha256'] != branch_hash:
             raise SummaryError('room_changed_during_preparation')
@@ -62,21 +76,22 @@ def prepare(gateway, directory, source, room):
         upper = single.reservation_usd(payload, PROVIDER)
         if upper > Decimal('0.02'):
             raise SummaryError('whole_window_exceeds_per_call_reservation')
-        case_dir = window_dir(directory, start)
+        case_dir = window_dir(directory, window_start)
         case_dir.mkdir(parents=True, exist_ok=True)
         path = case_dir / 'window.json'
         if not trial._publish(path, manifest) and trial._read(path) != manifest:
             raise SummaryError('saved_window_differs_from_room')
-        jobs.append(dict(start=start, count=count, chars=chars, window=trial.fingerprint(manifest),
+        jobs.append(dict(start=window_start, count=window_count, chars=chars, window=trial.fingerprint(manifest),
                          request=trial.fingerprint(payload), reserved_usd=str(upper)))
-        offset += count
+        offset += window_count
     plan = dict(schema='echo-room-summary-trial-v1', provider=PROVIDER, model=MODEL, room=room,
                 source=source, branch=branch, branch_sha256=branch_hash, principal=gateway.agent_id,
                 records=len(rows), chars=sum(r['chars'] for r in rows), jobs=jobs,
                 reserved_usd=str(sum(Decimal(j['reserved_usd']) for j in jobs)))
+    if selection is not None:
+        plan['selection'] = selection
     directory.mkdir(parents=True, exist_ok=True)
-    path = directory / 'room-plan.json'
-    if not trial._publish(path, plan) and trial._read(path) != plan:
+    if not trial._publish(plan_path, plan) and trial._read(plan_path) != plan:
         raise SummaryError('room_plan_changed_use_another_trial')
     return plan
 
@@ -162,16 +177,22 @@ def report(directory, plan):
 
 def audit_room(gateway, directory, plan):
     """Replay first drafts against current originals; keep omissions distinct from fact errors."""
+    if gateway.agent_id != plan['principal']:
+        raise SummaryError('original_window_unavailable')
     groups, missing_phases, issues = Counter(), Counter(), Counter()
     required_phases = Counter()
     activity_originals = 0
     source_reviews = Counter()
     details, cited_spans, source_records, source_chars = [], 0, 0, 0
-    for job in plan['jobs']:
+    adjacent_corrections = []
+    for index, job in enumerate(plan['jobs']):
         case_dir = window_dir(directory, job['start'])
         row = dict(start=job['start'], window=job['window'])
         window = trial.current(gateway, case_dir)
-        if trial.fingerprint(window[0]) != job['window']:
+        expected = dict(source=plan['source'], room=plan['room'], branch=plan['branch'],
+                        start=job['start'], count=job['count'])
+        if (trial.fingerprint(window[0]) != job['window'] or window[0]['selector'] != expected
+                or window[0]['branch_sha256'] != plan['branch_sha256']):
             raise SummaryError('room_window_no_longer_matches')
         source_records += len(window[1])
         source_chars += window[0]['source_chars']
@@ -225,6 +246,15 @@ def audit_room(gateway, directory, plan):
                     state = 'uncited_dialogue'
                 row.update(state=state, first_answer=trial.fingerprint(receipt), issues=codes,
                            uncited_originals=original_only)
+                # A draft sees one window. Its own correction marker is a reason
+                # to review the preceding window too, even if both drafts parse.
+                corrections = [f"{event['event_id']}.f{n}" for event in audit['draft']['events']
+                               for n, fact in enumerate(event['facts'], 1) if fact['statement_role'] == 'correction']
+                if corrections and index:
+                    previous = plan['jobs'][index - 1]
+                    if previous['start'] + previous['count'] == job['start']:
+                        adjacent_corrections.append(dict(previous_start=previous['start'], start=job['start'],
+                                                         correction_items=corrections))
                 review = case_dir / 'review.json'
                 if review.is_file():
                     verdict = trial._read(review)
@@ -242,9 +272,10 @@ def audit_room(gateway, directory, plan):
     totals = dict(windows=dict(groups), source_records=source_records, source_chars=source_chars,
                   uncited_records_by_phase=dict(missing_phases), uncited_activity_in_originals=activity_originals,
                   still_requires_citation_by_phase=dict(required_phases),
-                  diagnostic_counts=dict(issues), exact_cited_spans=cited_spans, source_reviews=dict(source_reviews))
-    saved = dict(schema='echo-room-summary-source-audit-v2', plan=trial.fingerprint(plan), totals=totals,
-                 first_drafts=details, semantic_approval_granted=False)
+                  diagnostic_counts=dict(issues), exact_cited_spans=cited_spans, source_reviews=dict(source_reviews),
+                  adjacent_correction_pairs=len(adjacent_corrections))
+    saved = dict(schema='echo-room-summary-source-audit-v3', plan=trial.fingerprint(plan), totals=totals,
+                 first_drafts=details, adjacent_correction_reviews=adjacent_corrections, semantic_approval_granted=False)
     path = directory / ('audit-' + trial.fingerprint(saved) + '.json')
     trial._publish(path, saved)
     return {**totals, 'file': path.name}
@@ -346,6 +377,8 @@ def main():
     prepare_cmd = actions.add_parser('prepare')
     prepare_cmd.add_argument('--source', choices=sorted(trial.SOURCE_KINDS), required=True)
     prepare_cmd.add_argument('--room', required=True)
+    prepare_cmd.add_argument('--start', type=int, help='First archive position for a consecutive sample.')
+    prepare_cmd.add_argument('--count', type=int, help='Number of records to freeze from --start.')
     approve = actions.add_parser('fund')
     approve.add_argument('--plan', required=True)
     approve.add_argument('--cumulative-limit', type=Decimal, required=True)
@@ -363,9 +396,12 @@ def main():
         parser.error('invalid trial name')
     directory = single.transport.protected(single.PRIVATE_ROOT / 'real-summary-rooms' / args.trial)
     if args.action == 'prepare':
-        plan = prepare(ReadonlyGateway.from_environment(), directory, args.source, args.room)
+        plan = prepare(ReadonlyGateway.from_environment(), directory, args.source, args.room,
+                       start=args.start, count=args.count)
         result = {k: plan[k] for k in ('records', 'chars', 'reserved_usd')}
         result.update(plan=trial.fingerprint(plan), windows=len(plan['jobs']))
+        if 'selection' in plan:
+            result['selection'] = plan['selection']
     elif args.action == 'fund':
         result = fund(directory, args.plan, single.PRIVATE_ROOT / LEDGER_NAME,
                       cumulative_limit=args.cumulative_limit, room_limit=args.room_limit)
