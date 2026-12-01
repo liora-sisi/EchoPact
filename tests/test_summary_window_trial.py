@@ -93,6 +93,33 @@ def test_later_row_invalidates_even_when_selected_bodies_did_not_change(pilot):
         trial.current(gateway, directory)
 
 
+def test_writer_sees_message_clock_apart_from_narrative_and_can_still_cite_same_day(pilot):
+    gateway, directory, scope = pilot
+    db = directory.parent / "source #.sqlite3"
+    # Put the clock across the 240-character source boundary, retaining the original CRLF.
+    header = "\n" * 232 + "**2040-04-09 08:30（成都）**\r\n"
+    narrative = "我们是2040年4月9日去的。"
+    add_row(db, 5, header + narrative)
+    ticket = "2040-04-10 09:00\n这是车票上的发车时间。"
+    add_row(db, 6, ticket, role="user")
+    scope = {**scope, "count": 4}
+    _, _, previous = trial.load_window(gateway, scope, edition=trial.BODY_DATES_EDITION)
+    _, records, current = trial.load_window(gateway, scope)
+    old_rows = json.loads(previous["messages"][1]["content"])["records"]
+    rows = json.loads(current["messages"][1]["content"])["records"]
+    assert not any("leading_clock" in span for row in old_rows for span in row["spans"])
+    assert current["catalog"] == previous["catalog"]
+    for record, row in zip(records, rows, strict=True):
+        assert "".join(span.get("leading_clock", "") + span["text"] for span in row["spans"]) == record["content"]
+        for span in row["spans"]:
+            assert span.get("leading_clock", "") + span["text"] == current["catalog"][span["id"]]["quote"]
+    assert "".join(span.get("leading_clock", "") for span in rows[2]["spans"]) == header
+    assert "".join(span["text"] for span in rows[2]["spans"]) == narrative
+    dates = [item for item in current["date_catalog"].values() if item["record_id"] == rows[2]["record_id"]]
+    assert [(item["date"], item["date_start"]) for item in dates] == [("2040-04-09", len(header) + len("我们是"))]
+    assert rows[3]["spans"] == old_rows[3]["spans"]
+
+
 def test_related_reviewed_summary_keeps_uncited_original_searchable(pilot):
     gateway, directory, scope = pilot
     original = "画画要带的盒子，我们叫它月牙盒。"

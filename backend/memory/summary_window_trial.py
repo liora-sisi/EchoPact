@@ -23,7 +23,8 @@ from .records_v1 import _connect_readonly, _content_phase
 from .summary_reading_card import compact, fingerprint
 
 FIRST_EDITION = "private-contiguous-event-trial-v1"
-EDITION = "private-contiguous-event-trial-v2"
+BODY_DATES_EDITION = "private-contiguous-event-trial-v2"
+EDITION = "private-contiguous-event-trial-v3"
 SOURCE_KINDS = {"chatgpt-official-export-v1", "codex-app-server-v1"}
 MAX_SOURCE_CHARS = 8000
 MESSAGE_CLOCK = re.compile(
@@ -74,8 +75,27 @@ def _is_message_clock(body, offset):
     return MESSAGE_CLOCK.fullmatch(line) is not None
 
 
+def _label_leading_clock(spans, record):
+    if record["role"] != "assistant":
+        return
+    content = record["content"]
+    first_line, separator, rest = content.lstrip().partition("\n")
+    if not separator or not rest.strip() or not MESSAGE_CLOCK.fullmatch(first_line):
+        return
+    # Split only the writer's view. Each span retains its original ID and every character.
+    remaining = len(content) - len(rest)
+    for span in spans:
+        text = span["text"]
+        prefix = text[:remaining]
+        span["leading_clock"] = prefix
+        span["text"] = text[len(prefix):]
+        remaining -= len(prefix)
+        if not remaining:
+            break
+
+
 def load_window(gateway, selector, *, edition=EDITION):
-    if edition not in {FIRST_EDITION, EDITION}:
+    if edition not in {FIRST_EDITION, BODY_DATES_EDITION, EDITION}:
         raise SummaryError("unknown_private_trial_edition")
     if set(selector) != {"source", "room", "branch", "start", "count"}:
         raise SummaryError("invalid_window_selector")
@@ -121,19 +141,26 @@ def load_window(gateway, selector, *, edition=EDITION):
     prepared = book._encode_window(records)
     evidence_author.bind_evidence(prepared, records)
     dates = date_author.date_catalog(records, prepared["catalog"])
-    if edition == EDITION:
+    if edition != FIRST_EDITION:
         bodies = {row["record_id"]: row["content"] for row in records}
         dates = {tid: entry for tid, entry in dates.items()
                  if not _is_message_clock(bodies[entry["record_id"]], entry["date_start"])}
     date_author.bind_dates(prepared, dates)
     author.bind_timeline(prepared)
-    if edition == EDITION:
+    if edition != FIRST_EDITION:
         prepared["messages"][0]["content"] += (
             "\n单独成行的消息落款只表示发言时间。原文说“你说过”时，保留谁在转述谁；"
             "区分问候语和人的名字。角色清楚时写出发言者或被指的人，不猜姓名。")
+    if edition == EDITION:
+        prepared["messages"][0]["content"] += (
+            "\nleading_clock 单列了发言开头的钟点，recorded_at 是消息记录时间。写事情发生在哪天，"
+            "看 text 里怎样交代。只有留言时间时，事件日期留空，事实句直接写谁做了什么。同一天在正文另有明确依据时，"
+            "照常引用正文。")
     # The writer only sees temporary IDs. Do not repeat source text in the date index.
     payload = json.loads(prepared["messages"][1]["content"])
-    for row in payload["records"]:
+    for row, original in zip(payload["records"], records, strict=True):
+        if edition == EDITION:
+            _label_leading_clock(row["spans"], original)
         del row["source_kind"]
         if row["phase"]:
             row["role"] += "/" + row["phase"]
