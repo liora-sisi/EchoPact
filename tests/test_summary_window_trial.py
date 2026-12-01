@@ -93,6 +93,32 @@ def test_later_row_invalidates_even_when_selected_bodies_did_not_change(pilot):
         trial.current(gateway, directory)
 
 
+def test_related_reviewed_summary_keeps_uncited_original_searchable(pilot):
+    gateway, directory, scope = pilot
+    original = "画画要带的盒子，我们叫它月牙盒。"
+    add_row(directory.parent / "source #.sqlite3", 2, original)
+    directory = directory.parent / "painting-plans"
+    query = {"query": "上回说画画要带的盒子叫什么来着？", "detail": "brief", "include_projection": False}
+    before = gateway.recall(query)["memories"]
+    assert before[0]["record_id"] == "fiction-2"
+
+    # This reviewed window covers the painting plans. The box was named earlier.
+    trial.freeze(gateway, directory, scope)
+    window = trial.current(gateway, directory)
+    receipt = trial.submit(directory, window[0], window=trial.fingerprint(window[0]),
+                           provider="human", model="test", answer=draft())
+    trial.record_review(directory, window, answer_hash=receipt["first_answer"], passed=True, note="fixture")
+    card = trial.read_trial(directory, window, event="e1")
+    assert card["status"] == "reviewed_trial"
+    card_text = json.dumps(card, ensure_ascii=False)
+    assert "画画" in card_text and "月牙盒" not in card_text
+
+    hit = gateway.recall(query)["memories"][0]
+    assert hit["record_id"] == before[0]["record_id"]
+    page = gateway.expand({"record_id": hit["record_id"], "expected_content_sha256": before[0]["content_sha256"]})
+    assert page["content"] == original
+
+
 @pytest.mark.parametrize(("phase", "role", "text", "required"), [
     ("reasoning_recap", "assistant", "已思考 3s", False),
     ("reasoning_recap", "assistant", "Thought for 12 seconds", False),
