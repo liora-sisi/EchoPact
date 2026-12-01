@@ -24,9 +24,12 @@ from .summary_reading_card import compact, fingerprint
 
 FIRST_EDITION = "private-contiguous-event-trial-v1"
 BODY_DATES_EDITION = "private-contiguous-event-trial-v2"
-EDITION = "private-contiguous-event-trial-v3"
+CLOCKS_EDITION = "private-contiguous-event-trial-v3"
+EDITION = "private-contiguous-event-trial-v4"
 SOURCE_KINDS = {"chatgpt-official-export-v1", "codex-app-server-v1"}
 MAX_SOURCE_CHARS = 8000
+PROCESS_PHASES = {"thoughts", "reasoning_recap", "commentary"}
+PROCESS_PAGE_CHARS = 400
 MESSAGE_CLOCK = re.compile(
     r"\s*(?:(?:\*\*|__|\[)\s*)?(?:\d{4}-\d{1,2}-\d{1,2}|\d{4}年\d{1,2}月\d{1,2}日)"
     r"\s+\d{1,2}:\d{2}(?::\d{2})?(?:\s*[（(][^\r\n()（）]{1,24}[）)])?\s*(?:\*\*|__|\])?\s*")
@@ -34,6 +37,12 @@ _DURATION_NUMBER = r"(?:几|\d+(?:\.\d+)?)"
 DURATION_BADGE = re.compile(
     rf"(?:已?思考了?\s*{_DURATION_NUMBER}\s*(?:(?:分钟|m)(?:\s*{_DURATION_NUMBER}\s*(?:秒钟?|s))?|秒钟?|s)"
     r"|thought for\s+\d+(?:\.\d+)?\s*(?:(?:minutes?|m)(?:\s*\d+(?:\.\d+)?\s*(?:seconds?|s))?|seconds?|s))[。.]?", re.I)
+# Full, single-purpose display labels only. A clock value, second clause or
+# unknown tool description belongs to the reviewable text.
+CLOCK_LOOKUP = re.compile(
+    r"(?:获取|查询|检查)(?:(?:上海|北京|成都|本地)?当前|当前(?:上海|北京|成都|本地))"
+    r"(?:时间(?:信息)?|日期[与和]?时间)")
+TOOL_ACTIVITY = re.compile(r"(?:ran (?:[0-9]{1,3} )?commands?|searched the web)", re.I | re.ASCII)
 SECRET_MARKER = re.compile(
     r"sk-[A-Za-z0-9_-]{12,}|VENICE_INFERENCE_KEY_\w+|Bearer\s+[\w./+=-]{8,}|"
     r"-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----|gh[pousr]_[\w]{20,}|github_pat_\w+|"
@@ -95,8 +104,50 @@ def _label_leading_clock(spans, record):
             break
 
 
+def process_record_kind(row):
+    if row["role"] != "assistant" or row["phase"] not in PROCESS_PHASES:
+        return None
+    text = row["content"].strip()
+    if row["phase"] == "reasoning_recap" and DURATION_BADGE.fullmatch(text):
+        return "elapsed_time"
+    if row["source_kind"] == "chatgpt-official-export-v1" and row["phase"] == "thoughts":
+        # The export sometimes isolates its English UI tokens for bidirectional display.
+        label = text.replace("\u2068", "").replace("\u2069", "")
+        if CLOCK_LOOKUP.fullmatch(label) or TOOL_ACTIVITY.fullmatch(label):
+            return "activity_label"
+    return "process_text"
+
+
+def process_originals(window, *, record=None, offset=0):
+    """Read an original through an already permission- and fingerprint-checked window."""
+    manifest, rows, _ = window
+    if type(offset) is not int or offset < 0 or (record is None and offset):
+        raise SummaryError("invalid_process_offset")
+    entries = []
+    for row in rows:
+        kind = process_record_kind(row)
+        if kind is None:
+            continue
+        alias, text = row["record_id"], row["content"]
+        if record is None:
+            entries.append({"id": alias, "kind": kind, "phase": row["phase"], "chars": len(text),
+                            "preview": text[:48]})
+        elif alias == record:
+            if offset >= len(text):
+                raise SummaryError("invalid_process_offset")
+            end = min(offset + PROCESS_PAGE_CHARS, len(text))
+            link = manifest["links"][alias]
+            return {"status": "original_process_record", "id": alias, "kind": kind, "phase": row["phase"],
+                    "role": row["role"], "recorded_at": row["recorded_at"], "record_id": link["record_id"],
+                    "expected_content_sha256": link["sha256"], "offset": offset, "content": text[offset:end],
+                    "next_offset": end if end < len(text) else None}
+    if record is not None:
+        raise SummaryError("process_record_unavailable")
+    return {"status": "original_process_directory", "records": entries}
+
+
 def load_window(gateway, selector, *, edition=EDITION):
-    if edition not in {FIRST_EDITION, BODY_DATES_EDITION, EDITION}:
+    if edition not in {FIRST_EDITION, BODY_DATES_EDITION, CLOCKS_EDITION, EDITION}:
         raise SummaryError("unknown_private_trial_edition")
     if set(selector) != {"source", "room", "branch", "start", "count"}:
         raise SummaryError("invalid_window_selector")
@@ -152,16 +203,24 @@ def load_window(gateway, selector, *, edition=EDITION):
         prepared["messages"][0]["content"] += (
             "\n单独成行的消息落款只表示发言时间。原文说“你说过”时，保留谁在转述谁；"
             "区分问候语和人的名字。角色清楚时写出发言者或被指的人，不猜姓名。")
-    if edition == EDITION:
+    if edition in {CLOCKS_EDITION, EDITION}:
         prepared["messages"][0]["content"] += (
             "\nleading_clock 单列了发言开头的钟点，recorded_at 是消息记录时间。写事情发生在哪天，"
             "看 text 里怎样交代。只有留言时间时，事件日期留空，事实句直接写谁做了什么。同一天在正文另有明确依据时，"
             "照常引用正文。")
+    if edition == EDITION:
+        prepared["messages"][0]["content"] += (
+            "\n标记为 activity_label 或 elapsed_time 的显示记录可以从原文附页查看，可略写。"
+            "工具标题只能说明界面显示了这条活动。其余有字的过程记录仍须读到、保留重要内容及出处。"
+            "事件标题也核对谁做了什么。引述另一人的发言标为转述，问句保留未确认的意思。"
+            "已经发生与准备去做的事分成两条事实。")
     # The writer only sees temporary IDs. Do not repeat source text in the date index.
     payload = json.loads(prepared["messages"][1]["content"])
     for row, original in zip(payload["records"], records, strict=True):
-        if edition == EDITION:
+        if edition in {CLOCKS_EDITION, EDITION}:
             _label_leading_clock(row["spans"], original)
+        if edition == EDITION and (kind := process_record_kind(original)) is not None:
+            row["process_kind"] = kind
         del row["source_kind"]
         if row["phase"]:
             row["role"] += "/" + row["phase"]
@@ -236,13 +295,13 @@ def inspect_answer(directory, window, *, revised=False):
                               author={"provider": receipt["provider"], "model": receipt["model"], "recipe": author.RECIPE,
                                       "prompt_sha256": hashlib.sha256(prepared["messages"][0]["content"].encode()).hexdigest()})
     booklet = book._pack_events(audit, card_bytes=4096)
-    # Preserve the archived row and its position. The UI's elapsed-time label
-    # alone is not a missing fact; substantive recaps still require coverage.
-    badges = {row["record_id"] for row in records if row["phase"] == "reasoning_recap"
-              and row["role"] == "assistant" and DURATION_BADGE.fullmatch(row["content"].strip())}
+    # Display labels are delivered directly in the window's source supplement.
+    # Keep the author's original (possibly incomplete) citation inventory in the audit.
+    source_labels = {row["record_id"] for row in records
+                     if process_record_kind(row) in {"elapsed_time", "activity_label"}}
     diagnostics = {"date": dates["errors"], "structure": audit["review"]["structural_errors"],
                    "text_dates": evidence_author.inspect_text_dates(projected, prepared["catalog"], join_contiguous=True),
-                   "uncited_records": [rid for rid in audit["review"]["uncited_records"] if rid not in badges],
+                   "uncited_records": [rid for rid in audit["review"]["uncited_records"] if rid not in source_labels],
                    "blocked_events": booklet["blocked_events"]}
     # A dated message may describe earlier events. V5 already binds each date
     # to its exact occurrence; use that offset to distinguish standalone clocks
@@ -275,18 +334,20 @@ def record_review(directory, window, *, answer_hash, passed, note, revised=False
 
 def read_trial(directory, window, *, event=None, item=None, reviewing=False, first_only=False):
     manifest, records, _ = window
+    count = sum(row["role"] == "assistant" and row["phase"] in PROCESS_PHASES for row in records)
+    supplement = {"process_record_count": count} if count and not (event or item) else {}
     if not (directory / "first-answer.json").is_file():
-        return {"status": "use_original_recall", "reason": "no_summary"}
+        return {"status": "use_original_recall", "reason": "no_summary", **supplement}
     revised = not first_only and (directory / "revised-answer.json").is_file()
     try:
         receipt, audit, booklet, diagnostics, eligible = inspect_answer(directory, window, revised=revised)
     except SummaryError as exc:
-        return {"status": "use_original_recall", "reason": str(exc)}
+        return {"status": "use_original_recall", "reason": str(exc), **supplement}
     review_path = directory / ("revision-review.json" if revised else "review.json")
     review = _read(review_path) if review_path.is_file() else None
     accepted = eligible and review and review["passed"] is True and review["answer"] == fingerprint(receipt)
     if not accepted and not reviewing:
-        return {"status": "use_original_recall", "reason": "awaiting_or_failed_review"}
+        return {"status": "use_original_recall", "reason": "awaiting_or_failed_review", **supplement}
     if event and item:
         raise SummaryError("select_one_read_action")
     if item:
@@ -303,7 +364,7 @@ def read_trial(directory, window, *, event=None, item=None, reviewing=False, fir
         packet = book._select_events(audit, booklet, event_ids=[event], identity=audit["source"], max_bytes=8192)
     else:
         packet = {"events": [{"id": e["event_id"], "topic": e["topic"]} for e in audit["draft"]["events"]],
-                  "record_count": len(records), "source_kind": manifest["selector"]["source"]}
+                  "record_count": len(records), "source_kind": manifest["selector"]["source"], **supplement}
         if audit["draft"]["uncertainties"]:
             packet["global_uncertainties"] = audit["draft"]["uncertainties"]
     if reviewing:

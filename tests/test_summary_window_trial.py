@@ -255,7 +255,7 @@ def test_room_directory_serves_only_reviewed_windows_with_current_source_access(
     ("final_answer", "assistant", "已思考 3s", True),
     ("reasoning_recap", "user", "已思考 3s", True),
 ])
-def test_only_a_duration_badge_can_remain_uncited(pilot, phase, role, text, required):
+def test_elapsed_time_exemption_requires_a_duration_only_assistant_recap(pilot, phase, role, text, required):
     gateway, directory, scope = pilot
     add_row(directory.parent / "source #.sqlite3", 5, text, phase=phase, role=role)
     directory = directory.parent / "extended"
@@ -267,6 +267,95 @@ def test_only_a_duration_badge_can_remain_uncited(pilot, phase, role, text, requ
     assert "m3" in audit["review"]["uncited_records"]
     assert ("m3" in diagnostics["uncited_records"]) == required
     assert eligible == (not required)
+
+
+def test_activity_labels_link_to_exact_originals_but_never_approve_a_draft(pilot, monkeypatch, capsys):
+    from scripts import summary_room_trial as room
+
+    gateway, pilot_dir, scope = pilot
+    private_root = pilot_dir.parent
+    original = "\u2068Ran\u2069 \u2068\u20682\u2069 commands\u2069"
+    add_row(private_root / "source #.sqlite3", 5, original, phase="thoughts")
+    add_row(private_root / "source #.sqlite3", 6, "获取上海当前时间", phase="thoughts")
+    directory = private_root / "real-summary-rooms" / "activity"
+    plan = room.prepare(gateway, directory, scope["source"], scope["room"])
+    case = room.window_dir(directory, scope["start"])
+    window = trial.current(gateway, case)
+    source = json.loads(window[2]["messages"][1]["content"])
+    assert [row.get("process_kind") for row in source["records"]] == [None, None, "activity_label", "activity_label"]
+    receipt = trial.submit(case, window[0], window=trial.fingerprint(window[0]), provider="human", model="test", answer=draft())
+    _, audit, _, diagnostics, ready = trial.inspect_answer(case, window)
+    assert ready and not diagnostics["uncited_records"] and audit["review"]["uncited_records"] == ["m3", "m4"]
+    assert not room.reviewed_directory(gateway, directory, plan)["windows"]
+    assert trial.read_trial(case, window) == {"status": "use_original_recall",
+                                             "reason": "awaiting_or_failed_review", "process_record_count": 2}
+    replay = room.audit_room(gateway, directory, plan)
+    assert replay["uncited_activity_in_originals"] == 2 and replay["uncited_records_by_phase"] == {"thoughts": 2}
+    assert replay["still_requires_citation_by_phase"] == {} and replay["source_reviews"] == {}
+    row = trial._read(directory / replay["file"])["first_drafts"][0]
+    assert [p["id"] for p in row["uncited_originals"] if p["delivery"] == "original_activity"] == ["m3", "m4"]
+
+    monkeypatch.setattr(cli, "PRIVATE_ROOT", private_root)
+    monkeypatch.setenv("ECHO_PACT_MCP_DB_PATH", str(gateway.db_path))
+    monkeypatch.setenv("ECHO_PACT_MCP_AGENT_ID", gateway.agent_id)
+    args = ["--trial", case.name, "process"]
+    assert cli.main(args) == 0
+    links = json.loads(capsys.readouterr().out)["records"]
+    assert [(link["id"], link["preview"]) for link in links] == [("m3", original), ("m4", "获取上海当前时间")]
+    assert cli.main([*args, "--record", "m3"]) == 0
+    page = json.loads(capsys.readouterr().out)
+    assert page["content"] == original and page["next_offset"] is None
+    assert gateway.expand({k: page[k] for k in ("record_id", "expected_content_sha256")})["content"] == original
+    trial.record_review(case, window, answer_hash=receipt["first_answer"], passed=False, note="semantic error")
+    assert not room.reviewed_directory(gateway, directory, plan)["windows"]
+    set_owner("fiction-5", "agt-peer", actor="test", db_path=gateway.db_path)
+    assert cli.main([*args, "--record", "m3"]) == 2
+    assert "content" not in json.loads(capsys.readouterr().out)
+
+
+def test_substantive_process_even_with_clock_words_keeps_its_review_gate_and_full_text(pilot):
+    gateway, pilot_dir, scope = pilot
+    body = "获取当前时间。她后来取消了订单。\r\n" + "还在等答复。" * 80
+    add_row(pilot_dir.parent / "source #.sqlite3", 5, body, phase="thoughts")
+    directory = pilot_dir.parent / "meaningful"
+    trial.freeze(gateway, directory, {**scope, "count": 3})
+    window = trial.current(gateway, directory)
+    trial.submit(directory, window[0], window=trial.fingerprint(window[0]), provider="human", model="test", answer=draft())
+    _, _, _, diagnostics, ready = trial.inspect_answer(directory, window)
+    assert not ready and diagnostics["uncited_records"] == ["m3"]
+    first = trial.process_originals(window, record="m3")
+    second = trial.process_originals(window, record="m3", offset=first["next_offset"])
+    assert first["kind"] == "process_text" and first["content"] + second["content"] == body
+    assert second["next_offset"] is None
+    with pytest.raises(SummaryError, match="process_record_unavailable"):
+        trial.process_originals(window, record="m1")
+    with pytest.raises(SummaryError, match="invalid_process_offset"):
+        trial.process_originals(window, record="m3", offset=len(body))
+    row = window[1][2]
+    assert trial.process_record_kind({**row, "content": "确认餐食打包时间"}) == "process_text"
+    for phase, role, expected in (("final_answer", "assistant", None), ("thoughts", "user", None),
+                                  ("commentary", "assistant", "process_text")):
+        assert trial.process_record_kind({**row, "phase": phase, "role": role, "content": "获取当前时间"}) == expected
+    assert trial.process_record_kind({**row, "source_kind": "codex-app-server-v1", "content": "Ran commands"}) == "process_text"
+
+
+def test_old_room_preparation_reuses_frozen_writer_input_after_upgrade(pilot):
+    from scripts import summary_room_trial as room
+
+    gateway, pilot_dir, scope = pilot
+    directory = pilot_dir.parent / "rooms" / "legacy"
+    case = room.window_dir(directory, scope["start"])
+    case.mkdir(parents=True)
+    add_row(pilot_dir.parent / "source #.sqlite3", 5, "获取当前时间", phase="thoughts")
+    old, _, prepared = trial.load_window(gateway, {**scope, "count": 3}, edition=trial.CLOCKS_EDITION)
+    trial._publish(case / "window.json", old)
+    plan = room.prepare(gateway, directory, scope["source"], scope["room"])
+    original_payload = cli._request(prepared, room.PROVIDER, room.MODEL)
+    assert plan["jobs"][0]["request"] == trial.fingerprint(original_payload)
+    assert plan["jobs"][0]["window"] == trial.fingerprint(old)
+    rows = json.loads(trial.current(gateway, case)[2]["messages"][1]["content"])["records"]
+    assert all("process_kind" not in row for row in rows)
+    assert "leading_clock" in rows[0]["spans"][0]
 
 
 @pytest.mark.parametrize("provider", ["openai", "deepseek"])

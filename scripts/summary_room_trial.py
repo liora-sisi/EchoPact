@@ -40,6 +40,8 @@ def prepare(gateway, directory, source, room):
     branch, first = rows[0]['branch_id'], rows[0]['position']
     if any(r['position'] != first + i for i, r in enumerate(rows)):
         raise SummaryError('room_positions_not_contiguous')
+    first_manifest = window_dir(directory, first) / 'window.json'
+    edition = trial._read(first_manifest)['edition'] if first_manifest.is_file() else trial.EDITION
     jobs, branch_hash, offset = [], None, 0
     while offset < len(rows):
         count = chars = 0
@@ -52,7 +54,7 @@ def prepare(gateway, directory, source, room):
             raise SummaryError('whole_record_exceeds_window_limit')
         start = first + offset
         selector = dict(source=source, room=room, branch=branch, start=start, count=count)
-        manifest, _, prepared = trial.load_window(gateway, selector)
+        manifest, _, prepared = trial.load_window(gateway, selector, edition=edition)
         if branch_hash is not None and manifest['branch_sha256'] != branch_hash:
             raise SummaryError('room_changed_during_preparation')
         branch_hash = manifest['branch_sha256']
@@ -161,6 +163,8 @@ def report(directory, plan):
 def audit_room(gateway, directory, plan):
     """Replay first drafts against current originals; keep omissions distinct from fact errors."""
     groups, missing_phases, issues = Counter(), Counter(), Counter()
+    required_phases = Counter()
+    activity_originals = 0
     source_reviews = Counter()
     details, cited_spans, source_records, source_chars = [], 0, 0, 0
     for job in plan['jobs']:
@@ -196,7 +200,18 @@ def audit_room(gateway, directory, plan):
                         cited_spans += 1
                 missing = diagnostics['uncited_records']
                 phases = [sources[rid]['phase'] or sources[rid]['role'] for rid in missing]
-                missing_phases.update(phases)
+                required_phases.update(phases)
+                original_only = []
+                for rid in audit['review']['uncited_records']:
+                    kind = trial.process_record_kind(sources[rid])
+                    if kind == 'elapsed_time':
+                        continue
+                    pointer = pointers[rid]
+                    if kind == 'activity_label':
+                        pointer = {**pointer, 'delivery': 'original_activity', 'id': rid}
+                        activity_originals += 1
+                    missing_phases[pointer['phase'] or pointer['role']] += 1
+                    original_only.append(pointer)
                 codes = [item.get('code', name) if isinstance(item, dict) else name
                          for name, values in diagnostics.items() if name != 'uncited_records' for item in values]
                 issues.update(codes)
@@ -209,7 +224,7 @@ def audit_room(gateway, directory, plan):
                 else:
                     state = 'uncited_dialogue'
                 row.update(state=state, first_answer=trial.fingerprint(receipt), issues=codes,
-                           uncited_originals=[pointers[rid] for rid in missing])
+                           uncited_originals=original_only)
                 review = case_dir / 'review.json'
                 if review.is_file():
                     verdict = trial._read(review)
@@ -225,9 +240,10 @@ def audit_room(gateway, directory, plan):
     if (source_records, source_chars) != (plan['records'], plan['chars']):
         raise SummaryError('room_window_totals_changed')
     totals = dict(windows=dict(groups), source_records=source_records, source_chars=source_chars,
-                  uncited_records_by_phase=dict(missing_phases),
+                  uncited_records_by_phase=dict(missing_phases), uncited_activity_in_originals=activity_originals,
+                  still_requires_citation_by_phase=dict(required_phases),
                   diagnostic_counts=dict(issues), exact_cited_spans=cited_spans, source_reviews=dict(source_reviews))
-    saved = dict(schema='echo-room-summary-source-audit-v1', plan=trial.fingerprint(plan), totals=totals,
+    saved = dict(schema='echo-room-summary-source-audit-v2', plan=trial.fingerprint(plan), totals=totals,
                  first_drafts=details, semantic_approval_granted=False)
     path = directory / ('audit-' + trial.fingerprint(saved) + '.json')
     trial._publish(path, saved)
@@ -254,7 +270,10 @@ def reviewed_directory(gateway, directory, plan, *, after=-1, limit=8):
         if card.get('reviewed_for_window'):
             if len(pages) == limit:
                 return {'windows': pages, 'next_after': pages[-1]['start'], 'original_recall_available': True}
-            pages.append({'start': job['start'], 'trial': case_dir.name, 'edition': card['edition'], 'events': card['events']})
+            entry = {'start': job['start'], 'trial': case_dir.name, 'edition': card['edition'], 'events': card['events']}
+            if 'process_record_count' in card:
+                entry['process_record_count'] = card['process_record_count']
+            pages.append(entry)
     return {'windows': pages, 'next_after': None, 'original_recall_available': True}
 
 

@@ -166,6 +166,9 @@ def main(argv=None):
         choice.add_argument("--event")
         choice.add_argument("--item")
         command.add_argument("--first", action="store_true", help="Read the preserved first response.")
+    process = commands.add_parser("process", help="List archived process rows, or read one original page.")
+    process.add_argument("--record", help="A row ID returned by this window's process directory.")
+    process.add_argument("--offset", type=int, default=0)
     review = commands.add_parser("review")
     review.add_argument("--answer", required=True, help="Fingerprint shown by submit or inspect.")
     review.add_argument("--revision", action="store_true")
@@ -201,6 +204,8 @@ def main(argv=None):
             elif args.command == "review":
                 result = trial.record_review(directory, window, answer_hash=args.answer,
                                              passed=args.verdict == "pass", note=args.note, revised=args.revision)
+            elif args.command == "process":
+                result = trial.process_originals(window, record=args.record, offset=args.offset)
             else:
                 result = trial.read_trial(directory, window, event=args.event, item=args.item,
                                           reviewing=args.command == "inspect", first_only=args.first)
