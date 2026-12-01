@@ -20,6 +20,7 @@ from . import summary_event_booklet as book
 from .caretaker_summary import SummaryError
 from .identity import IdentityError, can_read_record
 from .records_v1 import _connect_readonly, _content_phase
+from .reviewed_topics import BRANCH_ROWS, branch_fingerprint
 from .summary_reading_card import compact, fingerprint
 
 FIRST_EDITION = "private-contiguous-event-trial-v1"
@@ -162,12 +163,10 @@ def load_window(gateway, selector, *, edition=EDITION):
             or type(count) is not int or not 1 <= count <= max_count
             or type(start) is not int or not 0 <= start <= min(2**63-9, 2**63-count)):
         raise SummaryError("invalid_window_selector")
-    join = """FROM records_v1_branch_memberships b JOIN records_v1 r ON r.id=b.record_rowid
-              WHERE b.branch_id=? AND r.conversation_id=? AND r.source_kind=?"""
     with closing(_connect_readonly(gateway.db_path)) as conn:
         conn.execute("BEGIN")
         rows = conn.execute("""SELECT b.position,r.id,r.record_id,r.role,r.source_ref,r.created_at,
-            r.content_sha256,length(r.content) AS chars """ + join +
+            r.content_sha256,length(r.content) AS chars """ + BRANCH_ROWS +
             " AND b.position BETWEEN ? AND ? ORDER BY b.position,r.id",
             (branch, room, source, start, start+count-1)).fetchall()
         try:
@@ -180,10 +179,7 @@ def load_window(gateway, selector, *, edition=EDITION):
             raise SummaryError("whole_window_exceeds_trial_budget")
         # Original memberships and record bodies are append-only. A later change
         # in this branch can qualify an earlier fact even outside the four turns.
-        revision = hashlib.sha256()
-        for member in conn.execute("SELECT b.position,r.record_id,r.content_sha256 " + join +
-                                   " ORDER BY b.position,r.record_id", (branch, room, source)):
-            revision.update(compact(list(member)) + b"\n")
+        revision = branch_fingerprint(conn, (branch, room, source))
         records, links = [], {}
         for i, row in enumerate(rows, 1):
             body = conn.execute("SELECT content FROM records_v1 WHERE id=?", (row["id"],)).fetchone()[0]
@@ -259,7 +255,7 @@ def load_window(gateway, selector, *, edition=EDITION):
         del entry["quote"]
     prepared["messages"][1]["content"] = json.dumps(payload, ensure_ascii=False)
     manifest = {"edition": edition, "selector": selector, "principal": gateway.agent_id,
-                "branch_sha256": revision.hexdigest(), "links": links, "source_chars": sum(r["chars"] for r in rows),
+                "branch_sha256": revision, "links": links, "source_chars": sum(r["chars"] for r in rows),
                 "recipe": author.RECIPE, "input_sha256": fingerprint(prepared["messages"]),
                 "contract_sha256": fingerprint(prepared["response_schema"])}
     if edition == JOINED_EDITION:

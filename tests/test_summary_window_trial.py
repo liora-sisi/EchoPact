@@ -146,6 +146,83 @@ def test_related_reviewed_summary_keeps_uncited_original_searchable(pilot):
     assert page["content"] == original
 
 
+@pytest.mark.parametrize("invalidation", ["hidden", "appended", "damaged"])
+def test_global_brief_reviews_topic_without_displacing_originals(pilot, invalidation):
+    from dataclasses import replace
+    from scripts.summary_topic_index import publish
+
+    gateway, directory, _ = pilot
+    window = trial.current(gateway, directory)
+    answer = draft()
+    answer["events"][0]["topic"] = "先前的看展与后来的画画"
+    receipt = trial.submit(directory, window[0], window=trial.fingerprint(window[0]),
+                           provider="human", model="test", answer=answer)
+    target = directory.parent / "topics"
+    with pytest.raises(SummaryError, match="needs_source_review"):
+        publish(gateway, [directory], target)
+    trial.record_review(directory, window, answer_hash=receipt["first_answer"], passed=True, note="checked")
+    path = publish(gateway, [directory], target)
+    assert publish(gateway, [directory], target) == path
+    with pytest.raises(SummaryError, match="overlapping"):
+        publish(gateway, [directory, directory], target)
+    assert "刚确认" not in path.read_text(encoding="utf-8")
+
+    aided = replace(gateway, reviewed_topic_index=str(path))
+    query = {"query": "我们上回是去画画还是看展来着？", "detail": "brief", "include_projection": False}
+    original = gateway.recall(query)
+    result = aided.recall(query)
+    hint = result.pop("reviewed_topic")
+    assert result == original
+    from backend.memory import reviewed_topics
+    rival = [{"record_id": "another-room", "content": "我们改成先看展，下周再画画。"}]
+    assert reviewed_topics.lookup(path, gateway.db_path, gateway.agent_id, query["query"], original, rival) is None
+    assert hint["topic"] == answer["events"][0]["topic"]
+    for pointer in hint["originals"]:
+        assert gateway.expand(pointer["expand"])["content"] in {r["content"] for r in window[1]}
+    assert "reviewed_topic" not in aided.recall({**query, "as_of": "2040-04-06T12:00:00+08:00"})
+    assert "reviewed_topic" not in aided.recall({**query, "detail": "full"})
+    assert "reviewed_topic" not in replace(aided, agent_id="agt-peer").recall(query)
+
+    if invalidation == "hidden":
+        set_owner("fiction-3", "agt-peer", actor="test", db_path=gateway.db_path)
+    elif invalidation == "appended":
+        add_row(directory.parent / "source #.sqlite3", 5, "后来我们又改了主意。")
+    else:
+        path.write_bytes(path.read_bytes() + b" ")
+    assert aided.recall(query) == gateway.recall(query)
+
+
+def test_reviewed_topics_abstain_for_tied_or_single_clues():
+    from backend.memory.reviewed_topics import _find_topic
+
+    event = {"topic": "看展和画画"}
+    index = {"windows": [{"events": [event, {"topic": "画画与看展"}]}]}
+    assert _find_topic(index, "上回是去看展还是画画呀") is None
+    index["windows"][0]["events"].pop()
+    assert _find_topic(index, "上回去看展呀") is None
+    assert _find_topic(index, "上回是去看展还是画画呀")[1] == event
+    assert _find_topic(index, "上一间房说的看展和画画是什么") is None
+
+
+def test_topic_pointer_keeps_recommendation_and_adjacent_qualifier(pilot):
+    from contextlib import closing
+    from backend.memory import reviewed_topics
+
+    gateway, directory, scope = pilot
+    opening = "先取雨伞，再逛展厅。"
+    first = opening.ljust(240, "。")
+    second = "如果先逛展厅，出门以后还得回来。"
+    add_row(directory.parent / "source #.sqlite3", 5, first + second)
+    manifest, _, _ = trial.load_window(gateway, {**scope, "start": 5, "count": 1})
+    link = manifest["links"]["m1"]
+    window = {**manifest["selector"], "branch_sha256": manifest["branch_sha256"],
+              "members": [[link["record_id"], link["sha256"]]]}
+    event = {"topic": "雨伞与展厅", "spans": [[0, 0, 240], [0, 240, len(second)]]}
+    with closing(reviewed_topics._connect_readonly(gateway.db_path)) as conn:
+        result = reviewed_topics._source_pointers(conn, gateway.agent_id, (window, event, {"雨伞", "展厅", "出门"}))
+    assert gateway.expand(result["originals"][0]["expand"])["content"] == first + second
+
+
 def test_room_preparation_funding_and_resume_bill_each_frozen_request_once(pilot, monkeypatch):
     from decimal import Decimal
     from shutil import copyfile

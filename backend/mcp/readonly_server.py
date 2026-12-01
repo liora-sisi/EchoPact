@@ -17,6 +17,7 @@ from typing import Any, Dict, Mapping, Optional
 
 from backend.mcp.recall_packets import (
     MAX_RECORD_ID_CHARS,
+    _fits_brief,
     brief_result,
     content_hash,
     json_bytes,
@@ -30,6 +31,7 @@ from backend.memory.event_timeline import (
 )
 from backend.memory.identity import IdentityError, can_read_record, visible_coverage
 from backend.memory.records_v1 import _connect_readonly
+from backend.memory import reviewed_topics
 from backend.memory.speech_query_rescue import SpeechQueryRescuePolicy
 
 
@@ -97,7 +99,9 @@ SERVER_INSTRUCTIONS = (
     "cannot write, delete, migrate or change identity; it returns only records "
     "visible to its fixed startup agent. Start retrieval with detail='brief' "
     "to receive a bounded candidate list. Previews are not generated summaries "
-    "or complete evidence. Use expand_record with the selected record_id and "
+    "or complete evidence. An optional reviewed_topic is a secondary search hint. "
+    "Use originals[].expand as expand_record arguments before drawing conclusions; "
+    "the independently ranked memories remain available. Use expand_record with the selected record_id and "
     "expected_content_sha256 to read that exact original, following next_offset "
     "only when needed. Never re-search to stand in for an exact expansion. "
     "Use detail='full' for the existing audit view when omitted context, "
@@ -293,6 +297,7 @@ class ReadonlyGateway:
     db_path: str
     agent_id: str
     speech_query_policy: Optional[SpeechQueryRescuePolicy] = None
+    reviewed_topic_index: Optional[str] = None
 
     @classmethod
     def from_environment(cls) -> "ReadonlyGateway":
@@ -302,7 +307,7 @@ class ReadonlyGateway:
             raise GatewayConfigError("ECHO_PACT_MCP_DB_PATH is not configured")
         if not agent_id:
             raise GatewayConfigError("ECHO_PACT_MCP_AGENT_ID is not configured")
-        return cls(db_path=db_path, agent_id=agent_id)
+        return cls(db_path=db_path, agent_id=agent_id, reviewed_topic_index=reviewed_topics.configured_index())
 
     def coverage(self) -> Dict[str, Any]:
         conn = _connect_readonly(self.db_path)
@@ -357,7 +362,15 @@ class ReadonlyGateway:
             reference_time_source=reference_time_source,
             speech_query_policy=self.speech_query_policy,
         )
-        return brief_result(result) if detail == "brief" else _bounded_result(result)
+        if detail == "full":
+            return _bounded_result(result)
+        packet = brief_result(result)
+        if self.reviewed_topic_index and as_of is None:
+            hint = reviewed_topics.lookup(self.reviewed_topic_index, self.db_path, self.agent_id, query, packet,
+                                         result.get("memories") or [])
+            if hint and _fits_brief({**packet, "reviewed_topic": hint}):
+                packet["reviewed_topic"] = hint
+        return packet
 
     def expand(self, arguments: Mapping[str, Any]) -> Dict[str, Any]:
         if set(arguments) - {"record_id", "expected_content_sha256", "offset", "length", "include_event_time"}:

@@ -1,0 +1,78 @@
+"""Publish only reviewed topic labels and citation positions to a private, immutable file."""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+
+from backend.mcp.readonly_server import ReadonlyGateway
+from backend.memory import reviewed_topics, summary_window_trial as trial
+from backend.memory.caretaker_summary import SummaryError
+from backend.memory.summary_reading_card import compact, fingerprint
+from scripts.prepare_summary_comprehensive_comparison import PRIVATE_ROOT
+
+
+def publish(gateway, directories, destination):
+    windows, covered = [], set()
+    for directory in directories:
+        window = trial.current(gateway, directory)
+        manifest, records, prepared = window
+        view = trial.read_trial(directory, window)
+        if not view.get("reviewed_for_window"):
+            raise SummaryError("window_needs_source_review")
+        revised = view["edition"] == "reviewer_revision"
+        receipt = trial._read(directory / ("revised-answer.json" if revised else "first-answer.json"))
+        members = [[manifest["links"][r["record_id"]]["record_id"], manifest["links"][r["record_id"]]["sha256"]]
+                   for r in records]
+        scope = manifest["selector"]
+        positions = {(scope["source"], scope["room"], scope["branch"], pos)
+                     for pos in range(scope["start"], scope["start"] + len(members))}
+        if covered.intersection(positions):
+            raise SummaryError("overlapping_reviewed_windows")
+        covered.update(positions)
+        indices = {r["record_id"]: i for i, r in enumerate(records)}
+        events = []
+        for event in receipt["answer"]["events"]:
+            spans = set()
+            for fact in event["facts"]:
+                refs = list(fact["evidence_ids"])
+                if fact["supersedes"]:
+                    refs.extend(fact["supersedes"]["evidence_ids"])
+                for ref in refs:
+                    span = prepared["catalog"][ref]
+                    spans.add((indices[span["record_id"]], span["start"], span["end"] - span["start"]))
+            events.append({"topic": event["topic"], "spans": sorted(spans)})
+        windows.append({**scope, "members": members, "events": events, "answer": fingerprint(receipt),
+                        "branch_sha256": manifest["branch_sha256"]})
+    if not windows:
+        raise SummaryError("empty_reviewed_topic_index")
+    windows.sort(key=lambda w: (w["source"], w["room"], w["branch"], w["start"]))
+    index = {"schema": reviewed_topics.SCHEMA, "principal": gateway.agent_id, "windows": windows}
+    if len(compact(index)) > reviewed_topics.MAX_INDEX_BYTES:
+        raise SummaryError("reviewed_topic_index_exceeds_budget")
+    destination.mkdir(parents=True, exist_ok=True)
+    path = destination / f"reviewed-topics-{fingerprint(index)}.json"
+    if not trial._publish(path, index) and path.read_bytes() != compact(index):
+        raise SummaryError("existing_reviewed_topic_index_differs")
+    return path
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("trials", nargs="+", help="Names of reviewed windows in the private trial cabinet.")
+    args = parser.parse_args()
+    root = (PRIVATE_ROOT / "real-summary-windows").resolve()
+    windows = []
+    for name in args.trials:
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,79}", name):
+            parser.error("invalid trial name")
+        directory = (root / name).resolve(strict=True)
+        if directory.parent != root:
+            parser.error("trial outside private cabinet")
+        windows.append(directory)
+    path = publish(ReadonlyGateway.from_environment(), windows, PRIVATE_ROOT / "real-summary-search" / "indexes")
+    print(json.dumps({"index": path.name, "windows": len(windows)}, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()
