@@ -1,0 +1,125 @@
+"""Official exports can rotate leaf IDs. Only a complete, identical prefix is reusable."""
+import json
+
+import pytest
+
+from backend.mcp.readonly_server import ReadonlyGateway
+from backend.memory import summary_window_trial as trial
+from backend.memory.caretaker_summary import SummaryError
+from backend.memory.identity import register_agent, set_owner
+from backend.memory.records_v1 import import_record_package
+from scripts import summary_room_trial as room
+from scripts import summary_review_assist as assist
+
+
+ROOM = "chatgpt-official:fiction"
+SOURCE = "chatgpt-official-export-v1"
+
+
+def official(tmp_path, suffix, messages, *, edit=None):
+    db = tmp_path / f"{suffix}.sqlite3"
+    for who in ("agt-owner", "agt-peer"):
+        register_agent(who, who, actor="test", db_path=str(db))
+    rows = []
+    for i, body in enumerate(messages):
+        row = dict(record_id=f"record-{i}", source_kind=SOURCE, source_ref=f"fixture://{suffix}/{i}?phase=final_answer",
+                   conversation_id=ROOM, message_id=f"message-{i}", role="user", content=body,
+                   branch_memberships=[{"branch_id": "chatgpt_official_0current_" + suffix * 24, "position": i}],
+                   created_at="2040-04-07T05:00:00Z", verified=True, authority="official", conflict_group_id=None,
+                   source_cutoff_at="2040-04-09T00:00:00Z")
+        if edit and i == 0:
+            row.update(edit)
+        rows.append(row)
+    package = tmp_path / f"{suffix}.json"
+    package.write_text(json.dumps(dict(schema_version="echo-pact-records-v2", records=rows)), encoding="utf-8")
+    import_record_package(str(package), db_path=str(db), owner_agent_id="agt-owner", actor="test")
+    return ReadonlyGateway(str(db), "agt-owner")
+
+
+def test_an_official_leaf_can_change_without_rewriting_history(tmp_path):
+    before = official(tmp_path, "a", ["图书馆周五见。"])
+    after = official(tmp_path, "b", ["图书馆周五见。", "更正一下，改周六。"])
+    base, extra = tmp_path / "rooms" / "base", tmp_path / "rooms" / "extra"
+    old = room.prepare(before, base, SOURCE, ROOM)
+    result = room.prepare_append(after, extra, [base], save=True)
+    assert result["changed_official_leaf"] and result["new_records"] == 1
+    plan = room.load_plan(extra, result["plan"])
+    assert plan["branch"] != old["branch"] and plan["jobs"][0]["start"] == 1
+    inventory = room.compare_exports(before, after)
+    assert inventory["actions"] == {"append": 1} and inventory["new_in_existing"] == 1
+    assert inventory["cases"][0]["room"] == ROOM and "图书馆" not in json.dumps(inventory, ensure_ascii=False)
+    assert room.compare_exports(after, before)["actions"] == {"recheck_history": 1}
+    assert trial._read(base / "room-plan.json") == old
+    assert not list(extra.glob("*budget*"))
+    with pytest.raises(SummaryError, match="window_changed|unavailable"):
+        trial.current(after, room.window_dir(base, 0))
+
+
+def test_snapshot_comparison_handles_unwritten_oversized_history_and_links_the_seam(tmp_path):
+    messages = ["长" * (trial.MAX_SOURCE_CHARS + 1), "周五取书。"]
+    before = official(tmp_path, "a", messages)
+    after = official(tmp_path, "b", [*messages, "我看错了，改周六取书。", "我来还书。"])
+    dest = tmp_path / "rooms" / "new"
+    assert room.prepare_since_export(before, before, dest, ROOM, save=True)["new_records"] == 0
+    preview = room.prepare_since_export(before, after, dest, ROOM)
+    assert preview["prior_oversized"] == [0] and preview["prior_summary_status"] == "not_assessed"
+    assert not dest.exists()
+    result = room.prepare_since_export(before, after, dest, ROOM, save=True)
+    assert result == room.prepare_since_export(before, after, dest, ROOM, save=True)
+    delta = room.load_plan(dest, result["plan"])
+    assert delta["selection"] == {"start": 2, "count": 2}
+    assert result["inherited_reviews"] == 0 and "取书" not in (dest / "room-plan.json").read_text(encoding="utf-8")
+    assert not room.window_dir(dest, 0).exists() and not (dest / "room-budget.json").exists()
+    report, points = assist.scan(after, dest, card=2)
+    assert [p["position"] for p in points] == [1, 2, 3]
+    assert "周五" in after.expand(points[0]["expand"])["content"]
+    assert report["totals"]["cards"] == 1 and not report["semantic_approval_granted"]
+    set_owner("record-0", "agt-peer", actor="test", db_path=before.db_path)
+    with pytest.raises(SummaryError, match="unavailable"):
+        room.prepare_since_export(before, after, dest, ROOM)
+
+
+@pytest.mark.parametrize("edit", [
+    {"role": "assistant"}, {"created_at": "2040-04-07T06:00:00Z"}, {"content": "改了原话。"},
+    {"source_ref": "fixture://0?phase=commentary"}, {"record_id": "changed"},
+    {"branch_memberships": [{"branch_id": "other", "position": 0}]},
+])
+def test_changes_inside_old_history_block_incremental_preparation(tmp_path, edit):
+    before = official(tmp_path, "a", ["原来周五取书。", "先问问。"])
+    after = official(tmp_path, "b", ["原来周五取书。", "先问问。", "周六取。"], edit=edit)
+    base, dest = tmp_path / "rooms" / "base", tmp_path / "rooms" / "new"
+    room.prepare(before, base, SOURCE, ROOM)
+    with pytest.raises(SummaryError, match="prefix_changed|complete_room_branch"):
+        room.prepare_since_export(before, after, dest, ROOM, save=True)
+    with pytest.raises(SummaryError, match="prefix_changed|complete_room_branch"):
+        room.prepare_append(after, dest, [base], save=True)
+    comparison = room.compare_exports(before, after)
+    assert comparison["actions"] == {"recheck_history": 1}
+    assert comparison["new_needing_review"] == (2 if "record_id" in edit else 1)
+    assert not dest.exists() and not room.window_dir(dest, 2).exists()
+
+
+def test_export_inventory_distinguishes_edits_and_changes_in_visibility(tmp_path):
+    before = official(tmp_path, "a", ["拿着旧书。"])
+    after = official(tmp_path, "b", ["拿着新书。"])
+    assert room.compare_exports(before, before)["actions"] == {"same_metadata": 1}
+    check = room.compare_exports(before, after)
+    assert check["actions"] == {"recheck_history": 1}
+    assert check["cases"][0]["record_changes"] == dict(newly_visible=0, no_longer_visible=0, edited=1)
+    set_owner("record-0", "agt-peer", actor="test", db_path=after.db_path)
+    assert room.compare_exports(before, after)["actions"] == {"no_longer_visible": 1}
+    new = room.compare_exports(after, before)
+    assert new["actions"] == {"newly_visible": 1} and new["in_new_rooms"] == 1
+    with pytest.raises(SummaryError, match="official_history_required"):
+        room.compare_exports(before, ReadonlyGateway(after.db_path, "agt-peer"))
+
+
+def test_shared_ancestor_does_not_add_a_second_copy_to_the_export_inventory(tmp_path):
+    before = official(tmp_path, "a", ["出发。"])
+    branches = [{"branch_id": "chatgpt_official_0current_" + "b" * 24, "position": 0},
+                {"branch_id": "chatgpt_official_1branch_" + "c" * 24, "position": 0}]
+    after = official(tmp_path, "b", ["出发。", "已到。"], edit={"branch_memberships": branches})
+    result = room.compare_exports(before, after)
+    assert result["actions"] == {"recheck_history": 1}
+    assert result["new_needing_review"] == 1 and result["new_in_existing"] == 0
+    assert result["cases"][0]["current"] == 2

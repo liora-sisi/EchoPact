@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
-from contextlib import closing
 import json
 import re
 import sys
@@ -11,7 +10,6 @@ import sys
 from backend.memory import reviewed_topics as topics
 from backend.memory import summary_window_trial as trial
 from backend.memory.caretaker_summary import SummaryError
-from backend.memory.records_v1 import _connect_readonly
 from scripts import summary_room_trial as room
 
 
@@ -38,7 +36,7 @@ def build(gateway, directory, queue, decisions):
         job = jobs[pos]
         start = job["start"]
         if start not in windows:
-            windows[start] = room._current_job(gateway, directory, plan, job)[1][0]["links"]
+            windows[start] = room._current_job(gateway, directory, plan, job, snapshot=snapshot)[1][0]["links"]
         link = windows[start][f"m{pos-start+1}"]
         bound = [pos, link["record_id"], link["sha256"], offset, length]
         try:
@@ -51,9 +49,9 @@ def build(gateway, directory, queue, decisions):
         return bound, topics.literal_key(phrase)
 
     covered, seen, cases = set(), set(), []
-    with closing(_connect_readonly(gateway.db_path)) as conn:
-        conn.execute("BEGIN")
-        if topics.branch_fingerprint(conn, scope) != plan["branch_sha256"]:
+    with trial.room_snapshot(gateway) as snapshot:
+        conn = snapshot.conn
+        if snapshot.revision(scope) != plan["branch_sha256"]:
             raise SummaryError("room_window_no_longer_matches")
         for row in decisions:
             if (not isinstance(row, list) or len(row) not in (3, 4) or type(row[0]) is not int

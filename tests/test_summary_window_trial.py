@@ -586,6 +586,66 @@ def correction_trial(pilot):
     return gateway, directory, queue, path, [5, "correction", [5, 4, 4], [6, 7, 4]]
 
 
+def test_source_checks_do_not_use_the_review_key_or_grant_credit(correction_trial, monkeypatch, capsys):
+    from scripts import summary_correction_review as cr, summary_review_assist as assist
+
+    gateway, directory, queue, path, pair = correction_trial
+    root = directory.parent.parent
+    monkeypatch.setattr(cli, "PRIVATE_ROOT", root)
+    monkeypatch.setattr(cli.transport.exam, "PRIVATE_ROOT", root)
+    monkeypatch.setenv("ECHO_PACT_MCP_DB_PATH", gateway.db_path)
+    monkeypatch.setenv("ECHO_PACT_MCP_AGENT_ID", gateway.agent_id)
+    args = ["--trial", directory.name, "--show", "1"]
+    assist.main(args)
+    initial = json.loads(capsys.readouterr().out)
+    assert initial["positions"] == [6] and initial["source_only"] == 1
+    assert not list(directory.glob("source-checks-*"))
+    cr._save(directory, "review-queue", queue)
+    review = cr.build(gateway, directory, queue, [pair, [5, "self_report", [6, 0, 2]]])
+    cr._save(directory, "correction-review", review)
+    assist.main(args + ["--against", trial.fingerprint(review), "--save", "--card", "6"])
+    graded = json.loads(capsys.readouterr().out)
+    assert graded["report"] == initial["report"]
+    assert graded["comparison"]["direct"] == 0 and graded["comparison"]["in_shortlist"] == 1
+    assert graded["comparison"]["unpaired"] == 1 and not graded["semantic_approval_granted"]
+    assert [p["position"] for p in graded["originals"]] == [5, 6]
+    assert "绿色布袋" in gateway.expand(graded["originals"][1]["expand"])["content"]
+    for file in directory.glob("source-*.json"):
+        assert "台灯" not in file.read_text(encoding="utf-8")
+    assert not list(directory.glob("**/revision-review.json"))
+    report, _ = assist.scan(gateway, directory)
+    with pytest.raises(SummaryError, match="comparison_mismatch"):
+        assist.grade(gateway, directory, {**report, "audit": "0" * 64}, trial.fingerprint(review))
+    set_owner("fiction-6", "agt-peer", actor="test", db_path=gateway.db_path)
+    with pytest.raises(SummaryError, match="unavailable"):
+        assist.scan(gateway, directory)
+
+
+def test_source_checks_distinguish_an_actual_pair_from_neighbours_and_self_reports():
+    from backend.memory import summary_review_assist as checks
+
+    report = dict(cards=[dict(position=7, earlier=[5, 2], following=[8, 9])], direct=[[5, 7]])
+    cases = [(5, 7), (7, 9), (2, 5), (9, 9), (1, 7), (7, 11), (8,)]
+    tally = checks.compare(report, {"cases": [{"passages": [[p] for p in pair]} for pair in cases]})
+    assert (tally["paired"], tally["unpaired"], tally["direct"], tally["in_shortlist"]) == (6, 1, 1, 1)
+    assert [c["case"] for c in tally["context_only"]] == [1, 2]
+    assert [m["reason"] for m in tally["missed"]] == ["same_message", "outside_shortlist", "no_cue"]
+    assert not tally["semantic_approval_granted"]
+
+
+def test_source_checks_never_promote_clock_only_warnings_to_event_dates():
+    from backend.memory import summary_review_assist as checks
+
+    row = dict(content="2040-04-08 01:10（成都）\n刚提到画画。", recorded_at="2040-04-07T17:10:00Z")
+    labels = {"2040-04-07", "2040-04-08"}
+    assert checks._clock_kind(labels, {"2040-04-07"}, [row], set()) == "possible_timezone_rollover"
+    assert checks._clock_kind(labels, labels, [row], {"2040-04-08"}) == "check_date_source"
+    assert checks._clock_kind(labels, labels, [{**row, "recorded_at": "2040-04-07T17:10:00"}],
+                              set()) == "check_date_source"
+    assert checks._clock_kind(labels, labels, [{**row, "content": "画画。"}], set()) == "check_date_source"
+    assert checks._clock_kind({"2040-04-07"}, {"2040-04-07"}, [row], set()) == "message_dates_only"
+
+
 def test_pairing_changes_only_the_cited_preview_and_preserves_existing_results(correction_trial, monkeypatch):
     from dataclasses import replace
     from backend.mcp import readonly_server as server
@@ -937,6 +997,82 @@ def test_consecutive_sample_freezes_only_the_requested_positions(pilot):
     complete = directory.with_name("complete")
     full_args = gateway, complete, scope["source"], scope["room"]
     assert room.prepare(*full_args) == room.prepare(*full_args, start=3, count=12)
+
+
+def test_room_snapshot_hashes_once_and_never_survives_a_new_check(pilot, monkeypatch):
+    from scripts import summary_room_trial as room
+
+    gateway, pilot_dir, scope = pilot
+    db = pilot_dir.parent / "source #.sqlite3"
+    for i in range(5, 23):
+        add_row(db, i, "还在等回信。")
+    directory = pilot_dir.parent / "rooms" / "once"
+    scans = []
+    original = trial.branch_fingerprint
+
+    def count(conn, scope):
+        scans.append(scope)
+        return original(conn, scope)
+
+    monkeypatch.setattr(trial, "branch_fingerprint", count)
+    plan = room.prepare(gateway, directory, scope["source"], scope["room"])
+    assert len(plan["jobs"]) == 3 and len(scans) == 1
+    assert room.triage_room(gateway, directory, plan)["totals"]["records"] == 20
+    assert len(scans) == 2
+    with trial.room_snapshot(gateway) as view:
+        with pytest.raises(SummaryError, match="unavailable"):
+            trial.load_window(ReadonlyGateway(gateway.db_path, "agt-peer"), scope, snapshot=view)
+    set_owner("fiction-19", "agt-peer", actor="test", db_path=gateway.db_path)
+    with pytest.raises(SummaryError, match="unavailable"):
+        room.triage_room(gateway, directory, plan)
+
+
+def test_two_exports_reserve_only_new_text_and_link_dialogue_across_the_boundary(pilot):
+    from scripts import summary_room_trial as room, summary_review_assist as assist
+
+    gateway, pilot_dir, scope = pilot
+    db = pilot_dir.parent / "source #.sqlite3"
+    first, second, third = [pilot_dir.parent / "rooms" / name for name in ("base", "later", "last")]
+    add_row(db, 5, "书周五去取。")
+    add_row(db, 6, "已思考5秒", phase="reasoning_recap")
+    base = room.prepare(gateway, first, scope["source"], scope["room"])
+    assert room.prepare_append(gateway, second, [first], save=True)["new_records"] == 0
+    assert not second.exists()
+    add_row(db, 7, "不对，书店改到周六了。", role="user")
+    add_row(db, 8, "收到，周六取。")
+    preview = room.prepare_append(gateway, second, [first])
+    assert preview["new_records"] == 2 and preview["prior_windows_without_answer"] == [3]
+    assert not second.exists() and not room.window_dir(second, 7).exists()
+    update = room.prepare_append(gateway, second, [first], save=True)
+    assert update == room.prepare_append(gateway, second, [first], save=True)
+    delta = room.load_plan(second, update["plan"])
+    assert [(j["start"], j["count"]) for j in delta["jobs"]] == [(7, 2)]
+    assert delta["continuation"]["plans"] == [trial.fingerprint(base)]
+    assert update["inherited_reviews"] == 0 and not (second / "room-budget.json").exists()
+    assert not room.window_dir(second, 3).exists()
+    assert not room.reviewed_directory(gateway, second, delta)["windows"]
+    report, points = assist.scan(gateway, second, card=7)
+    assert [p["position"] for p in points] == [3, 4, 5, 7, 8]
+    assert "周五" in gateway.expand(points[2]["expand"])["content"]
+    assert "周六" in gateway.expand(points[3]["expand"])["content"]
+    assert "周五" not in json.dumps(report, ensure_ascii=False)
+    assert report["totals"]["source_only"] == 1
+    with pytest.raises(SummaryError, match="window_changed"):
+        room.triage_room(gateway, first, base)
+    add_row(db, 9, "书取回来了。", role="user")
+    with pytest.raises(SummaryError, match="complete_original"):
+        room.prepare_append(gateway, third, [second], save=True)
+    update2 = room.prepare_append(gateway, third, [first, second], save=True)
+    assert update2["new_records"] == 1 and update2["prior_records"] == 6
+    assert update2["prior_dialogue"] == [5, 7, 8]
+    assert room.load_plan(third, update2["plan"])["selection"] == {"start": 9, "count": 1}
+    assert room.prepare_append(gateway, third.with_name("next"), [first, second, third])["new_records"] == 0
+    assert trial._read(first / "room-plan.json") == base
+    set_owner("fiction-5", "agt-peer", actor="test", db_path=gateway.db_path)
+    with pytest.raises(SummaryError, match="unavailable"):
+        room.prepare_append(gateway, third.with_name("next"), [first, second, third])
+    with pytest.raises(SummaryError, match="unavailable"):
+        assist.scan(gateway, third)
 
 
 def test_audit_pairs_a_correction_within_the_selected_range_only(pilot):

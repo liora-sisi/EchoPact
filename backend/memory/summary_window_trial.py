@@ -5,7 +5,7 @@ persisted. Every preview reopens the original under the currently bound identity
 """
 from __future__ import annotations
 
-from contextlib import closing
+from contextlib import closing, contextmanager, nullcontext
 from copy import deepcopy
 import hashlib
 import json
@@ -151,7 +151,29 @@ def process_originals(window, *, record=None, offset=0):
     return {"status": "original_process_directory", "records": entries}
 
 
-def load_window(gateway, selector, *, edition=EDITION):
+class _RoomSnapshot:
+    """Cache only branch digests, scoped to one identity and one SQLite read transaction."""
+
+    def __init__(self, gateway, conn):
+        self.gateway = gateway
+        self.conn = conn
+        self._revisions = {}
+
+    def revision(self, scope):
+        if scope not in self._revisions:
+            self._revisions[scope] = branch_fingerprint(self.conn, scope)
+        return self._revisions[scope]
+
+
+@contextmanager
+def room_snapshot(gateway):
+    """For local batch work only. Never keep a transaction across a model call."""
+    with closing(_connect_readonly(gateway.db_path)) as conn:
+        conn.execute("BEGIN")
+        yield _RoomSnapshot(gateway, conn)
+
+
+def load_window(gateway, selector, *, edition=EDITION, snapshot=None):
     if edition not in {FIRST_EDITION, BODY_DATES_EDITION, CLOCKS_EDITION, EDITION, *JOINED_EDITIONS}:
         raise SummaryError("unknown_private_trial_edition")
     if set(selector) != {"source", "room", "branch", "start", "count"}:
@@ -162,8 +184,10 @@ def load_window(gateway, selector, *, edition=EDITION):
             or type(count) is not int or not 1 <= count <= max_count
             or type(start) is not int or not 0 <= start <= min(2**63-9, 2**63-count)):
         raise SummaryError("invalid_window_selector")
-    with closing(_connect_readonly(gateway.db_path)) as conn:
-        conn.execute("BEGIN")
+    with (room_snapshot(gateway) if snapshot is None else nullcontext(snapshot)) as view:
+        if view.gateway is not gateway or not view.conn.in_transaction:
+            raise SummaryError("original_window_unavailable")
+        conn = view.conn
         rows = conn.execute("""SELECT b.position,r.id,r.record_id,r.role,r.source_ref,r.created_at,
             r.content_sha256,length(r.content) AS chars """ + BRANCH_ROWS +
             " AND b.position BETWEEN ? AND ? ORDER BY b.position,r.id",
@@ -178,7 +202,7 @@ def load_window(gateway, selector, *, edition=EDITION):
             raise SummaryError("whole_window_exceeds_trial_budget")
         # Original memberships and record bodies are append-only. A later change
         # in this branch can qualify an earlier fact even outside the four turns.
-        revision = branch_fingerprint(conn, (branch, room, source))
+        revision = view.revision((branch, room, source))
         records, links = [], {}
         for i, row in enumerate(rows, 1):
             body = conn.execute("SELECT content FROM records_v1 WHERE id=?", (row["id"],)).fetchone()[0]
@@ -274,11 +298,11 @@ def freeze(gateway, directory, selector):
             "source_chars": manifest["source_chars"], "reused": not created}
 
 
-def current(gateway, directory):
+def current(gateway, directory, *, snapshot=None):
     saved = _read(directory / "window.json")
     if saved["principal"] != gateway.agent_id:
         raise SummaryError("original_window_unavailable")
-    manifest, records, prepared = load_window(gateway, saved["selector"], edition=saved["edition"])
+    manifest, records, prepared = load_window(gateway, saved["selector"], edition=saved["edition"], snapshot=snapshot)
     if manifest != saved:
         raise SummaryError("window_changed_use_original_recall")
     return manifest, records, prepared

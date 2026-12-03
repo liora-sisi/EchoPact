@@ -2,11 +2,11 @@
 from __future__ import annotations
 
 import argparse
-from collections import Counter
+from collections import Counter, deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from contextlib import closing
 from decimal import Decimal
 from itertools import islice
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -15,8 +15,11 @@ import threading
 from backend.mcp.readonly_server import ReadonlyGateway
 from backend.memory import summary_window_trial as trial
 from backend.memory import summary_review_queue as review_queue
+from backend.memory.reviewed_topics import branch_fingerprint
+from backend.memory.summary_review_assist import LOOKBACK
 from backend.memory.caretaker_summary import SummaryError
-from backend.memory.records_v1 import _connect_readonly
+from backend.memory.identity import can_read_record, visible_record_rowids_query
+from backend.memory.records_v1 import _content_phase
 from backend.memory.summary_trial_budget import BudgetLedger
 from scripts import summary_window_trial as single
 
@@ -54,7 +57,7 @@ def _freeze_job(directory, manifest, prepared):
                 window=trial.fingerprint(manifest), request=trial.fingerprint(payload), reserved_usd=str(upper))
 
 
-def _save_plan(directory, manifest, jobs, selection):
+def _save_plan(directory, manifest, jobs, selection, *, continuation=None):
     scope = manifest['selector']
     plan = dict(schema='echo-room-summary-trial-v1', provider=PROVIDER, model=MODEL, room=scope['room'],
                 source=scope['source'], branch=scope['branch'], branch_sha256=manifest['branch_sha256'],
@@ -63,6 +66,8 @@ def _save_plan(directory, manifest, jobs, selection):
                 reserved_usd=str(sum(Decimal(j['reserved_usd']) for j in jobs)))
     if selection is not None:
         plan['selection'] = selection
+    if continuation is not None:
+        plan['continuation'] = continuation
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / 'room-plan.json'
     if not trial._publish(path, plan) and trial._read(path) != plan:
@@ -70,16 +75,27 @@ def _save_plan(directory, manifest, jobs, selection):
     return plan
 
 
-def prepare(gateway, directory, source, room, *, start=None, count=None):
-    with closing(_connect_readonly(gateway.db_path)) as conn:
-        rows = conn.execute('''SELECT b.branch_id,b.position,length(r.content) AS chars
-            FROM records_v1 r LEFT JOIN records_v1_branch_memberships b ON b.record_rowid=r.id
-            WHERE r.conversation_id=? AND r.source_kind=? ORDER BY b.position,r.id''', (room, source)).fetchall()
+def _ordered_room(snapshot, source, room):
+    rows = snapshot.conn.execute('''SELECT b.branch_id,b.position,r.id,length(r.content) AS chars,
+            r.verified,r.authority,r.conflict_group_id
+        FROM records_v1 r LEFT JOIN records_v1_branch_memberships b ON b.record_rowid=r.id
+        WHERE r.conversation_id=? AND r.source_kind=? ORDER BY b.position,r.id''', (room, source)).fetchall()
     if not rows or rows[0]['position'] is None or len({r['branch_id'] for r in rows}) != 1:
         raise SummaryError('single_complete_room_branch_required')
-    branch, first = rows[0]['branch_id'], rows[0]['position']
+    first = rows[0]['position']
     if any(r['position'] != first + i for i, r in enumerate(rows)):
         raise SummaryError('room_positions_not_contiguous')
+    return rows
+
+
+def prepare(gateway, directory, source, room, *, start=None, count=None):
+    with trial.room_snapshot(gateway) as snapshot:
+        rows = _ordered_room(snapshot, source, room)
+        return _prepare(snapshot, directory, source, room, rows, start, count)
+
+
+def _prepare(snapshot, directory, source, room, rows, start, count, *, continuation=None):
+    branch, first = rows[0]['branch_id'], rows[0]['position']
     selection = None
     if start is not None or count is not None:
         if (type(start) is not int or type(count) is not int or count < 1
@@ -106,13 +122,221 @@ def prepare(gateway, directory, source, room, *, start=None, count=None):
             raise SummaryError('whole_record_exceeds_window_limit')
         window_start = first + offset
         selector = dict(source=source, room=room, branch=branch, start=window_start, count=window_count)
-        manifest, _, prepared = trial.load_window(gateway, selector, edition=edition)
+        manifest, _, prepared = trial.load_window(snapshot.gateway, selector, edition=edition, snapshot=snapshot)
         if branch_hash is not None and manifest['branch_sha256'] != branch_hash:
             raise SummaryError('room_changed_during_preparation')
         branch_hash = manifest['branch_sha256']
         jobs.append(_freeze_job(directory, manifest, prepared))
         offset += window_count
-    return _save_plan(directory, manifest, jobs, selection)
+    return _save_plan(directory, manifest, jobs, selection, continuation=continuation)
+
+
+def _official_leaf(branch):
+    return bool(re.fullmatch(r'chatgpt_official_0current_[a-f0-9]{24}', branch))
+
+
+def _inventory(snapshot):
+    """One digest per visible official room, counting a shared branch ancestor only once."""
+    conn = snapshot.conn
+    visible, params = visible_record_rowids_query(conn, snapshot.gateway.agent_id)
+    source = 'chatgpt-official-export-v1'
+    rows = conn.execute(f'''SELECT r.conversation_id,r.record_id,r.message_id,r.content_sha256,r.role,
+        r.created_at,r.verified,r.authority,r.conflict_group_id,r.source_ref,
+        (SELECT group_concat(membership) FROM (
+          SELECT json_array(b.branch_id,b.position) AS membership
+          FROM records_v1_branch_memberships b WHERE b.record_rowid=r.id ORDER BY b.branch_id,b.position
+        )) AS memberships
+        FROM records_v1 r WHERE r.source_kind=? AND r.id IN ({visible})
+        ORDER BY r.conversation_id,r.record_id''', [source, *params])
+    counts, digests = Counter(), {}
+    for row in rows:
+        key = row['conversation_id']
+        if key not in digests:
+            digests[key] = hashlib.sha256()
+        counts[key] += 1
+        # Export package and shard names change even when the conversation did not.
+        phase = _content_phase(source, row['source_ref'])
+        digests[key].update(trial.compact([*row[1:9], phase, row['memberships']]) + b'\n')
+    return {k: (counts[k], digest.hexdigest()) for k, digest in digests.items()}
+
+
+def _room_records(snapshot, room):
+    # Ignore branch membership only for counting. This cannot authorize a merge or a continuation.
+    source = 'chatgpt-official-export-v1'
+    rows = snapshot.conn.execute('''SELECT id,record_id,message_id,content_sha256,role,created_at,
+        verified,authority,conflict_group_id,source_ref FROM records_v1 WHERE source_kind=? AND conversation_id=?''',
+        (source, room))
+    return {r['record_id']: (*r[2:9], _content_phase(source, r['source_ref'])) for r in rows
+            if can_read_record(snapshot.conn, snapshot.gateway.agent_id, r['id'])}
+
+
+def compare_exports(earlier, gateway):
+    """Find likely work in two installed snapshots. This report cannot fund or run a writer."""
+    if earlier.agent_id != gateway.agent_id:
+        raise SummaryError('official_history_required')
+    cases, actions = [], Counter()
+    with trial.room_snapshot(earlier) as past, trial.room_snapshot(gateway) as current:
+        old, now = _inventory(past), _inventory(current)
+        for key in sorted(old.keys() | now.keys()):
+            prior = old.get(key, (0,))[0]
+            count = now.get(key, (0,))[0]
+            item = dict(room=key, previous=prior, current=count)
+            if not prior:
+                action = 'newly_visible'
+            elif not count:
+                action = 'no_longer_visible'
+            elif now[key] == old[key]:
+                action = 'same_metadata'
+            elif count <= prior:
+                action = 'recheck_history'
+            else:
+                try:
+                    info = _export_prefix(past, current, None, key, save=False)
+                except SummaryError as exc:
+                    action = 'recheck_history'
+                    item['reason'] = str(exc)
+                else:
+                    action = 'append'
+                    item['new_records'] = info['new_records']
+                    item['prior_oversized'] = info['prior_oversized']
+            if action == 'recheck_history':
+                left, right = _room_records(past, key), _room_records(current, key)
+                item['record_changes'] = dict(newly_visible=len(right.keys() - left.keys()),
+                    no_longer_visible=len(left.keys() - right.keys()),
+                    edited=sum(left[k] != right[k] for k in left.keys() & right.keys()))
+            actions[action] += 1
+            if action != 'same_metadata':
+                cases.append(dict(item, action=action))
+    return dict(schema='echo-summary-export-changes-v1', previous=trial.fingerprint(old), current=trial.fingerprint(now),
+                actions=dict(actions), cases=cases, inherited_reviews=0,
+                new_in_existing=sum(c.get('new_records', 0) for c in cases),
+                new_needing_review=sum(c['record_changes']['newly_visible'] for c in cases if 'record_changes' in c),
+                in_new_rooms=sum(c['current'] for c in cases if c['action'] == 'newly_visible'))
+
+
+def _official_record(snapshot, row):
+    # No writer limits apply to a local identity comparison. Read at most one
+    # original at a time and never persist its content in the incremental plan.
+    if (not row['verified'] or row['authority'] != 'official' or row['conflict_group_id']
+            or not can_read_record(snapshot.conn, snapshot.gateway.agent_id, row['id'])):
+        raise SummaryError('original_window_unavailable')
+    item = snapshot.conn.execute('''SELECT record_id,message_id,role,source_kind,source_ref,created_at,
+        content_sha256,content FROM records_v1 WHERE id=?''', (row['id'],)).fetchone()
+    digest = hashlib.sha256(item['content'].encode()).hexdigest()
+    if digest != item['content_sha256']:
+        raise SummaryError('original_fingerprint_mismatch')
+    phase = _content_phase(item['source_kind'], item['source_ref'])
+    return (item['record_id'], item['message_id'], digest, item['role'], phase, item['created_at'])
+
+
+def prepare_since_export(earlier, gateway, directory, room, *, save=False):
+    """Plan newly arrived text even if earlier records have no summary yet."""
+    with trial.room_snapshot(earlier) as past, trial.room_snapshot(gateway) as current:
+        return _export_prefix(past, current, directory, room, save=save)
+
+
+def _export_prefix(past, current, directory, room, *, save):
+    source = 'chatgpt-official-export-v1'
+    if past.gateway.agent_id != current.gateway.agent_id or not room.startswith('chatgpt-official:'):
+        raise SummaryError('official_history_required')
+    old = _ordered_room(past, source, room)
+    rows = _ordered_room(current, source, room)
+    if (len(rows) < len(old) or any(r[0]['position'] != 0 or not _official_leaf(r[0]['branch_id'])
+                                  for r in (old, rows))):
+        raise SummaryError('room_prefix_changed')
+    tail, oversized = deque(maxlen=LOOKBACK), []
+    for before, now in zip(old, rows):
+        identity = _official_record(current, now)
+        if _official_record(past, before) != identity:
+            raise SummaryError('room_prefix_changed')
+        if now['chars'] > trial.MAX_SOURCE_CHARS:
+            oversized.append(now['position'])
+            tail.clear()
+        elif identity[3] in ('user', 'assistant') and identity[4] not in trial.PROCESS_PHASES:
+            tail.append(now['position'])
+    for now in rows[len(old):]:
+        _official_record(current, now)
+    added = len(rows) - len(old)
+    prior = dict(prior_records=len(old), prior_dialogue=list(tail), prior_oversized=oversized,
+                 previous_branch_sha256=past.revision((old[0]['branch_id'], room, source)))
+    info = dict(prior, new_records=added, first_new=len(old) if added else None,
+                prior_summary_status='not_assessed', inherited_reviews=0)
+    if added and save:
+        plan = _prepare(current, directory, source, room, rows, len(old), added, continuation=prior)
+        info.update(plan=trial.fingerprint(plan), windows=len(plan['jobs']), reserved_usd=plan['reserved_usd'])
+    return info
+
+
+def prepare_append(gateway, directory, previous, *, save=False):
+    """Freeze only a verified new suffix. Never transfer a verdict from an older branch revision."""
+    if not previous or directory.resolve() in {p.resolve() for p in previous}:
+        raise SummaryError('distinct_previous_room_trials_required')
+    plans = [trial._read(p / 'room-plan.json') for p in previous]
+    base = plans[0]
+    if base['principal'] != gateway.agent_id or base.get('selection') or base.get('continuation'):
+        raise SummaryError('complete_original_room_required')
+    with trial.room_snapshot(gateway) as snapshot:
+        rows = _ordered_room(snapshot, base['source'], base['room'])
+        first = cursor = rows[0]['position']
+        branch = rows[0]['branch_id']
+        scope = (branch, base['room'], base['source'])
+        # The official adapter hashes the current leaf into the branch name.
+        # A new leaf can rename an otherwise identical single, linear history.
+        # This exception is only for planning new work, never for using old verdicts.
+        renamed = any(p['branch'] != branch for p in plans)
+        if any(r['conflict_group_id'] for r in rows):
+            raise SummaryError('room_prefix_conflict')
+        if renamed and not (
+                base['source'] == 'chatgpt-official-export-v1' and base['room'].startswith('chatgpt-official:')
+                and all(_official_leaf(b) for b in [branch, *(p['branch'] for p in plans)])
+                and all(r['verified'] and r['authority'] == 'official' for r in rows)):
+            raise SummaryError('room_prefix_changed')
+        history, missing = [], []
+        tail = deque(maxlen=LOOKBACK)
+        for path, plan in zip(previous, plans, strict=True):
+            if (plan['principal'] != gateway.agent_id or any(plan[k] != base[k] for k in ('source', 'room'))
+                    or not plan['jobs'] or plan['jobs'][0]['start'] != cursor
+                    or plan.get('continuation', {}).get('plans', []) != history):
+                raise SummaryError('room_append_chain_mismatch')
+            stop = cursor + plan['records']
+            if (stop > first + len(rows) or (branch != plan['branch'] and stop == first + len(rows))
+                    or branch_fingerprint(snapshot.conn, scope, before=stop) != plan['branch_sha256']):
+                raise SummaryError('room_prefix_changed')
+            for job in plan['jobs']:
+                case = window_dir(path, cursor)
+                old = trial._read(case / 'window.json')
+                selector = dict(source=base['source'], room=base['room'], branch=plan['branch'],
+                                start=cursor, count=job['count'])
+                if (job['start'] != cursor or old['selector'] != selector or old['edition'] in trial.JOINED_EDITIONS
+                        or trial.fingerprint(old) != job['window'] or old['branch_sha256'] != plan['branch_sha256']):
+                    raise SummaryError('room_append_chain_mismatch')
+                active = {**selector, 'branch': branch}
+                current, records, _ = trial.load_window(gateway, active, edition=old['edition'], snapshot=snapshot)
+                # Compare the actual source, roles, clocks, contract and author input.
+                if current != {**old, 'selector': active, 'branch_sha256': current['branch_sha256']}:
+                    raise SummaryError('room_prefix_changed')
+                for record in records:
+                    if record['role'] in ('user', 'assistant') and trial.process_record_kind(record) is None:
+                        tail.append(current['links'][record['record_id']]['position'])
+                if not any((case / name).is_file() and trial._read(case / name).get('window') == job['window']
+                           for name in ('revised-answer.json', 'first-answer.json')):
+                    missing.append(cursor)
+                cursor += job['count']
+            if cursor != stop:
+                raise SummaryError('room_append_chain_mismatch')
+            history.append(trial.fingerprint(plan))
+        count = first + len(rows) - cursor
+        if any(not can_read_record(snapshot.conn, gateway.agent_id, r['id']) for r in rows[cursor-first:]):
+            raise SummaryError('original_window_unavailable')
+        info = dict(prior_records=cursor-first, prior_windows_without_answer=missing, new_records=count,
+                    changed_official_leaf=renamed,
+                    first_new=cursor if count else None, prior_dialogue=list(tail), inherited_reviews=0)
+        if count and save:
+            continuation = dict(plans=history, prior_records=cursor-first, prior_dialogue=list(tail))
+            plan = _prepare(snapshot, directory, base['source'], base['room'], rows, cursor, count,
+                            continuation=continuation)
+            info.update(plan=trial.fingerprint(plan), windows=len(plan['jobs']), reserved_usd=plan['reserved_usd'])
+        return info
 
 
 def prepare_joined(gateway, directory, prior_directory, starts):
@@ -231,9 +455,9 @@ def report(directory, plan):
     return {'windows': dict(counts), 'records': dict(records), 'usage': dict(usage)}
 
 
-def _current_job(gateway, directory, plan, job):
+def _current_job(gateway, directory, plan, job, *, snapshot=None):
     case_dir = window_dir(directory, job['start'])
-    window = trial.current(gateway, case_dir)
+    window = trial.current(gateway, case_dir, snapshot=snapshot)
     expected = dict(source=plan['source'], room=plan['room'], branch=plan['branch'],
                     start=job['start'], count=job['count'])
     if (trial.fingerprint(window[0]) != job['window'] or window[0]['selector'] != expected
@@ -242,7 +466,7 @@ def _current_job(gateway, directory, plan, job):
     return case_dir, window
 
 
-def _inspect_room(gateway, directory, plan, *, observe=None):
+def _inspect_room(gateway, directory, plan, *, observe=None, snapshot=None, assistant=None):
     """Replay current originals once. The audit always describes the preserved first drafts."""
     if gateway.agent_id != plan['principal']:
         raise SummaryError('original_window_unavailable')
@@ -254,8 +478,9 @@ def _inspect_room(gateway, directory, plan, *, observe=None):
     details, cited_spans, source_records, source_chars = [], 0, 0, 0
     adjacent_corrections = []
     for index, job in enumerate(plan['jobs']):
-        case_dir, window = _current_job(gateway, directory, plan, job)
+        case_dir, window = _current_job(gateway, directory, plan, job, snapshot=snapshot)
         row = dict(start=job['start'], window=job['window'])
+        audit = diagnostics = None
         corrections = []
         source_records += len(window[1])
         source_chars += window[0]['source_chars']
@@ -336,6 +561,8 @@ def _inspect_room(gateway, directory, plan, *, observe=None):
         details.append(row)
         if observe is not None:
             observe(case_dir, window, row, corrections)
+        if assistant is not None:
+            assistant.observe(window, row, audit, diagnostics)
     if (source_records, source_chars) != (plan['records'], plan['chars']):
         raise SummaryError('room_window_totals_changed')
     totals = dict(windows=dict(groups), source_records=source_records, source_chars=source_chars,
@@ -348,7 +575,8 @@ def _inspect_room(gateway, directory, plan, *, observe=None):
 
 
 def audit_room(gateway, directory, plan):
-    saved = _inspect_room(gateway, directory, plan)
+    with trial.room_snapshot(gateway) as snapshot:
+        saved = _inspect_room(gateway, directory, plan, snapshot=snapshot)
     path = directory / ('audit-' + trial.fingerprint(saved) + '.json')
     trial._publish(path, saved)
     return {**saved['totals'], 'file': path.name}
@@ -356,19 +584,25 @@ def audit_room(gateway, directory, plan):
 
 def triage_room(gateway, directory, plan, *, joined=()):
     """Count each source position once, even when a reviewed edition spans multiple drafts."""
+    with trial.room_snapshot(gateway) as snapshot:
+        return _triage(snapshot, directory, plan, joined)
+
+
+def _triage(snapshot, directory, plan, joined):
+    gateway = snapshot.gateway
     batches = []
 
     def observe(case_dir, window, row, corrections):
         batches.append(review_queue.observe(case_dir, window, row, corrections))
 
-    audit = _inspect_room(gateway, directory, plan, observe=observe)
+    audit = _inspect_room(gateway, directory, plan, observe=observe, snapshot=snapshot)
     supplements = []
     for other in joined:
         alternate = trial._read(other / 'room-plan.json')
         if (len(alternate['jobs']) != 1 or any(alternate[k] != plan[k] for k in
                 ('principal', 'source', 'room', 'branch', 'branch_sha256'))):
             raise SummaryError('joined_review_scope_mismatch')
-        case_dir, window = _current_job(gateway, other, alternate, alternate['jobs'][0])
+        case_dir, window = _current_job(gateway, other, alternate, alternate['jobs'][0], snapshot=snapshot)
         supplements.append(review_queue.joined_credit(case_dir, window))
     return review_queue.build(audit, batches, supplements)
 
@@ -474,6 +708,16 @@ def main():
     joined = actions.add_parser('prepare-joined', help='Read two or three adjacent frozen windows together.')
     joined.add_argument('--from-trial', required=True, help='Existing room trial that contains the source windows.')
     joined.add_argument('--starts', type=int, nargs='+', required=True, help='Consecutive window starts in archive order.')
+    append = actions.add_parser('prepare-append', help='Check previous plans, then freeze only newly added records.')
+    append.add_argument('--from-trial', action='append', required=True, help='Repeat in order, starting with the whole room.')
+    append.add_argument('--save', action='store_true', help='Freeze new windows only. No funding or model calls.')
+    since = actions.add_parser('prepare-since-export', help='Compare an older official snapshot without needing old summaries.')
+    since.add_argument('--previous-db', required=True, type=Path)
+    since.add_argument('--room', required=True)
+    since.add_argument('--save', action='store_true', help='Freeze new windows only. No funding or model calls.')
+    compare = actions.add_parser('compare-exports', help='Find changed official rooms. No author requests.')
+    compare.add_argument('--previous-db', required=True, type=Path)
+    compare.add_argument('--save', action='store_true', help='Store a private change list without chat text.')
     approve = actions.add_parser('fund')
     approve.add_argument('--plan', required=True)
     approve.add_argument('--cumulative-limit', type=Decimal, required=True)
@@ -492,12 +736,33 @@ def main():
     read.add_argument('--after', type=int, default=-1)
     args = parser.parse_args()
     names = [args.trial, args.from_trial] if args.action == 'prepare-joined' else [args.trial]
+    if args.action == 'prepare-append':
+        names.extend(args.from_trial)
     if args.action == 'triage':
         names.extend(args.joined)
     if not all(re.fullmatch(r'[a-z0-9][a-z0-9-]{0,45}', name) for name in names):
         parser.error('invalid trial name')
     directory = single.transport.protected(single.PRIVATE_ROOT / 'real-summary-rooms' / args.trial)
-    if args.action in ('prepare', 'prepare-joined'):
+    if args.action == 'compare-exports':
+        gateway = ReadonlyGateway.from_environment()
+        earlier = ReadonlyGateway(str(args.previous_db.resolve(strict=True)), gateway.agent_id)
+        report = compare_exports(earlier, gateway)
+        result = {k: report[k] for k in ('actions', 'new_in_existing', 'new_needing_review',
+                                         'in_new_rooms', 'inherited_reviews')}
+        if args.save:
+            directory.mkdir(parents=True, exist_ok=True)
+            path = directory / ('export-changes-' + trial.fingerprint(report) + '.json')
+            if not trial._publish(path, report) and path.read_bytes() != trial.compact(report):
+                raise SummaryError('existing_export_comparison_differs')
+            result['file'] = path.name
+    elif args.action == 'prepare-since-export':
+        gateway = ReadonlyGateway.from_environment()
+        earlier = ReadonlyGateway(str(args.previous_db.resolve(strict=True)), gateway.agent_id)
+        result = prepare_since_export(earlier, gateway, directory, args.room, save=args.save)
+    elif args.action == 'prepare-append':
+        previous = [single.transport.protected(directory.parent / name) for name in args.from_trial]
+        result = prepare_append(ReadonlyGateway.from_environment(), directory, previous, save=args.save)
+    elif args.action in ('prepare', 'prepare-joined'):
         gateway = ReadonlyGateway.from_environment()
         if args.action == 'prepare-joined':
             previous = single.transport.protected(directory.parent / args.from_trial)
