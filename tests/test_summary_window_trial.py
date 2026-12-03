@@ -323,6 +323,148 @@ def test_room_directory_serves_only_reviewed_windows_with_current_source_access(
     assert room.reviewed_directory(gateway, directory, plan)['windows'] == []
 
 
+def test_triage_does_not_grant_review_and_keeps_original_recovery(pilot):
+    from scripts import summary_room_trial as room
+
+    gateway, pilot_dir, scope = pilot
+    directory = pilot_dir.parent / "rooms" / "sample"
+    plan = room.prepare(gateway, directory, scope["source"], scope["room"])
+    case = room.window_dir(directory, 3)
+    before = set(directory.iterdir()), set(case.iterdir())
+    queue = room.triage_room(gateway, directory, plan)
+    assert (set(directory.iterdir()), set(case.iterdir())) == before
+    assert queue["semantic_approval_granted"] is False
+    assert queue["totals"]["windows_by_priority"] == {"recover_originals": 1}
+    refs = queue["groups"][0]["windows"][0]["original_fallbacks"]
+    assert [p["record_id"] for p in refs] == ["fiction-3", "fiction-4"]
+    assert [gateway.expand(p)["content"] for p in refs] == [
+        "**2040-04-07 13:00（成都）**\n原来约好看展。", "刚确认，在2040年4月8日改去画画。"]
+    window = trial.current(gateway, case)
+    receipt = trial.submit(case, window[0], window=trial.fingerprint(window[0]),
+                           provider="human", model="fixture", answer=draft())
+    queue = room.triage_room(gateway, directory, plan)
+    assert queue["totals"]["windows_by_priority"] == {"ordinary_review": 1}
+    assert not queue["reviewed"] and not (case / "review.json").exists()
+    trial.record_review(case, window, answer_hash=receipt["first_answer"], passed=True, note="fixture")
+    assert not room.triage_room(gateway, directory, plan)["groups"]
+    # A later, unreviewed revision cannot inherit the original's signed-off state.
+    trial.submit(case, window[0], window=trial.fingerprint(window[0]), provider="human",
+                 model="second", answer=draft(), revision_of=receipt["first_answer"])
+    assert room.triage_room(gateway, directory, plan)["totals"]["reviewed_windows"] == 0
+    set_owner("fiction-4", "agt-peer", actor="test", db_path=gateway.db_path)
+    with pytest.raises(SummaryError, match="unavailable"):
+        room.triage_room(gateway, directory, plan)
+    with pytest.raises(ValueError, match="unavailable"):
+        gateway.expand(refs[1])
+
+
+def test_triage_catches_unmarked_correction_and_mixed_gaps_without_copying_text(pilot):
+    from scripts import summary_room_trial as room
+
+    gateway, pilot_dir, scope = pilot
+    db = pilot_dir.parent / "source #.sqlite3"
+    for i in range(5, 11):
+        add_row(db, i, "画室还有座位吗？")
+    add_row(db, 11, "获取上海当前日期时间", phase="thoughts")
+    add_row(db, 12, "不对，画室通知延期了。", role="user")
+    add_row(db, 13, "要和画室再核实。", phase="commentary")
+    add_row(db, 14, "等画室回信。")
+    directory = pilot_dir.parent / "rooms" / "boundary"
+    plan = room.prepare(gateway, directory, scope["source"], scope["room"])
+    case = room.window_dir(directory, 11)
+    window = trial.current(gateway, case)
+    answer = draft(None)
+    answer["events"][0]["facts"][0].update(text="等待画室回信。", evidence_ids=["s4"])
+    trial.submit(case, window[0], window=trial.fingerprint(window[0]),
+                 provider="human", model="fixture", answer=answer)
+    queue = room.triage_room(gateway, directory, plan)
+    assert queue["totals"]["extra_pairs_from_originals"] == 1
+    assert len(queue["groups"]) == 1
+    first, second = queue["groups"][0]["windows"]
+    assert [first["start"], second["start"]] == [3, 11]
+    assert second["original_cues"] == [12]
+    assert second["reasons"] == ["dialogue_gap", "correction", "process_gap"]
+    assert [p["record_id"] for p in second["original_fallbacks"]] == ["fiction-12", "fiction-13"]
+    assert "画室" not in json.dumps(queue, ensure_ascii=False)
+    assert room.triage_room(gateway, directory, plan) == queue
+    with pytest.raises(SummaryError, match="unavailable"):
+        room.triage_room(ReadonlyGateway(gateway.db_path, "agt-peer"), directory, plan)
+
+
+def test_triage_credits_reviewed_join_only_for_exact_current_windows(pilot):
+    from scripts import summary_room_trial as room
+
+    gateway, pilot_dir, scope = pilot
+    db = pilot_dir.parent / "source #.sqlite3"
+    for i in range(5, 19):
+        add_row(db, i, "去画室看画。")
+    add_row(db, 19, "更正一下，周末去画室。")
+    root = pilot_dir.parent / "rooms" / "whole"
+    plan = room.prepare(gateway, root, scope["source"], scope["room"])
+    joined = root.with_name("joined")
+    room.prepare_joined(gateway, joined, root, [3, 11])
+    case = room.window_dir(joined, 3)
+    window = trial.current(gateway, case)
+    answer = draft()
+    answer["events"][0].update(topic="原来约好看展", topic_ref="s1")
+    facts = answer["events"][0]["facts"]
+    refs = list(window[2]["catalog"])[2:]
+    for i in range(0, len(refs), 5):
+        facts.append({**facts[0], "text": "画室又发了去看画的提醒。", "evidence_ids": refs[i:i+5],
+                      "event": {"status": "happened", "occurred_at_ref": None}})
+    receipt = trial.submit(case, window[0], window=trial.fingerprint(window[0]),
+                           provider="human", model="fixture", answer=answer)
+    with pytest.raises(SummaryError, match="verified_joined_review_required"):
+        room.triage_room(gateway, root, plan, joined=[joined])
+    trial.record_review(case, window, answer_hash=receipt["first_answer"], passed=True, note="fixture")
+    queue = room.triage_room(gateway, root, plan, joined=[joined])
+    assert queue["totals"]["reviewed_records"] == 16
+    assert [w["start"] for w in queue["reviewed"]] == [3, 11]
+    assert queue["groups"][0]["reviewed_context"] == [11]
+    assert [w["start"] for w in queue["groups"][0]["windows"]] == [19]
+    with pytest.raises(SummaryError, match="joined_review_scope_mismatch"):
+        room.triage_room(gateway, root, plan, joined=[joined, joined])
+    sub = root.with_name("sub")
+    sub_plan = room.prepare(gateway, sub, scope["source"], scope["room"], start=4, count=16)
+    with pytest.raises(SummaryError, match="joined_review_scope_mismatch"):
+        room.triage_room(gateway, sub, sub_plan, joined=[joined])
+    add_row(db, 20, "又有新安排。")
+    with pytest.raises(SummaryError, match="window_changed"):
+        room.triage_room(gateway, root, plan, joined=[joined])
+
+
+def test_triage_cli_saves_only_on_request_and_does_not_replace_a_queue(pilot, monkeypatch, capsys):
+    import sys
+    from scripts import summary_room_trial as room
+
+    gateway, pilot_dir, scope = pilot
+    root = pilot_dir.parent / "cabinet"
+    directory = root / "real-summary-rooms" / "fixture"
+    room.prepare(gateway, directory, scope["source"], scope["room"])
+    monkeypatch.setattr(room.single, "PRIVATE_ROOT", root)
+    monkeypatch.setattr(room.single.transport.exam, "PRIVATE_ROOT", root)
+    monkeypatch.setenv("ECHO_PACT_MCP_DB_PATH", gateway.db_path)
+    monkeypatch.setenv("ECHO_PACT_MCP_AGENT_ID", gateway.agent_id)
+    args = ["summary_room_trial", "--trial", "fixture", "triage", "--show", "2"]
+    monkeypatch.setattr(sys, "argv", args)
+    room.main()
+    shown = json.loads(capsys.readouterr().out)
+    assert shown["next_groups"] == [{"priority": "recover_originals", "starts": [3], "reviewed_context": []}]
+    assert "file" not in shown and not list(directory.glob("review-queue-*"))
+    monkeypatch.setattr(sys, "argv", args + ["--save"])
+    room.main()
+    saved = json.loads(capsys.readouterr().out)
+    path = directory / saved["file"]
+    assert not trial._read(path)["semantic_approval_granted"]
+    assert "画画" not in path.read_text(encoding="utf-8")
+    room.main()
+    assert json.loads(capsys.readouterr().out) == saved
+    path.write_bytes(b"altered fixture")
+    with pytest.raises(SummaryError, match="existing_room_review_queue_differs"):
+        room.main()
+    assert path.read_bytes() == b"altered fixture"
+
+
 @pytest.mark.parametrize(("phase", "role", "text", "required"), [
     ("reasoning_recap", "assistant", "已思考 3s", False),
     ("reasoning_recap", "assistant", "Thought for 12 seconds", False),

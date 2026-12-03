@@ -14,6 +14,7 @@ import threading
 
 from backend.mcp.readonly_server import ReadonlyGateway
 from backend.memory import summary_window_trial as trial
+from backend.memory import summary_review_queue as review_queue
 from backend.memory.caretaker_summary import SummaryError
 from backend.memory.records_v1 import _connect_readonly
 from backend.memory.summary_trial_budget import BudgetLedger
@@ -230,8 +231,19 @@ def report(directory, plan):
     return {'windows': dict(counts), 'records': dict(records), 'usage': dict(usage)}
 
 
-def audit_room(gateway, directory, plan):
-    """Replay first drafts against current originals; keep omissions distinct from fact errors."""
+def _current_job(gateway, directory, plan, job):
+    case_dir = window_dir(directory, job['start'])
+    window = trial.current(gateway, case_dir)
+    expected = dict(source=plan['source'], room=plan['room'], branch=plan['branch'],
+                    start=job['start'], count=job['count'])
+    if (trial.fingerprint(window[0]) != job['window'] or window[0]['selector'] != expected
+            or window[0]['branch_sha256'] != plan['branch_sha256']):
+        raise SummaryError('room_window_no_longer_matches')
+    return case_dir, window
+
+
+def _inspect_room(gateway, directory, plan, *, observe=None):
+    """Replay current originals once. The audit always describes the preserved first drafts."""
     if gateway.agent_id != plan['principal']:
         raise SummaryError('original_window_unavailable')
     groups, missing_phases, issues = Counter(), Counter(), Counter()
@@ -242,14 +254,9 @@ def audit_room(gateway, directory, plan):
     details, cited_spans, source_records, source_chars = [], 0, 0, 0
     adjacent_corrections = []
     for index, job in enumerate(plan['jobs']):
-        case_dir = window_dir(directory, job['start'])
+        case_dir, window = _current_job(gateway, directory, plan, job)
         row = dict(start=job['start'], window=job['window'])
-        window = trial.current(gateway, case_dir)
-        expected = dict(source=plan['source'], room=plan['room'], branch=plan['branch'],
-                        start=job['start'], count=job['count'])
-        if (trial.fingerprint(window[0]) != job['window'] or window[0]['selector'] != expected
-                or window[0]['branch_sha256'] != plan['branch_sha256']):
-            raise SummaryError('room_window_no_longer_matches')
+        corrections = []
         source_records += len(window[1])
         source_chars += window[0]['source_chars']
         pointers = {rid: {'record_id': link['record_id'], 'expected_content_sha256': link['sha256'],
@@ -327,6 +334,8 @@ def audit_room(gateway, directory, plan):
             row['fallback_originals'] = [pointers[record['record_id']] for record in window[1]]
         groups[row['state']] += 1
         details.append(row)
+        if observe is not None:
+            observe(case_dir, window, row, corrections)
     if (source_records, source_chars) != (plan['records'], plan['chars']):
         raise SummaryError('room_window_totals_changed')
     totals = dict(windows=dict(groups), source_records=source_records, source_chars=source_chars,
@@ -334,11 +343,34 @@ def audit_room(gateway, directory, plan):
                   still_requires_citation_by_phase=dict(required_phases),
                   diagnostic_counts=dict(issues), exact_cited_spans=cited_spans, source_reviews=dict(source_reviews),
                   adjacent_correction_pairs=len(adjacent_corrections), correction_targets_to_review=correction_target_count)
-    saved = dict(schema='echo-room-summary-source-audit-v4', plan=trial.fingerprint(plan), totals=totals,
-                 first_drafts=details, adjacent_correction_reviews=adjacent_corrections, semantic_approval_granted=False)
+    return dict(schema='echo-room-summary-source-audit-v4', plan=trial.fingerprint(plan), totals=totals,
+                first_drafts=details, adjacent_correction_reviews=adjacent_corrections, semantic_approval_granted=False)
+
+
+def audit_room(gateway, directory, plan):
+    saved = _inspect_room(gateway, directory, plan)
     path = directory / ('audit-' + trial.fingerprint(saved) + '.json')
     trial._publish(path, saved)
-    return {**totals, 'file': path.name}
+    return {**saved['totals'], 'file': path.name}
+
+
+def triage_room(gateway, directory, plan, *, joined=()):
+    """Count each source position once, even when a reviewed edition spans multiple drafts."""
+    batches = []
+
+    def observe(case_dir, window, row, corrections):
+        batches.append(review_queue.observe(case_dir, window, row, corrections))
+
+    audit = _inspect_room(gateway, directory, plan, observe=observe)
+    supplements = []
+    for other in joined:
+        alternate = trial._read(other / 'room-plan.json')
+        if (len(alternate['jobs']) != 1 or any(alternate[k] != plan[k] for k in
+                ('principal', 'source', 'room', 'branch', 'branch_sha256'))):
+            raise SummaryError('joined_review_scope_mismatch')
+        case_dir, window = _current_job(gateway, other, alternate, alternate['jobs'][0])
+        supplements.append(review_queue.joined_credit(case_dir, window))
+    return review_queue.build(audit, batches, supplements)
 
 
 def reviewed_directory(gateway, directory, plan, *, after=-1, limit=8):
@@ -452,10 +484,16 @@ def main():
     execute.add_argument('--workers', type=int, default=3)
     actions.add_parser('status')
     actions.add_parser('audit')
+    triage = actions.add_parser('triage', help='Check existing drafts and group outstanding source reviews offline.')
+    triage.add_argument('--joined', action='append', default=[], help='Also count this reviewed, joined room trial.')
+    triage.add_argument('--save', action='store_true', help='Keep a private, immutable queue without message text.')
+    triage.add_argument('--show', type=int, choices=range(1, 21), help='Show the next N groups by position only.')
     read = actions.add_parser('read')
     read.add_argument('--after', type=int, default=-1)
     args = parser.parse_args()
     names = [args.trial, args.from_trial] if args.action == 'prepare-joined' else [args.trial]
+    if args.action == 'triage':
+        names.extend(args.joined)
     if not all(re.fullmatch(r'[a-z0-9][a-z0-9-]{0,45}', name) for name in names):
         parser.error('invalid trial name')
     directory = single.transport.protected(single.PRIVATE_ROOT / 'real-summary-rooms' / args.trial)
@@ -478,6 +516,19 @@ def main():
                      workers=args.workers, progress=lambda row: print(json.dumps(row), flush=True))
     elif args.action == 'audit':
         result = audit_room(ReadonlyGateway.from_environment(), directory, trial._read(directory / 'room-plan.json'))
+    elif args.action == 'triage':
+        queue = triage_room(ReadonlyGateway.from_environment(), directory, trial._read(directory / 'room-plan.json'),
+                            joined=[single.transport.protected(directory.parent / name) for name in args.joined])
+        result = dict(queue['totals'], semantic_approval_granted=False)
+        if args.show:
+            result['next_groups'] = [dict(priority=g['priority'], starts=[w['start'] for w in g['windows']],
+                                          reviewed_context=g['reviewed_context'])
+                                     for g in queue['groups'][:args.show]]
+        if args.save:
+            path = directory / ('review-queue-' + trial.fingerprint(queue) + '.json')
+            if not trial._publish(path, queue) and path.read_bytes() != trial.compact(queue):
+                raise SummaryError('existing_room_review_queue_differs')
+            result['file'] = path.name
     elif args.action == 'read':
         result = reviewed_directory(ReadonlyGateway.from_environment(), directory,
                                     trial._read(directory / 'room-plan.json'), after=args.after)
