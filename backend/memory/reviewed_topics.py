@@ -93,6 +93,42 @@ def _find_topic(index, query):
     return window, event, cues
 
 
+def _followup_pointer(event, rows, pointers):
+    """Only reuse a checked citation in this event, never scan the following messages."""
+    link = event.get("followup")
+    if not isinstance(link, dict) or link.get("kind") not in ("plan_update", "unresolved_reply"):
+        return None
+
+    def cited(span):
+        return (isinstance(span, list) and len(span) == 3 and all(type(v) is int for v in span)
+                and span in event["spans"])
+
+    def shown(span):
+        member, offset, length = span
+        for pointer in pointers:
+            p = pointer["expand"]
+            if (p["record_id"] == rows[member]["record_id"] and p["offset"] <= offset
+                    and offset + length <= p["offset"] + p["length"]):
+                return True
+        return False
+
+    target = link.get("span")
+    if not cited(target) or shown(target):
+        return None
+    member, offset, length = target
+    if length > 480 or not any(s < target and shown(s) for s in event["spans"]):
+        return None
+    if link["kind"] == "unresolved_reply":
+        before = link.get("after")
+        if (not cited(before) or before[0] >= member or not shown(before)
+                or rows[before[0]]["role"] != "user" or rows[member]["role"] != "assistant"):
+            return None
+    row = rows[member]
+    return {"role": row["role"], "reason": link["kind"],
+            "expand": dict(record_id=row["record_id"], expected_content_sha256=row["content_sha256"],
+                           offset=offset, length=length)}
+
+
 def _source_pointers(conn, principal, match):
     window, event, cues = match
     scope = (window["branch"], window["room"], window["source"])
@@ -150,7 +186,11 @@ def _source_pointers(conn, principal, match):
         if len(pointers) == 2:
             break
     if pointers:
-        return {"topic": event["topic"], "source_kind": window["source"], "originals": pointers}
+        hint = {"topic": event["topic"], "source_kind": window["source"], "originals": pointers}
+        followup = _followup_pointer(event, rows, pointers)
+        if followup:
+            hint["followup"] = followup
+        return hint
     return None
 
 

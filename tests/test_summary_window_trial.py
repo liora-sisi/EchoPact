@@ -81,6 +81,105 @@ def test_first_date_error_kept_revision_expands_and_acl_is_rechecked(pilot):
         trial.current(gateway, directory)
 
 
+@pytest.mark.parametrize("incomplete", [True, False])
+def test_local_rewrite_binds_terminal_attempt_without_inventing_first_answer(pilot, incomplete):
+    from scripts import summary_room_trial as room
+    from scripts import summary_topic_index as topics
+
+    gateway, pilot_dir, scope = pilot
+    root = pilot_dir.parent / "rooms" / "failed"
+    plan = room.prepare(gateway, root, scope["source"], scope["room"])
+    case = room.window_dir(root, scope["start"])
+    window = trial.current(gateway, case)
+    stamp = trial.fingerprint(window[0])
+    run = f"{window[0]['edition']}:fixture:{stamp}"
+    trial._publish(case / "model-attempt.json", dict(provider="deepseek", run_id=run))
+    with pytest.raises(SummaryError, match="terminal_failure_receipt_required"):
+        trial.repair_preview(case, window)
+    if incomplete:
+        terminal = case / "deepseek-final.json"
+        trial._publish(terminal, dict(run_id=run, final=dict(finish="incomplete", final_content='{"cut":')))
+        result = dict(state="requires_repair", reason="first_response_incomplete_use_original_recall")
+    else:
+        terminal = case / "deepseek-error.json"
+        trial._publish(terminal, dict(run_id=run, code="provider_invalid_json"))
+        result = dict(state="attempt_without_answer", reason="provider_invalid_json")
+    trial._publish(case / "room-result.json", dict(result, window=stamp))
+    before = {p: p.read_bytes() for p in case.iterdir()}
+    preview = trial.repair_preview(case, window, include_draft=True)
+    assert preview["action"] == "rewrite_from_originals" and "draft" not in preview
+    assert not preview["semantic_approval_granted"]
+    with pytest.raises(SummaryError, match="wrong_revision_parent"):
+        trial.submit(case, window[0], window=stamp, provider="deepseek", model="fixture",
+                     answer=draft(), revision_of=preview["revision_of"])
+    receipt = trial.submit(case, window[0], window=stamp, provider="codex-session", model="fixture",
+                           answer=draft(), revision_of=preview["revision_of"])
+    assert trial.read_trial(case, window)["status"] == "use_original_recall"
+    with pytest.raises(SummaryError, match="window_needs_source_review"):
+        topics.publish(gateway, [case], root / "indexes")
+    trial.record_review(case, window, answer_hash=receipt["revised_answer"], passed=True,
+                        note="checked against both originals", revised=True)
+    assert trial.read_trial(case, window)["reviewed_for_window"]
+    assert trial.read_trial(case, window, first_only=True)["reason"] == "no_summary"
+    assert topics.publish(gateway, [case], root / "indexes").exists()
+    audit = room.audit_room(gateway, root, plan)
+    assert audit["windows"] == {"no_parseable_first_draft": 1}
+    assert audit["source_reviews"] == {"reviewed_local_revision": 1}
+    assert room.triage_room(gateway, root, plan)["totals"]["remaining_windows"] == 0
+    assert all(p.read_bytes() == data for p, data in before.items())
+    assert not (case / "first-answer.json").exists()
+    with pytest.raises(SummaryError, match="recorded_recovery_preserved"):
+        trial.submit(case, window[0], window=stamp, provider="deepseek", model="fixture", answer=draft())
+    terminal.write_bytes(b'{"run_id":"different"}')
+    assert trial.read_trial(case, window)["status"] == "use_original_recall"
+    assert room.triage_room(gateway, root, plan)["totals"]["remaining_windows"] == 1
+
+
+def test_repair_preview_does_not_close_gaps_or_remove_meaningful_relations(pilot):
+    gateway, directory, _ = pilot
+    window = trial.current(gateway, directory)
+    answer = draft()
+    answer["relations"] = [dict(from_event="e1", to_event="e1", kind="related", evidence_ids=["s1"])]
+    answer["gaps"] = [dict(record_ids=["m1"], reason="Needs more context.")]
+    trial.submit(directory, window[0], window=trial.fingerprint(window[0]),
+                 provider="deepseek", model="fixture", answer=answer)
+    before = {p: p.read_bytes() for p in directory.iterdir()}
+    preview = trial.repair_preview(directory, window, include_draft=True)
+    assert preview["removed_self_links"] == 1 and preview["marked_partial"]
+    assert preview["draft"] == {**answer, "status": "partial", "relations": []}
+    assert not preview["mechanically_eligible"] and not preview["semantic_approval_granted"]
+    assert {p: p.read_bytes() for p in directory.iterdir()} == before
+    answer["relations"][0]["kind"] = "corrects"
+    answer["gaps"] = []
+    other = directory.with_name("invalid-link")
+    other.mkdir()
+    trial.submit(other, window[0], window=trial.fingerprint(window[0]),
+                 provider="deepseek", model="fixture", answer=answer)
+    with pytest.raises(SummaryError, match="manual_structural_review_required"):
+        trial.repair_preview(other, window)
+
+
+@pytest.mark.parametrize("reversed_order", [True, False])
+def test_repair_combines_only_explicit_earlier_citations(pilot, reversed_order):
+    gateway, directory, _ = pilot
+    window = trial.current(gateway, directory)
+    answer = draft(None)
+    past, present = ("s2", "s1") if reversed_order else ("s1", "s2")
+    fact = answer["events"][0]["facts"][0]
+    fact.update(text="后来改去画画。", statement_role="correction", evidence_ids=[present],
+                supersedes={"text": "先说去看展。", "evidence_ids": [past]})
+    trial.submit(directory, window[0], window=trial.fingerprint(window[0]),
+                 provider="deepseek", model="fixture", answer=answer)
+    preview = trial.repair_preview(directory, window, include_draft=True)
+    new = preview["draft"]["events"][0]["facts"][0]
+    assert new == {**fact, "evidence_ids": [present] if reversed_order else [past, present]}
+    assert preview["combined_history"] == ([] if reversed_order else ["e1.f1"])
+    assert preview["unresolved_history"] == (["e1.f1"] if reversed_order else [])
+    assert not preview["semantic_approval_granted"]
+    assert "draft" not in trial.repair_preview(directory, window)
+    assert trial.read_trial(directory, window)["status"] == "use_original_recall"
+
+
 def test_later_row_invalidates_even_when_selected_bodies_did_not_change(pilot):
     gateway, directory, scope = pilot
     window = trial.current(gateway, directory)
@@ -221,6 +320,71 @@ def test_topic_pointer_keeps_recommendation_and_adjacent_qualifier(pilot):
     with closing(reviewed_topics._connect_readonly(gateway.db_path)) as conn:
         result = reviewed_topics._source_pointers(conn, gateway.agent_id, (window, event, {"雨伞", "展厅", "出门"}))
     assert gateway.expand(result["originals"][0]["expand"])["content"] == first + second
+
+
+@pytest.mark.parametrize("kind", ["plan_update", "unresolved_reply"])
+def test_opt_in_followup_spends_only_spare_budget_on_a_cited_reply(pilot, monkeypatch, kind):
+    from dataclasses import replace
+    from backend.mcp import readonly_server as server
+    from scripts.summary_topic_index import publish
+
+    gateway, pilot_dir, scope = pilot
+    db = pilot_dir.parent / "source #.sqlite3"
+    add_row(db, 5, "海湾木屋能住几个人？", role="user")
+    add_row(db, 6, "海湾木屋先约周五。")
+    last = "店家来电，改约周六。" if kind == "plan_update" else "还没问到人数上限。"
+    add_row(db, 7, last)
+    directory = pilot_dir.parent / "follow"
+    trial.freeze(gateway, directory, {**scope, "start": 5, "count": 3})
+    window = trial.current(gateway, directory)
+    answer = draft(None)
+    event = answer["events"][0]
+    event["topic"] = "海湾木屋的预约"
+    initial = event["facts"][0]
+    initial["text"] = "先约周五。"
+    later = {**initial, "text": last, "evidence_ids": ["s3"]}
+    if kind == "plan_update":
+        initial["event"] = {**initial["event"], "plan_scope": "historical", "replaced_by": 2}
+    else:
+        later.update(event={"status": "unknown"}, evidence_ids=["s1", "s3"])
+    event["facts"].append(later)
+    receipt = trial.submit(directory, window[0], window=trial.fingerprint(window[0]),
+                           provider="human", model="fixture", answer=answer)
+    trial.record_review(directory, window, answer_hash=receipt["first_answer"], passed=True, note="checked")
+    target = pilot_dir.parent / "topics"
+    old = publish(gateway, [directory], target)
+    path = publish(gateway, [directory], target, with_followups=True)
+    assert path != old and last not in path.read_text(encoding="utf-8")
+    query = {"query": "海湾木屋怎么说的？", "detail": "brief", "include_projection": False}
+    previous = replace(gateway, reviewed_topic_index=str(old)).recall(query)
+    aided = replace(gateway, reviewed_topic_index=str(path))
+    result = aided.recall(query)
+    extra = result["reviewed_topic"]["originals"].pop()
+    assert extra["reason"] == kind and gateway.expand(extra["expand"])["content"] == last
+    assert result == previous
+    fits = server._fits_brief
+    monkeypatch.setattr(server, "_fits_brief", lambda p: fits(p) and len(p["reviewed_topic"]["originals"]) <= 2)
+    assert aided.recall(query) == previous
+    set_owner("fiction-7", "agt-peer", actor="test", db_path=gateway.db_path)
+    assert "reviewed_topic" not in aided.recall(query)
+
+
+def test_followup_never_leaves_its_citations_or_repeats_visible_text():
+    from backend.memory.reviewed_topics import _followup_pointer
+
+    rows = [dict(record_id=str(i), role=role, content_sha256="a" * 64)
+            for i, role in enumerate(("user", "assistant", "assistant"))]
+    spans = [[0, 0, 10], [1, 0, 10], [2, 10, 10]]
+    event = {"spans": spans, "followup": {"kind": "unresolved_reply", "after": spans[0], "span": spans[2]}}
+    def pointer(i, size=10):
+        return {"expand": {"record_id": str(i), "offset": 0, "length": size}}
+
+    assert _followup_pointer(event, rows, [pointer(1)]) is None
+    assert _followup_pointer(event, rows, [pointer(0), pointer(2, 20)]) is None
+    event["followup"]["span"] = [2, 11, 10]
+    assert _followup_pointer(event, rows, [pointer(0)]) is None
+    event["followup"]["span"] = [True, 0, 10]
+    assert _followup_pointer(event, rows, [pointer(0)]) is None
 
 
 def test_room_preparation_funding_and_resume_bill_each_frozen_request_once(pilot, monkeypatch):

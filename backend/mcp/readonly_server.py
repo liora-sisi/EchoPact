@@ -368,12 +368,21 @@ class ReadonlyGateway:
         if detail == "full":
             return _bounded_result(result)
         packet = brief_result(result)
+        followup = None
         if self.reviewed_topic_index and as_of is None:
             hint = reviewed_topics.lookup(self.reviewed_topic_index, self.db_path, self.agent_id, query, packet,
                                          result.get("memories") or [])
+            if hint:
+                followup = hint.pop("followup", None)
             if hint and _fits_brief({**packet, "reviewed_topic": hint}):
                 packet["reviewed_topic"] = hint
         add_correction_pointers(packet, result)
+        # A follow-up must never displace the original hint or its correction links.
+        if followup and "reviewed_topic" in packet:
+            pointers = packet["reviewed_topic"]["originals"]
+            pointers.append(followup)
+            if not _fits_brief(packet):
+                pointers.pop()
         return packet
 
     def expand(self, arguments: Mapping[str, Any]) -> Dict[str, Any]:

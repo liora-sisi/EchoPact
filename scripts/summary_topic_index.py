@@ -12,7 +12,28 @@ from backend.memory.summary_reading_card import compact, fingerprint
 from scripts.prepare_summary_comprehensive_comparison import PRIVATE_ROOT
 
 
-def publish(gateway, directories, destination):
+def _followup(facts, positions, records):
+    """An optional reading position, never an inferred decision or a new fact."""
+    changes = [f for f in facts if f["event"].get("replaced_by")]
+    if len(changes) == 1:
+        old = changes[0]
+        later = facts[old["event"]["replaced_by"] - 1]
+        before = max(positions[r] for r in old["evidence_ids"])
+        end = max(positions[r] for r in later["evidence_ids"])
+        if end > before:
+            return {"kind": "plan_update", "span": end}
+    if changes:
+        return None
+    # For an unresolved exchange only follow the very question we displayed.
+    pending = [f for f in facts if f["event"]["status"] == "unknown"]
+    if len(pending) == 1 and len(pending[0]["evidence_ids"]) == 2:
+        a, b = sorted(positions[r] for r in pending[0]["evidence_ids"])
+        if records[a[0]]["role"] == "user" and records[b[0]]["role"] == "assistant":
+            return {"kind": "unresolved_reply", "after": a, "span": b}
+    return None
+
+
+def publish(gateway, directories, destination, *, with_followups=False):
     windows, covered = [], set()
     for directory in directories:
         window = trial.current(gateway, directory)
@@ -33,15 +54,20 @@ def publish(gateway, directories, destination):
         indices = {r["record_id"]: i for i, r in enumerate(records)}
         events = []
         for event in receipt["answer"]["events"]:
-            spans = set()
+            positions_by_ref = {}
             for fact in event["facts"]:
                 refs = list(fact["evidence_ids"])
                 if fact["supersedes"]:
                     refs.extend(fact["supersedes"]["evidence_ids"])
                 for ref in refs:
                     span = prepared["catalog"][ref]
-                    spans.add((indices[span["record_id"]], span["start"], span["end"] - span["start"]))
-            events.append({"topic": event["topic"], "spans": sorted(spans)})
+                    positions_by_ref[ref] = (indices[span["record_id"]], span["start"], span["end"] - span["start"])
+            entry = {"topic": event["topic"], "spans": sorted(set(positions_by_ref.values()))}
+            if with_followups:
+                followup = _followup(event["facts"], positions_by_ref, records)
+                if followup:
+                    entry["followup"] = followup
+            events.append(entry)
         windows.append({**scope, "members": members, "events": events, "answer": fingerprint(receipt),
                         "branch_sha256": manifest["branch_sha256"]})
     if not windows:
@@ -59,6 +85,8 @@ def publish(gateway, directories, destination):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--with-followups", action="store_true",
+                        help="Include an optional later citation for a changed plan or unresolved exchange.")
     parser.add_argument("trials", nargs="+", help="Names of reviewed windows in the private trial cabinet.")
     args = parser.parse_args()
     root = (PRIVATE_ROOT / "real-summary-windows").resolve()
@@ -70,7 +98,8 @@ def main():
         if directory.parent != root:
             parser.error("trial outside private cabinet")
         windows.append(directory)
-    path = publish(ReadonlyGateway.from_environment(), windows, PRIVATE_ROOT / "real-summary-search" / "indexes")
+    path = publish(ReadonlyGateway.from_environment(), windows, PRIVATE_ROOT / "real-summary-search" / "indexes",
+                   with_followups=args.with_followups)
     print(json.dumps({"index": path.name, "windows": len(windows)}, ensure_ascii=False))
 
 

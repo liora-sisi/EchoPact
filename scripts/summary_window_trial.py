@@ -153,6 +153,8 @@ def main(argv=None):
     freeze.add_argument("--start", required=True, type=int)
     freeze.add_argument("--count", required=True, type=int)
     commands.add_parser("writer-input")
+    repair = commands.add_parser("repair-preview", help="Diagnose a broken first draft locally without sending it again.")
+    repair.add_argument("--include-draft", action="store_true", help="Also display the private proposal for source review.")
     live = commands.add_parser("write-model", help="One model call for a specifically approved frozen window.")
     live.add_argument("--provider", choices=("openai", "deepseek"), required=True)
     live.add_argument("--authorized-window", required=True)
@@ -160,7 +162,7 @@ def main(argv=None):
     submit.add_argument("--window", required=True)
     submit.add_argument("--provider", choices=["codex-session", "human"], required=True)
     submit.add_argument("--model", required=True)
-    submit.add_argument("--revision-of", help="Keep the original and link a separate local revision to it.")
+    submit.add_argument("--revision-of", help="Link to a preserved first answer or a verified terminal failure.")
     for name in ("read", "inspect"):
         command = commands.add_parser(name)
         choice = command.add_mutually_exclusive_group()
@@ -193,6 +195,8 @@ def main(argv=None):
             if args.command == "writer-input":
                 result = {"window": fingerprint(manifest), "recipe": manifest["recipe"],
                           "messages": prepared["messages"], "response_schema": prepared["response_schema"]}
+            elif args.command == "repair-preview":
+                result = trial.repair_preview(directory, window, include_draft=args.include_draft)
             elif args.command == "write-model":
                 result = write_model(directory, window, args.authorized_window, args.provider)
             elif args.command == "submit":

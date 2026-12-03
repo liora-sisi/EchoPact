@@ -6,6 +6,7 @@ persisted. Every preview reopens the original under the currently bound identity
 from __future__ import annotations
 
 from contextlib import closing
+from copy import deepcopy
 import hashlib
 import json
 import os
@@ -283,6 +284,41 @@ def current(gateway, directory):
     return manifest, records, prepared
 
 
+def _failed_parent(directory, manifest):
+    """Only a recorded terminal failure can stand in for a missing first answer."""
+    stamp = fingerprint(manifest)
+    invalid = "terminal_failure_receipt_required"
+    if (directory / "first-answer.json").exists():
+        raise SummaryError(invalid)
+    try:
+        attempt = _read(directory / "model-attempt.json")
+        result = _read(directory / "room-result.json")
+        run = attempt["run_id"]
+        prefix, model, bound = run.split(":")
+        if (attempt["provider"] != "deepseek" or prefix != manifest["edition"] or not model
+                or bound != stamp or result["window"] != stamp):
+            raise SummaryError(invalid)
+        final = directory / "deepseek-final.json"
+        error = directory / "deepseek-error.json"
+        if final.exists() == error.exists():
+            raise SummaryError(invalid)
+        source = _read(final if final.exists() else error)
+        if source["run_id"] != run:
+            raise SummaryError(invalid)
+        if final.exists():
+            if (source["final"]["finish"] != "incomplete" or result["state"] != "requires_repair"
+                    or result["reason"] != "first_response_incomplete_use_original_recall"):
+                raise SummaryError(invalid)
+        elif (result["state"] != "attempt_without_answer" or result["reason"] != "provider_invalid_json"
+              or source["code"] != result["reason"]):
+            raise SummaryError(invalid)
+    except (OSError, KeyError, ValueError, TypeError, AttributeError):
+        raise SummaryError(invalid) from None
+    identity = dict(schema="echo-terminal-summary-attempt-v1", window=stamp,
+                    attempt=fingerprint(attempt), result=fingerprint(result), response=fingerprint(source))
+    return fingerprint(identity)
+
+
 def submit(directory, manifest, *, window, provider, model, answer, revision_of=None):
     if window != fingerprint(manifest):
         raise SummaryError("wrong_author_window")
@@ -292,12 +328,19 @@ def submit(directory, manifest, *, window, provider, model, answer, revision_of=
         raise SummaryError("unsafe_or_oversize_answer")
     receipt = {"window": window, "provider": provider, "model": model, "answer": answer}
     path = directory / "first-answer.json"
+    if revision_of is None and (directory / "revised-answer.json").exists() and not path.exists():
+        raise SummaryError("recorded_recovery_preserved")
     if revision_of is None and provider in {"codex-session", "human"} and any(directory.glob("*-attempt.json")):
         raise SummaryError("model_attempt_already_owns_first_answer")
     if revision_of is not None:
-        first = _read(path)
-        if first["window"] != window or fingerprint(first) != revision_of:
-            raise SummaryError("wrong_revision_parent")
+        if path.exists():
+            first = _read(path)
+            if first["window"] != window or fingerprint(first) != revision_of:
+                raise SummaryError("wrong_revision_parent")
+        else:
+            if provider not in {"human", "codex-session"} or _failed_parent(directory, manifest) != revision_of:
+                raise SummaryError("wrong_revision_parent")
+            receipt["parent_kind"] = "terminal_failure"
         receipt["revision_of"] = revision_of
         path = directory / "revised-answer.json"
     created = _publish(path, receipt)
@@ -324,13 +367,29 @@ def correction_target_findings(draft, catalog):
 
 
 def inspect_answer(directory, window, *, revised=False):
-    manifest, records, prepared = window
-    first = _read(directory / "first-answer.json")
-    receipt = _read(directory / "revised-answer.json") if revised else first
-    if first["window"] != fingerprint(manifest) or receipt["window"] != first["window"]:
+    manifest = window[0]
+    receipt = _read(directory / ("revised-answer.json" if revised else "first-answer.json"))
+    if receipt["window"] != fingerprint(manifest):
         raise SummaryError("wrong_author_window")
-    if revised and receipt.get("revision_of") != fingerprint(first):
-        raise SummaryError("wrong_revision_parent")
+    if revised:
+        if receipt.get("parent_kind") == "terminal_failure":
+            if receipt.get("provider") not in {"human", "codex-session"}:
+                raise SummaryError("wrong_revision_parent")
+            parent = _failed_parent(directory, manifest)
+        else:
+            if not (directory / "first-answer.json").is_file():
+                raise SummaryError("wrong_revision_parent")
+            first = _read(directory / "first-answer.json")
+            if first["window"] != receipt["window"]:
+                raise SummaryError("wrong_author_window")
+            parent = fingerprint(first)
+        if receipt.get("revision_of") != parent:
+            raise SummaryError("wrong_revision_parent")
+    return _assess(window, receipt)
+
+
+def _assess(window, receipt):
+    manifest, records, prepared = window
     projected, dates = author.project_prepared(receipt["answer"], records, prepared)
     topic_sources, joined_errors = {}, []
     if manifest["edition"] == JOINED_EDITION:
@@ -379,6 +438,68 @@ def inspect_answer(directory, window, *, revised=False):
     return receipt, audit, booklet, diagnostics, eligible
 
 
+def repair_preview(directory, window, *, include_draft=False):
+    """Prepare a local review, never a verdict. Truncated answers are not parsed or spliced."""
+    manifest = window[0]
+    if (directory / "revised-answer.json").exists():
+        raise SummaryError("recorded_answer_preserved")
+    result = dict(window=fingerprint(manifest), semantic_approval_granted=False)
+    path = directory / "first-answer.json"
+    if not path.is_file():
+        return dict(result, revision_of=_failed_parent(directory, manifest),
+                    action="rewrite_from_originals", mechanically_eligible=False)
+    first = _read(path)
+    if first["window"] != result["window"]:
+        raise SummaryError("wrong_author_window")
+    try:
+        _, _, _, checks, _ = _assess(window, first)
+    except SummaryError as exc:
+        if str(exc) not in ("event_booklet_invalid_relation", "event_booklet_invalid_status"):
+            raise
+    else:
+        if not any(e["code"] == "correction_missing_combined_context" for e in checks["structure"]):
+            raise SummaryError("use_existing_draft_review")
+    proposal = deepcopy(first["answer"])
+    ids = {event["event_id"] for event in proposal["events"]}
+    removed = [rel for rel in proposal["relations"] if rel["kind"] == "related"
+               and rel["from_event"] == rel["to_event"] and rel["from_event"] in ids]
+    proposal["relations"] = [r for r in proposal["relations"] if r not in removed]
+    partial = proposal["status"] == "ok" and bool(proposal["gaps"])
+    if partial:
+        proposal["status"] = "partial"
+    # Keep only the author's own explicit history. A later quote cannot
+    # supply a missing earlier statement. Never guess an uncited predecessor.
+    order = {ref: n for n, ref in enumerate(window[2]["catalog"])}
+    combined, unresolved = [], []
+    for event in proposal["events"]:
+        for n, fact in enumerate(event["facts"], 1):
+            if fact["statement_role"] != "correction" or not fact["supersedes"]:
+                continue
+            history = fact["supersedes"]["evidence_ids"]
+            current = fact["evidence_ids"]
+            missing = set(history).difference(current)
+            if not missing:
+                continue
+            item = f"{event['event_id']}.f{n}"
+            refs = list(dict.fromkeys([*history, *current]))
+            new = set(current).difference(history)
+            if (not new or not set(refs) <= order.keys() or len(refs) > book.REFS["maxItems"]
+                    or max(order[r] for r in history) >= min(order[r] for r in new)):
+                unresolved.append(item)
+                continue
+            fact["evidence_ids"] = refs
+            combined.append(item)
+    if not (removed or partial or combined or unresolved):
+        raise SummaryError("manual_structural_review_required")
+    _, _, _, diagnostics, eligible = _assess(window, {**first, "answer": proposal})
+    result.update(revision_of=fingerprint(first), action="check_local_draft", removed_self_links=len(removed),
+                  marked_partial=partial, combined_history=combined, unresolved_history=unresolved,
+                  diagnostics=diagnostics, mechanically_eligible=eligible)
+    if include_draft:
+        result["draft"] = proposal
+    return result
+
+
 def record_review(directory, window, *, answer_hash, passed, note, revised=False):
     receipt, _, _, _, eligible = inspect_answer(directory, window, revised=revised)
     if (fingerprint(receipt) != answer_hash or not isinstance(passed, bool) or not isinstance(note, str)
@@ -397,9 +518,9 @@ def read_trial(directory, window, *, event=None, item=None, reviewing=False, fir
     manifest, records, _ = window
     count = sum(row["role"] == "assistant" and row["phase"] in PROCESS_PHASES for row in records)
     supplement = {"process_record_count": count} if count and not (event or item) else {}
-    if not (directory / "first-answer.json").is_file():
-        return {"status": "use_original_recall", "reason": "no_summary", **supplement}
     revised = not first_only and (directory / "revised-answer.json").is_file()
+    if not revised and not (directory / "first-answer.json").is_file():
+        return {"status": "use_original_recall", "reason": "no_summary", **supplement}
     try:
         receipt, audit, booklet, diagnostics, eligible = inspect_answer(directory, window, revised=revised)
     except SummaryError as exc:

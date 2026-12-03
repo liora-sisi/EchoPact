@@ -327,9 +327,9 @@ def _inspect_room(gateway, directory, plan, *, observe=None):
                     verdict = trial._read(review)
                     if verdict['answer'] == row['first_answer']:
                         source_reviews['first_pass' if verdict['passed'] else 'first_fail'] += 1
-                if (case_dir / 'revision-review.json').is_file():
-                    if trial.read_trial(case_dir, window).get('reviewed_for_window'):
-                        source_reviews['reviewed_local_revision'] += 1
+        if (case_dir / 'revision-review.json').is_file():
+            if trial.read_trial(case_dir, window).get('reviewed_for_window'):
+                source_reviews['reviewed_local_revision'] += 1
         if row['state'] in ('no_parseable_first_draft', 'invalid_draft'):
             row['fallback_originals'] = [pointers[record['record_id']] for record in window[1]]
         groups[row['state']] += 1
