@@ -1,6 +1,6 @@
 # Echo Pact 当前文档导航
 
-更新于 2026-11-28。生产链是原始记录与 SQLite FTS5 的只读、有界召回。
+更新于 2026-12-03。生产链是原始记录与 SQLite FTS5 的只读、有界召回。
 根 README 中保留的情感坐标、向量和主动浮现描述属于 legacy 原型，不能据此
 推断当前 records-v1 已经具备语义小管家。records-v2 是交换包格式，生产表名
 和召回协议仍沿用 records-v1，两者不是互斥版本。
@@ -10,8 +10,9 @@
 | 目的 | 入口 |
 |---|---|
 | 当前架构与运行方式 | [根 README](../README.md) |
+| 外置大脑下一段先做什么，换房怎样试用 | [12 月 3 日施工顺序](EXTERNAL_BRAIN_CONTINUITY_REVIEW.md#12-月-3-日排定的施工顺序) |
 | 小管家、派生记忆的阶段与验收门 | [CARETAKER_ROADMAP.md](CARETAKER_ROADMAP.md) |
-| 最新顺序：先摘要与主助手直用闭环，再衡量额外查询小管家的收益 | [SUMMARY_FIRST_INTEGRATION_PLAN.md](SUMMARY_FIRST_INTEGRATION_PLAN.md) |
+| 摘要怎样帮忙查找、展开和核对原文 | [SUMMARY_FIRST_INTEGRATION_PLAN.md](SUMMARY_FIRST_INTEGRATION_PLAN.md) |
 | 摘要门牌、事实和原话分层；生活/工程差异、模型同题验收 | [SUMMARY_CONTRACT.md](SUMMARY_CONTRACT.md) |
 | DeepSeek / Venice / GPT 摘要候选、四类综合保真试卷与离线准备 | [SUMMARY_AUTHOR_COMPARISON.md](SUMMARY_AUTHOR_COMPARISON.md) |
 | GPT / DeepSeek 较长对话对照、实际错误和整包尺寸 | [SUMMARY_AUTHOR_ROUND2.md](SUMMARY_AUTHOR_ROUND2.md) |
