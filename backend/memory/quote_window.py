@@ -11,6 +11,11 @@ from .reviewed_topics import _cues
 MESSAGE_CLOCK = re.compile(
     r"\s*(?:(?:\*\*|__|\[)\s*)?(?:\d{4}-\d{1,2}-\d{1,2}|\d{4}年\d{1,2}月\d{1,2}日)"
     r"\s+\d{1,2}:\d{2}(?::\d{2})?(?:\s*[（(][^\r\n()（）]{1,24}[）)])?\s*(?:\*\*|__|\])?\s*")
+SELF_CORRECTION = re.compile(
+    r"^(?:(?:不对|等等|(?:我(?:刚才|刚刚|刚|之前)?|(?:刚才|刚刚|之前)我?)?"
+    r"(?:说错了|记错了)|(?:我)?更正一下)[，,。！!：:\s]*){1,2}"
+)
+_WORDS = re.compile(r"(?=([\u3400-\u9fff]{2}))|([a-zA-Z0-9]{2,})")
 
 
 def body_start(text):
@@ -18,6 +23,10 @@ def body_start(text):
     if separator and rest.strip() and MESSAGE_CLOCK.fullmatch(first):
         return len(first) + 1
     return 0
+
+
+def starts_correction(text):
+    return SELF_CORRECTION.match(text[body_start(text):].lstrip()) is not None
 
 
 def query_cues(query):
@@ -55,6 +64,3 @@ def quote_start(text, cues, width):
             if best == len(cues):
                 break
     return start
-
-
-_WORDS = re.compile(r"(?=([\u3400-\u9fff]{2}))|([a-zA-Z0-9]{2,})")

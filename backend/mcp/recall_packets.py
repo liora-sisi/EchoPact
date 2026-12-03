@@ -13,9 +13,8 @@ from datetime import datetime
 from typing import Any, Mapping
 
 from backend.memory.event_timeline import explicit_event_clock
-from backend.memory.quote_window import query_cues, quote_start
+from backend.memory.quote_window import query_cues, quote_start, starts_correction
 from backend.memory.records_v1 import _content_phase
-from backend.memory.room_evidence import starts_correction
 from backend.memory.source_provenance import source_channel_for_kind
 
 

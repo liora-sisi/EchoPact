@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import json
-import re
 from dataclasses import dataclass
 
 from .identity import IdentityError, can_read_record, require_all_claim_evidence_visible
 from .projection import _canonical_hash, _claim_id, _sha256_text, build_projection
-from .quote_window import body_start
+from .quote_window import SELF_CORRECTION as SELF_CORRECTION, starts_correction as starts_correction
 from .recall_projection import _claim_freshness, _conflict_annotations
 from .reviewed_topics import BRANCH_ROWS
 
@@ -16,14 +15,6 @@ from .reviewed_topics import BRANCH_ROWS
 MAX_TURNS = 32
 MAX_CHARS = 400
 RECORD_FIELDS = "r.id,r.record_id,r.role,r.source_ref,r.created_at,r.content_sha256,r.conflict_group_id"
-SELF_CORRECTION = re.compile(
-    r"^(?:(?:不对|等等|(?:我(?:刚才|刚刚|刚|之前)?|(?:刚才|刚刚|之前)我?)?"
-    r"(?:说错了|记错了)|(?:我)?更正一下)[，,。！!：:\s]*){1,2}"
-)
-
-
-def starts_correction(text):
-    return SELF_CORRECTION.match(text[body_start(text):].lstrip()) is not None
 
 
 def _store(db_path, agent_id, kind, rule, payload, evidence):
