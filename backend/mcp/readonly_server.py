@@ -18,6 +18,7 @@ from typing import Any, Dict, Mapping, Optional
 from backend.mcp.recall_packets import (
     MAX_RECORD_ID_CHARS,
     _fits_brief,
+    add_correction_pointers,
     brief_result,
     content_hash,
     json_bytes,
@@ -99,7 +100,9 @@ SERVER_INSTRUCTIONS = (
     "cannot write, delete, migrate or change identity; it returns only records "
     "visible to its fixed startup agent. Start retrieval with detail='brief' "
     "to receive a bounded candidate list. Previews are not generated summaries "
-    "or complete evidence. An optional reviewed_topic is a secondary search hint. "
+    "or complete evidence. If an item has possible_corrections, expand those pointers "
+    "as well before relying on the earlier wording. The list is not exhaustive. "
+    "An optional reviewed_topic is a secondary search hint. "
     "Use originals[].expand as expand_record arguments before drawing conclusions; "
     "the independently ranked memories remain available. Use expand_record with the selected record_id and "
     "expected_content_sha256 to read that exact original, following next_offset "
@@ -370,6 +373,7 @@ class ReadonlyGateway:
                                          result.get("memories") or [])
             if hint and _fits_brief({**packet, "reviewed_topic": hint}):
                 packet["reviewed_topic"] = hint
+        add_correction_pointers(packet, result)
         return packet
 
     def expand(self, arguments: Mapping[str, Any]) -> Dict[str, Any]:

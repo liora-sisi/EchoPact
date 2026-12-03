@@ -1,6 +1,7 @@
 """Natural, source-grounded cross-room recall with no topic catalogue supplied."""
 
 import json
+from pathlib import Path
 import sqlite3
 
 import pytest
@@ -8,6 +9,7 @@ import pytest
 from backend.memory.identity import register_agent, set_owner
 from backend.memory.projection import claim_provenance
 from backend.memory.recent_handoff import MAX_ROOMS, RecentRoom
+from backend.mcp.readonly_server import ReadonlyGateway
 from scripts.pickup_handoff_demo import BRANCH, OWNER, SOURCE, archive, utterance
 from scripts.recent_handoff_demo import run
 
@@ -187,3 +189,165 @@ def test_current_and_old_room_can_both_pass_thirty_two_turns(db, tmp_path):
     assert room.receive(qs[-1])["trace"]["action"] == "miss"
     with sqlite3.connect(db) as conn:
         assert conn.execute("SELECT count(*) FROM records_v1").fetchone()[0] == len(ids) + len(qs)
+
+
+def test_old_words_survive_the_boundary_and_match_both_readonly_paths(db, tmp_path):
+    # The first correction is just inside the 32-turn window. Its subject is outside.
+    text = "小记🍃" * 1500 + "我把陶瓷胸针放进了抽屉。"
+    change = "我刚才说错了，放在蓝色布袋里。"
+    old, ids = chat(tmp_path, db, "archive", [text, change] + ["说些闲话。"] * 31)
+    handle = old.leave(ids[-1], include_earlier=True)
+    saved = claim_provenance(handle, OWNER, db_path=db)["claim"]["content"]
+    assert "胸针" not in saved and "蓝色布袋" not in saved
+    lead, question = "那枚陶瓷胸针还挺好看的。", "后来到底放哪儿了？"
+    room, qs = chat(tmp_path, db, "new", [lead, question], handle)
+    before = Path(db).read_bytes()
+    preview = room.preview(question, previous=lead)
+    assert preview["trace"]["route"] == "earlier"
+    assert preview["receipt"] is None and preview["trace"]["evidence"] == ids[:2]
+    first, second = preview["evidence"]
+    assert first["offset"] > 4000 and len(first["quote"]) <= 400 and "抽屉" in first["quote"]
+    assert second["quote"] == change
+    gateway = ReadonlyGateway(db, OWNER)
+    brief = gateway.recall({"query": "陶瓷胸针", "detail": "brief"})
+    item = next(r for r in brief["memories"] if r["record_id"] == ids[0])
+    assert "陶瓷胸针" in item["content_preview"] and item["preview_start"] > 4000
+    assert item["content_sha256"] == first["content_sha256"]
+    assert gateway.expand(item["possible_corrections"][0])["content"] == change
+    for offset, excerpt in [(first["offset"], first["quote"]), (item["preview_start"], item["content_preview"])]:
+        page = gateway.expand({"record_id": ids[0], "expected_content_sha256": first["content_sha256"],
+                               "offset": offset, "length": len(excerpt)})
+        assert page["content"] == excerpt == text[offset:offset + len(excerpt)]
+    assert Path(db).read_bytes() == before
+    answer = room.receive(qs[-1])
+    assert answer["evidence"] == preview["evidence"]
+    receipt = claim_provenance(answer["receipt"], OWNER, db_path=db)
+    assert {r["record_id"] for r in receipt["evidence"]} == {*ids[:2], *qs}
+    assert json.loads(receipt["claim"]["content"]) == answer["trace"]
+
+
+def test_scope_is_opt_in_and_stops_at_the_handoff(db, tmp_path):
+    old, ids = chat(tmp_path, db, "old", ["桂花蛋糕是少糖的。"] + ["说些闲话。"] * 33 +
+                    ["纸雕灯笼在墙上。", "桂花蛋糕换了口味。"])
+    chat(tmp_path, db, "other", ["桂花蛋糕是奶油的。"])
+    chat(tmp_path, db, "old", ["桂花蛋糕是无糖的。"], branch="alternate")
+    plain = old.leave(ids[-3])
+    wide = old.leave(ids[-3], include_earlier=True)
+    assert plain != wide
+    q = "上次桂花蛋糕是什么口味？"
+    assert RecentRoom(db, OWNER, SOURCE, "new", BRANCH, plain).preview(q)["trace"]["action"] == "miss"
+    room = RecentRoom(db, OWNER, SOURCE, "new", BRANCH, wide)
+    assert room.preview(q)["trace"]["evidence"] == ids[:1]
+    assert not room.preview("上次纸雕灯笼在哪里？")["evidence"]
+    assert not room.preview("上次桂花蛋糕什么口味？别查以前的记录。")["evidence"]
+    assert room.preview("先抱一会儿。")["trace"]["action"] == "skip"
+    register_agent("other", "Other", actor="test", db_path=db)
+    with pytest.raises(ValueError, match="不可用"):
+        RecentRoom(db, "other", SOURCE, "new", BRANCH, wide).preview(q)
+    set_owner(ids[0], "other", actor="test", db_path=db)
+    assert room.preview(q)["trace"]["action"] == "miss"
+
+
+def test_no_archive_scan_on_recent_hit_skip_or_ambiguity(db, tmp_path, monkeypatch):
+    old, ids = chat(tmp_path, db, "old", ["贝壳风铃在门外。"] + ["随便聊聊。"] * 32 +
+                    ["贝壳风铃在客厅。", "蓝色帆布包在车里。", "白色帆布包在门口。"])
+    room = RecentRoom(db, OWNER, SOURCE, "new", BRANCH, old.leave(ids[-1], include_earlier=True))
+    def unexpected(*args, **kwargs):
+        pytest.fail("unexpected lookup of an earlier branch")
+    monkeypatch.setattr("backend.memory.recent_handoff.earlier_matches", unexpected)
+    assert room.preview("上次贝壳风铃在哪？")["trace"]["evidence"] == [ids[-3]]
+    assert room.preview("上次帆布包在哪？")["trace"]["action"] == "clarify"
+    assert room.preview("老公，我想你了。")["trace"]["action"] == "skip"
+    assert room.preview("后来到底放哪儿了？")["trace"]["action"] == "clarify"
+
+
+@pytest.mark.parametrize("lines,expected", [
+    (["我买了玻璃风铃。", "玻璃风铃有点破损。"], "clarify"),
+    (["玻璃风铃在哪儿？", "她说“玻璃风铃在阳台”。", ("tool", "玻璃风铃在客厅。")], "miss"),
+    (["玻璃风铃在门口。", "我刚才说错了，在客厅。", "不对，在车上。", "说错了，在门口。"], "miss"),
+    (["玻璃风铃在门口。", "不对，在衣柜。"], "recall"),
+])
+def test_earlier_ambiguity_and_indivisible_corrections(db, tmp_path, lines, expected):
+    old, ids = chat(tmp_path, db, "old", lines + ["随口说几句。"] * 33)
+    room = RecentRoom(db, OWNER, SOURCE, "new", BRANCH, old.leave(ids[-1], include_earlier=True))
+    result = room.preview("上次玻璃风铃在哪儿？")
+    assert result["trace"]["action"] == expected
+    assert result["trace"]["evidence"] == (ids[:2] if expected == "recall" else [])
+
+
+def test_earlier_rechecks_scope_and_does_not_lose_hidden_correction(db, tmp_path):
+    old, ids = chat(tmp_path, db, "old", ["陶瓷胸针放在包里。", "说错了，在衣柜。"] + ["嗯。"] * 33)
+    room = RecentRoom(db, OWNER, SOURCE, "new", BRANCH, old.leave(ids[-1], include_earlier=True))
+    question = "上次陶瓷胸针在哪里？"
+    assert room.preview(question)["trace"]["evidence"] == ids[:2]
+    register_agent("other", "Other", actor="test", db_path=db)
+    set_owner(ids[1], "other", actor="test", db_path=db)
+    assert not room.preview(question)["evidence"]
+
+
+def test_backfill_outside_the_recent_32_invalidates_only_the_old_search(db, tmp_path):
+    rows = [utterance("old", i, "青花茶杯在柜子里。" if i == 0 else "坐下歇一歇。",
+                      f"2026-12-01T10:{i:02d}:00+08:00") for i in range(39)]
+    archive(tmp_path, db, [rows[0], *rows[2:]])
+    handle = RecentRoom(db, OWNER, SOURCE, "old", BRANCH).leave(rows[-1]["record_id"], include_earlier=True)
+    room = RecentRoom(db, OWNER, SOURCE, "new", BRANCH, handle)
+    assert room.preview("上次青花茶杯放哪里？")["evidence"]
+    archive(tmp_path, db, [rows[1]])
+    with pytest.raises(ValueError, match="重新交接"):
+        room.preview("上次青花茶杯放哪里？")
+
+
+@pytest.mark.parametrize("padding", [0, 34])
+def test_no_half_correction_or_off_day_pointer_across_chengdu_midnight(db, tmp_path, padding):
+    rows = [utterance("old", 0, "青花茶杯放在抽屉里。", "2026-12-01T23:59:59.999999+08:00"),
+            utterance("old", 1, "我说错了，是在白色纸箱里。", "2026-12-02T00:00:00+08:00")]
+    rows.extend(utterance("old", i + 2, "出门散步。", f"2026-12-02T10:{i:02d}:00+08:00")
+                for i in range(padding))
+    archive(tmp_path, db, rows)
+    key = RecentRoom(db, OWNER, SOURCE, "old", BRANCH).leave(rows[-1]["record_id"], include_earlier=True)
+    room = RecentRoom(db, OWNER, SOURCE, "next", BRANCH, key)
+    assert len(room.preview("上次青花茶杯放在哪儿了？")["evidence"]) == 2
+    assert not room.preview("2026年12月1日我说青花茶杯放哪儿了？")["evidence"]
+    assert not room.preview("昨天我说白色纸箱里有什么？", as_of="2026-12-03T11:00:00+08:00")["evidence"]
+    assert room.preview("12月1日和12月2日青花茶杯在哪儿？")["trace"]["action"] == "clarify"
+    gateway = ReadonlyGateway(db, OWNER)
+    assert gateway.recall({"detail": "brief", "query": "青花茶杯"})["memories"][0]["possible_corrections"]
+    day = gateway.recall({"detail": "brief", "query": "2026年12月1日青花茶杯"})
+    assert [r["record_id"] for r in day["memories"]] == [rows[0]["record_id"]]
+    assert "possible_corrections" not in day["memories"][0]
+
+
+def test_scoped_older_search_filters_day_before_limit_and_keeps_speakers_separate(db, tmp_path):
+    rows = [utterance("old", 0, "美术展览约在周三。", "2026-11-30T16:05:00Z", role="assistant"),
+            utterance("old", 1, "2026-12-01 00:06（成都）\n我说错了，周四。", "2026-11-30T16:06:00Z",
+                      role="assistant"),
+            utterance("old", 2, "我想周六去美术展览。", "2026-12-01T10:00:00+08:00")]
+    rows.extend(utterance("old", i + 3, "美术展览在路口。", f"2026-12-02T11:{i:02d}:00+08:00",
+                          role="assistant") for i in range(55))
+    archive(tmp_path, db, rows)
+    key = RecentRoom(db, OWNER, SOURCE, "old", BRANCH).leave(rows[-1]["record_id"], include_earlier=True)
+    room = RecentRoom(db, OWNER, SOURCE, "next", BRANCH, key)
+    query = "你昨天说美术展览安排在哪天？"
+    assert room.preview(query)["trace"]["action"] == "clarify"
+    result = room.preview(query, as_of="2026-12-02T10:00:00+08:00")
+    assert result["trace"]["evidence"] == [r["record_id"] for r in rows[:2]]
+    assert result["trace"]["route"] == "earlier"
+    assert room.preview("2026年12月1日我说美术展览是哪天？")["trace"]["evidence"] == [rows[2]["record_id"]]
+    item = ReadonlyGateway(db, OWNER).recall({"detail": "brief", "query": "2026年12月1日美术展览约在周三"})
+    hit = next(r for r in item["memories"] if r["record_id"] == rows[0]["record_id"])
+    assert hit["possible_corrections"][0]["record_id"] == rows[1]["record_id"]
+
+
+@pytest.mark.parametrize("topic,other,remark", [
+    ("那枚陶瓷胸针", "那条橙色围巾", "还挺好看的"),
+    ("这本山林图鉴", "那套星空绘本", "我也很喜欢"),
+    ("玻璃风铃", "木头拼图", "特别有意思"),
+])
+def test_shared_opinion_is_not_the_subject_of_a_followup(db, tmp_path, topic, other, remark):
+    old, ids = chat(tmp_path, db, "old", [topic + "放在抽屉。", "我说错了，在布袋。"] +
+                    ["散步回来了。"] * 33 + [other + remark + "。"])
+    room = RecentRoom(db, OWNER, SOURCE, "new", BRANCH, old.leave(ids[-1], include_earlier=True))
+    reply = room.preview("后来放哪儿了？", previous=topic + remark + "。")
+    assert reply["trace"]["route"] == "earlier" and reply["trace"]["evidence"] == ids[:2]
+    absent = room.preview("后来放哪儿了？", previous="那件水彩挂画" + remark + "。")
+    assert absent["trace"]["action"] == "miss"

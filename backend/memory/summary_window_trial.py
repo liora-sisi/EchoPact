@@ -19,6 +19,7 @@ from . import summary_event_author_v5 as author
 from . import summary_event_booklet as book
 from .caretaker_summary import SummaryError
 from .identity import IdentityError, can_read_record
+from .quote_window import MESSAGE_CLOCK
 from .records_v1 import _connect_readonly, _content_phase
 from .reviewed_topics import BRANCH_ROWS, branch_fingerprint
 from .summary_reading_card import compact, fingerprint
@@ -36,9 +37,6 @@ SOURCE_KINDS = {"chatgpt-official-export-v1", "codex-app-server-v1"}
 MAX_SOURCE_CHARS = 8000
 PROCESS_PHASES = {"thoughts", "reasoning_recap", "commentary"}
 PROCESS_PAGE_CHARS = 400
-MESSAGE_CLOCK = re.compile(
-    r"\s*(?:(?:\*\*|__|\[)\s*)?(?:\d{4}-\d{1,2}-\d{1,2}|\d{4}年\d{1,2}月\d{1,2}日)"
-    r"\s+\d{1,2}:\d{2}(?::\d{2})?(?:\s*[（(][^\r\n()（）]{1,24}[）)])?\s*(?:\*\*|__|\])?\s*")
 _DURATION_NUMBER = r"(?:几|\d+(?:\.\d+)?)"
 DURATION_BADGE = re.compile(
     rf"(?:已?思考了?\s*{_DURATION_NUMBER}\s*(?:(?:分钟|m)(?:\s*{_DURATION_NUMBER}\s*(?:秒钟?|s))?|秒钟?|s)"

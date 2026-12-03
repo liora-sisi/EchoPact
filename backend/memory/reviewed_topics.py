@@ -43,11 +43,17 @@ def configured_index():
     return None
 
 
-def branch_fingerprint(conn, scope):
+def branch_fingerprint(conn, scope, *, before=None):
     """Use the same ordered source fingerprint as the reviewed author window."""
     revision = hashlib.sha256()
+    cutoff = "" if before is None else " AND b.position < ?"
+    args = scope if before is None else (*scope, before)
+    previous = None
     for row in conn.execute("SELECT b.position,r.record_id,r.content_sha256 " + BRANCH_ROWS
-                            + " ORDER BY b.position,r.record_id", scope):
+                            + cutoff + " ORDER BY b.position,r.record_id", args):
+        if before is not None and row[0] == previous:
+            raise ValueError("旧房中有先后不明的发言")
+        previous = row[0]
         revision.update(json.dumps(list(row), ensure_ascii=False, separators=(",", ":")).encode() + b"\n")
     return revision.hexdigest()
 

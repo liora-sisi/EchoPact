@@ -9,10 +9,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+from datetime import datetime
 from typing import Any, Mapping
 
 from backend.memory.event_timeline import explicit_event_clock
+from backend.memory.quote_window import query_cues, quote_start
 from backend.memory.records_v1 import _content_phase
+from backend.memory.room_evidence import starts_correction
 from backend.memory.source_provenance import source_channel_for_kind
 
 
@@ -88,7 +91,14 @@ def record_metadata(record: Mapping) -> dict:
     return result
 
 
-def _brief_memory(record: Mapping) -> dict | None:
+def _preview(item, content, cues, width):
+    start = quote_start(content, cues, width)
+    preview = content[start:start + width]
+    item.update(content_preview=preview, preview_start=start,
+                preview_end=start + len(preview), content_truncated=len(preview) < len(content))
+
+
+def _brief_memory(record: Mapping, cues) -> dict | None:
     record_id = record.get("record_id")
     # An unusable ID must not become a plausible-looking, unexpandable preview.
     if not isinstance(record_id, str) or not 1 <= len(record_id) <= MAX_RECORD_ID_CHARS:
@@ -106,11 +116,8 @@ def _brief_memory(record: Mapping) -> dict | None:
     result.update({
         "content_chars": len(content),
         "content_sha256": content_hash(content),
-        "content_preview": content[:BRIEF_PREVIEW_CHARS],
-        "preview_start": 0,
-        "preview_end": min(len(content), BRIEF_PREVIEW_CHARS),
-        "content_truncated": len(content) > BRIEF_PREVIEW_CHARS,
     })
+    _preview(result, content, cues, BRIEF_PREVIEW_CHARS)
     for field in ("claims", "conversation_context", "event_evidence", "supporting_phase_records"):
         count = len(record.get(field) or [])
         if count:
@@ -142,6 +149,60 @@ SECTION_FIELDS = {
 def _fits_brief(packet: dict) -> bool:
     return (json_bytes(packet) <= MAX_BRIEF_JSON_BYTES
             and json_bytes(tool_result(packet)) <= MAX_BRIEF_MCP_RESULT_BYTES)
+
+
+def _next_corrections(record, bounds):
+    """Use only the visible neighbours already present in this recall, without a new search."""
+    if (record.get("role") not in ("user", "assistant") or record.get("conflict_group_id")
+            or _content_phase(record.get("source_kind"), record.get("source_ref")) not in (None, "final_answer")):
+        return []
+    positions = {m["branch_id"]: m["position"] for m in record.get("branch_memberships") or ()
+                 if type(m.get("position")) is int}
+    nearby = {}
+    for row in record.get("conversation_context") or ():
+        if any(not record.get(k) or record[k] != row.get(k) for k in ("source_kind", "conversation_id")):
+            continue
+        for m in row.get("branch_memberships") or ():
+            branch, pos = m.get("branch_id"), m.get("position")
+            if branch in positions and type(pos) is int and pos > positions[branch]:
+                nearby.setdefault(pos - positions[branch], []).append((branch, row))
+    pointers = []
+    branch = None
+    for step in (1, 2):
+        options = nearby.get(step, [])
+        if len(options) != 1:
+            break
+        candidate_branch, row = options[0]
+        if branch is not None and branch != candidate_branch:
+            break
+        branch = candidate_branch
+        content, rid = row.get("content"), row.get("record_id")
+        if (row.get("role") != record["role"] or row.get("conflict_group_id")
+                or _content_phase(row.get("source_kind"), row.get("source_ref")) not in (None, "final_answer")
+                or not isinstance(rid, str) or not 1 <= len(rid) <= MAX_RECORD_ID_CHARS or json_bytes(rid) > 512
+                or not isinstance(content, str) or not starts_correction(content)):
+            break
+        if bounds.get("applied"):
+            try:
+                start, end, stamp = (datetime.fromisoformat(value.replace("Z", "+00:00")) for value in
+                                     (bounds["created_at_start"], bounds["created_at_end_exclusive"], row["created_at"]))
+                if not start <= stamp < end:
+                    break
+            except (KeyError, ValueError, TypeError, AttributeError):
+                break
+        pointers.append({"record_id": rid, "expected_content_sha256": content_hash(content)})
+    return pointers
+
+
+def add_correction_pointers(packet, raw):
+    """Spend only space left after regular results and any reviewed topic."""
+    records = {r["record_id"]: r for r in raw.get("memories") or ()}
+    for item in packet["memories"]:
+        links = _next_corrections(records[item["record_id"]], raw.get("record_time_filter") or {})
+        if links:
+            item["possible_corrections"] = links
+            if not _fits_brief(packet):
+                del item["possible_corrections"]
 
 
 def brief_result(raw: Mapping[str, Any]) -> dict:
@@ -194,20 +255,21 @@ def brief_result(raw: Mapping[str, Any]) -> dict:
             "event_collection", "named_collection", "speech_query_rescue", "event_recall",
         ) if name in raw
     ]
+    cues = query_cues(raw.get("query"))
+    originals = []
     for record in records[:10]:
-        item = _brief_memory(record)
+        item = _brief_memory(record, cues)
         if item is not None:
             packet["memories"].append(item)
+            originals.append(record["content"])
     packet["omitted"]["memory_count"] = len(records) - len(packet["memories"])
 
     # Prefer keeping all IDs with smaller previews over losing support units.
     for preview_limit in (60, 0):
         if _fits_brief(packet):
             break
-        for item in packet["memories"]:
-            item["content_preview"] = item["content_preview"][:preview_limit]
-            item["preview_end"] = len(item["content_preview"])
-            item["content_truncated"] = item["preview_end"] < item["content_chars"]
+        for item, original in zip(packet["memories"], originals):
+            _preview(item, original, cues, preview_limit)
     while not _fits_brief(packet) and packet["memories"]:
         packet["memories"].pop()
         packet["omitted"]["memory_count"] += 1

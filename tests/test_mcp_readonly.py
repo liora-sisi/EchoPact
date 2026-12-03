@@ -626,3 +626,72 @@ def test_invalid_detail_rejected_before_search(monkeypatch, detail):
     monkeypatch.setattr(readonly_server, "adaptive_recall", lambda *args, **kw: pytest.fail("must validate first"))
     with pytest.raises(ValueError, match="detail"):
         ReadonlyGateway("unused", OWNER).recall({"query": "synthetic", "detail": detail})
+
+
+def test_brief_points_to_dense_literal_clues_and_resizes_exactly(monkeypatch):
+    from backend.mcp import recall_packets as packets
+    content = "2026-12-01 08:12（成都）\n" + "风铃" * 300 + "🍂" * 100 + "玻璃风铃装在白色纸箱里。"
+    record = _record("synthetic", content, "2026-12-01T00:12:00Z")
+    packet = {"query": "玻璃风铃 白色纸箱", "memories": [record]}
+    original = packets._fits_brief
+    for width in (120, 60, 0):
+        monkeypatch.setattr(packets, "_fits_brief",
+                            lambda x: original(x) and all(len(r["content_preview"]) <= width for r in x["memories"]))
+        item = packets.brief_result(packet)["memories"][0]
+        preview = item["content_preview"]
+        assert content[item["preview_start"]:item["preview_end"]] == preview
+        assert len(preview) == width and item["content_truncated"]
+        if width:
+            assert "玻璃风铃装在白色纸箱里" in preview
+    monkeypatch.setattr(packets, "_fits_brief", original)
+    assert packets.brief_result({"memories": [record]})["memories"][0]["preview_start"] == 0
+
+
+def test_adjacent_pointers_use_visible_order_and_never_spend_a_normal_result(tmp_path, monkeypatch):
+    from backend.mcp import recall_packets as packets
+    from backend.memory.identity import set_owner
+    from scripts.pickup_handoff_demo import archive, utterance
+    db = str(tmp_path / "synthetic.sqlite3")
+    for owner in (OWNER, OUTSIDER):
+        register_agent(owner, "Test", actor="test", db_path=db)
+    rows = [utterance("original", i, text, f"2026-12-01T11:0{i}:00+08:00")
+            for i, text in enumerate(["山雀贴纸在篮子里。", "说错了，在信封里。", "更正一下，在笔记本里。"])]
+    archive(tmp_path, db, rows, owner=OWNER)
+    gateway = ReadonlyGateway(db, OWNER)
+    question = {"query": "山雀贴纸", "limit": 1, "detail": "brief"}
+    before = _sha256(Path(db))
+    result = gateway.recall(question)
+    assert len(result["memories"]) == 1
+    links = result["memories"][0]["possible_corrections"]
+    assert [gateway.expand(link)["content"] for link in links] == [r["content"] for r in rows[1:]]
+    assert "信封" not in json.dumps(result, ensure_ascii=False)
+    assert _sha256(Path(db)) == before
+    with monkeypatch.context() as m:
+        # The encoded limits field also shrinks when the configured ceiling changes.
+        m.setattr(packets, "MAX_BRIEF_JSON_BYTES", packets.json_bytes(result) - 50)
+        small = gateway.recall(question)
+        assert small["memories"][0]["record_id"] == rows[0]["record_id"]
+        assert "possible_corrections" not in small["memories"][0]
+        assert small["memories"][0]["content_preview"] == rows[0]["content"]
+    set_owner(rows[1]["record_id"], OUTSIDER, actor="test", db_path=db)
+    assert "possible_corrections" not in gateway.recall(question)["memories"][0]
+    with pytest.raises(ValueError, match="unavailable"):
+        gateway.expand(links[0])
+
+
+@pytest.mark.parametrize("changes", [
+    {"role": "assistant"}, {"source_kind": "different"}, {"conversation_id": "other"},
+    {"conflict_group_id": "disputed"}, {"record_id": "x" * 300},
+    {"branch_memberships": [{"branch_id": "different", "position": 1}]},
+    {"branch_memberships": [{"branch_id": "main", "position": 2}]},
+])
+def test_brief_does_not_connect_unrelated_neighbours(changes):
+    from backend.mcp.recall_packets import add_correction_pointers, brief_result
+    from scripts.pickup_handoff_demo import utterance
+    row = utterance("a", 0, "陶瓷花瓶放在阳台。", "2026-12-01T11:00:00+08:00")
+    following = utterance("a", 1, "不对，是客厅。", "2026-12-01T11:01:00+08:00")
+    row["conversation_context"] = [{**following, **changes}]
+    raw = {"query": "陶瓷花瓶", "memories": [row]}
+    brief = brief_result(raw)
+    add_correction_pointers(brief, raw)
+    assert "possible_corrections" not in brief["memories"][0]
