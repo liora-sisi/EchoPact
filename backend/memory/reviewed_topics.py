@@ -11,7 +11,7 @@ import sqlite3
 import unicodedata
 
 from backend.memory.identity import can_read_record
-from backend.memory.records_v1 import _connect_readonly, _focused_query_segments, _recall_query_plan
+from backend.memory.records_v1 import _connect_readonly, _content_phase, _focused_query_segments, _recall_query_plan
 
 
 SCHEMA = "echo-reviewed-topic-index-v1"
@@ -69,10 +69,17 @@ def _cues(value):
     return result
 
 
-def _find_topic(index, query):
+def _ordinary_plan(query):
     plan = _recall_query_plan(query)
     if (SCOPED_QUERY.search(query) or plan.prefer_oldest or plan.prefer_latest or plan.directional_relation
             or plan.explicit_literal_anchors):
+        return None
+    return plan
+
+
+def _find_topic(index, query):
+    plan = _ordinary_plan(query)
+    if not plan:
         return None
     parts = _focused_query_segments(plan.normalized_query)
     cues = _cues(" ".join(parts) if parts else plan.normalized_query)
@@ -194,10 +201,18 @@ def _source_pointers(conn, principal, match):
     return None
 
 
-def lookup(path, db_path, principal, query, packet, originals):
-    """Read an immutable operator-selected index and recheck live access in one snapshot."""
+def matches_review_scope(index, review):
+    keys = ("branch", "room", "source", "branch_sha256")
+    return isinstance(review, dict) and any(
+        isinstance(window, dict) and all(window.get(k) and window[k] == review.get(k) for k in keys)
+        for window in index["windows"])
+
+
+def load_for_brief(path, principal, packet):
+    """One immutable snapshot for both topic hints and reviewed corrections."""
     mode = str(packet.get("recall_mode", ""))
-    if (not (mode.startswith("sqlite_fts5") or mode in
+    corrections_only = mode == "sqlite_like_intent_focused"
+    if (not (corrections_only or mode.startswith("sqlite_fts5") or mode in
              {"sqlite_adaptive_bounded", "sqlite_like_fallback", "sqlite_like_terms_fallback", "sqlite_like_terms_focused"})
             or packet.get("temporal_scope", {}).get("status") not in (None, "not_requested")
             or any(packet.get(key) for key in ("query_clarification", "event_collection", "named_collection"))
@@ -210,8 +225,31 @@ def lookup(path, db_path, principal, query, packet, originals):
         if len(data) > MAX_INDEX_BYTES or path.name != f"reviewed-topics-{hashlib.sha256(data).hexdigest()}.json":
             return None
         index = json.loads(data)
-        if index["schema"] != SCHEMA or index["principal"] != principal:
+        if index["schema"] != SCHEMA or index["principal"] != principal or not isinstance(index["windows"], list):
             return None
+        if "corrections" in index:
+            review = index["corrections"]
+            if not matches_review_scope(index, review) or not isinstance(review.get("pairs"), list):
+                # A bad supplement cannot switch rooms or suppress otherwise valid topics.
+                del index["corrections"]
+        if corrections_only:
+            # A focused match permits qualifying visible words, never a new topic.
+            return {**index, "windows": []} if index.get("corrections") else None
+        return index
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+
+
+def lookup(path, db_path, principal, query, packet, originals):
+    index = load_for_brief(path, principal, packet)
+    return topic_hint(index, db_path, principal, query, originals)
+
+
+def topic_hint(index, db_path, principal, query, originals):
+    """Recheck live access before returning a secondary topic hint."""
+    if not index or index.get("principal") != principal:
+        return None
+    try:
         match = _find_topic(index, query)
         if match:
             window, event, cues = match
@@ -232,3 +270,130 @@ def lookup(path, db_path, principal, query, packet, originals):
         # A missing, stale or invalid supplement must not suppress the raw route.
         return None
     return None
+
+
+def _checked_passage(conn, principal, scope, point):
+    pos, record_id, digest, offset, size = point
+    if (not all(type(i) is int and i >= 0 for i in (pos, offset, size))
+            or not 1 <= size <= 240 or not isinstance(record_id, str) or not 1 <= len(record_id) <= 256):
+        raise ValueError("invalid reviewed passage")
+    rows = conn.execute(
+        "SELECT r.id,r.record_id,r.content_sha256,r.role,r.source_ref,r.conflict_group_id,"
+        "(SELECT count(*) FROM records_v1_branch_memberships m WHERE m.record_rowid=r.id) AS memberships "
+        + BRANCH_ROWS + " AND b.position=?", (*scope, pos)).fetchall()
+    if len(rows) != 1:
+        raise ValueError("ambiguous reviewed passage")
+    row = rows[0]
+    if (row["record_id"] != record_id or row["content_sha256"] != digest or row["memberships"] != 1
+            or row["conflict_group_id"] or row["role"] not in ("user", "assistant")
+            or _content_phase(scope[2], row["source_ref"]) not in (None, "final_answer")
+            or not can_read_record(conn, principal, row["id"])):
+        raise ValueError("reviewed passage unavailable")
+    body = conn.execute("SELECT content FROM records_v1 WHERE id=?", (row["id"],)).fetchone()[0]
+    if hashlib.sha256(body.encode()).hexdigest() != digest or offset + size > len(body):
+        raise ValueError("reviewed passage changed")
+    return body, row["role"]
+
+
+def _expand_near(point, body):
+    # Leave room on both sides for the actual speaker's intent and negation.
+    _, rid, digest, start, size = point
+    offset = max(0, start + size - 240, min(start - 60, len(body) - 240))
+    return dict(record_id=rid, expected_content_sha256=digest, offset=offset, length=min(240, len(body) - offset))
+
+
+def _in_order(before, after):
+    return (before[0], before[3] + before[4]) <= (after[0], after[3])
+
+
+def literal_key(phrase):
+    if 6 <= len(phrase) <= 48 and sum(ch.isalnum() for ch in phrase) >= 6:
+        return hashlib.sha256(phrase.encode()).hexdigest()
+    return None
+
+
+def quoted_pair_hint(index, db_path, principal, query, originals):
+    """Recover a uniquely quoted pair omitted by raw ranking. Never store the quote in the index."""
+    if (not index or index.get("principal") != principal or not index.get("windows")
+            or not index.get("corrections") or not 6 <= len(query) <= 256):
+        return None
+    try:
+        review = index["corrections"]
+        if not review.get("literal_keys") or not _ordinary_plan(query):
+            return None
+        # Compare only widths present in this review. Unrelated queries need no source reads.
+        by_size = {}
+        matches = []
+        for (before, after), key in zip(review["pairs"], review["literal_keys"], strict=True):
+            size = before[4]
+            if not key or not 6 <= size <= min(len(query), 48):
+                continue
+            if size not in by_size:
+                by_size[size] = {literal_key(query[i:i+size]) for i in range(len(query) - size + 1)}
+            if key in by_size[size]:
+                matches.append((before, after, key))
+        if len(matches) != 1:
+            return None
+        before, after, key = matches[0]
+        if not _in_order(before, after):
+            return None
+        scope = (review["branch"], review["room"], review["source"])
+        with closing(_connect_readonly(db_path)) as conn:
+            conn.execute("BEGIN")
+            if branch_fingerprint(conn, scope) != review["branch_sha256"]:
+                return None
+            original, speaker = _checked_passage(conn, principal, scope, before)
+            phrase = original[before[3]:before[3]+before[4]]
+            if (literal_key(phrase) != key or phrase not in query
+                    or any(phrase in row["content"] or row["record_id"] == before[1] for row in originals)):
+                return None
+            reply, respondent = _checked_passage(conn, principal, scope, after)
+            return {"topic": "原话与后续说法（需对照）", "source_kind": scope[2], "originals": [
+                {"role": speaker, "expand": _expand_near(before, original)},
+                {"role": respondent, "expand": _expand_near(after, reply)}]}
+    except (OSError, ValueError, TypeError, KeyError, IndexError, OverflowError, sqlite3.Error):
+        return None
+
+
+def correction_pointers(index, db_path, principal, packet):
+    """A reviewed pair qualifies only its exact earlier passage, not the whole message."""
+    if not index or index.get("principal") != principal or not index.get("corrections"):
+        return {}
+    try:
+        review = index["corrections"]
+        scope = (review["branch"], review["room"], review["source"])
+        visible = {p["record_id"]: p for p in packet["memories"]}
+        selected = []
+        for before, after in review["pairs"]:
+            _, rid, digest, start, size = before
+            preview = visible.get(rid)
+            if (not preview or preview.get("conflict_group_id") or preview["content_sha256"] != digest
+                    or preview["source_kind"] != scope[2]
+                    or not preview["preview_start"] <= start < start + size <= preview["preview_end"]):
+                continue
+            if not _in_order(before, after):
+                return {}
+            selected.append((before, after))
+        if not selected:
+            return {}
+        result = {}
+        with closing(_connect_readonly(db_path)) as conn:
+            conn.execute("BEGIN")
+            if branch_fingerprint(conn, scope) != review["branch_sha256"]:
+                return {}
+            for before, after in sorted(selected, key=lambda pair: (pair[1][0], pair[1][3])):
+                original, _ = _checked_passage(conn, principal, scope, before)
+                body, _ = _checked_passage(conn, principal, scope, after)
+                item = visible[before[1]]
+                if original[item["preview_start"]:item["preview_end"]] != item["content_preview"]:
+                    return {}
+                # No detour when the same preview already includes the actual reply.
+                if before[0] == after[0] and after[3] + after[4] <= item["preview_end"]:
+                    continue
+                pointer = _expand_near(after, body)
+                links = result.setdefault(before[1], [])
+                if pointer not in links:
+                    links.append(pointer)
+        return result
+    except (OSError, ValueError, TypeError, KeyError, IndexError, OverflowError, sqlite3.Error):
+        return {}

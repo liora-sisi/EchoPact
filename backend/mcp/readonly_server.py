@@ -368,10 +368,10 @@ class ReadonlyGateway:
         if detail == "full":
             return _bounded_result(result)
         packet = brief_result(result)
-        followup = None
+        followup = index = None
         if self.reviewed_topic_index and as_of is None:
-            hint = reviewed_topics.lookup(self.reviewed_topic_index, self.db_path, self.agent_id, query, packet,
-                                         result.get("memories") or [])
+            index = reviewed_topics.load_for_brief(self.reviewed_topic_index, self.agent_id, packet)
+            hint = reviewed_topics.topic_hint(index, self.db_path, self.agent_id, query, result.get("memories") or [])
             if hint:
                 followup = hint.pop("followup", None)
             if hint and _fits_brief({**packet, "reviewed_topic": hint}):
@@ -383,6 +383,28 @@ class ReadonlyGateway:
             pointers.append(followup)
             if not _fits_brief(packet):
                 pointers.pop()
+        linked = reviewed_topics.correction_pointers(index, self.db_path, self.agent_id, packet)
+        for item in packet["memories"]:
+            additions = linked.get(item["record_id"])
+            if not additions:
+                continue
+            previous = item.get("possible_corrections", [])
+            ids = {p["record_id"] for p in previous}
+            combined = previous + [p for p in additions if p["record_id"] not in ids]
+            if len(combined) > 2:
+                continue
+            # The whole reviewed group must fit without dropping any existing result.
+            item["possible_corrections"] = combined
+            if not _fits_brief(packet):
+                if previous:
+                    item["possible_corrections"] = previous
+                else:
+                    del item["possible_corrections"]
+        if not linked and "reviewed_topic" not in packet:
+            pair = reviewed_topics.quoted_pair_hint(index, self.db_path, self.agent_id, query,
+                                                   result.get("memories") or [])
+            if pair and _fits_brief({**packet, "reviewed_topic": pair}):
+                packet["reviewed_topic"] = pair
         return packet
 
     def expand(self, arguments: Mapping[str, Any]) -> Dict[str, Any]:

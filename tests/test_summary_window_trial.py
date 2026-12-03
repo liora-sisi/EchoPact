@@ -555,6 +555,175 @@ def test_triage_catches_unmarked_correction_and_mixed_gaps_without_copying_text(
         room.triage_room(ReadonlyGateway(gateway.db_path, "agt-peer"), directory, plan)
 
 
+@pytest.fixture
+def correction_trial(pilot):
+    from scripts import summary_room_trial as room
+    from scripts.summary_topic_index import publish
+
+    gateway, pilot_dir, scope = pilot
+    db = pilot_dir.parent / "source #.sqlite3"
+    opening = "台灯放在蓝色纸盒里。"
+    add_row(db, 5, opening + "。" * 260 + "周末去森林公园赏花。")
+    add_row(db, 6, "不对，台灯装在绿色布袋里。", role="user")
+    root = pilot_dir.parent / "cabinet"
+    directory = root / "real-summary-rooms" / "pair"
+    plan = room.prepare(gateway, directory, scope["source"], scope["room"], start=5, count=2)
+    case = room.window_dir(directory, 5)
+    window = trial.current(gateway, case)
+    answer = draft(None)
+    answer["events"][0]["facts"][0]["evidence_ids"] = ["s1", "s3"]
+    trial.submit(case, window[0], window=trial.fingerprint(window[0]),
+                 provider="human", model="fixture", answer=answer)
+    queue = room.triage_room(gateway, directory, plan)
+    assert queue["groups"][0]["priority"] == "correction"
+    old_case = pilot_dir.parent / "previous"
+    trial.freeze(gateway, old_case, scope)
+    old = trial.current(gateway, old_case)
+    saved = trial.submit(old_case, old[0], window=trial.fingerprint(old[0]),
+                         provider="human", model="fixture", answer=draft(None))
+    trial.record_review(old_case, old, answer_hash=saved["first_answer"], passed=True, note="checked")
+    path = publish(gateway, [old_case], root / "real-summary-search" / "indexes")
+    return gateway, directory, queue, path, [5, "correction", [5, 4, 4], [6, 7, 4]]
+
+
+def test_pairing_changes_only_the_cited_preview_and_preserves_existing_results(correction_trial, monkeypatch):
+    from dataclasses import replace
+    from backend.mcp import readonly_server as server
+    from scripts import summary_correction_review as cr
+
+    gateway, directory, queue, path, pair = correction_trial
+    review = cr.build(gateway, directory, queue, [pair, [5, "confirmation", [6, 0, 2]]])
+    assert review["groups"] == 1 and not review["semantic_approval_granted"]
+    augmented = cr.publish(directory, review, path)
+    assert cr.publish(directory, review, path) == augmented
+    assert len(trial._read(augmented)["corrections"]["pairs"]) == 1
+    assert "纸盒" not in augmented.read_text(encoding="utf-8")
+    assert "绿色" not in json.dumps(review, ensure_ascii=False)
+    assert not list(directory.glob("**/revision-review.json"))
+    aided = replace(gateway, reviewed_topic_index=str(augmented))
+    query = dict(query="台灯放在蓝色纸盒里", detail="brief", include_projection=False)
+    baseline = gateway.recall(query)
+    actual = aided.recall(query)
+    found = next(r for r in actual["memories"] if r["record_id"] == "fiction-5")
+    link, = found.pop("possible_corrections")
+    assert "绿色布袋" in aided.expand(link)["content"]
+    assert actual == baseline
+    other = {**query, "query": "周末去森林公园赏花"}
+    assert next(r for r in aided.recall(other)["memories"] if r["record_id"] == "fiction-5")["preview_start"] > 10
+    assert aided.recall(other) == gateway.recall(other)
+    for extra in ({"detail": "full"}, {"as_of": "2040-04-08T00:00:00Z"}):
+        assert aided.recall({**query, **extra}) == gateway.recall({**query, **extra})
+    with monkeypatch.context() as m:
+        m.setattr(server, "_fits_brief", lambda p: not any("possible_corrections" in r for r in p["memories"]))
+        assert aided.recall(query) == baseline
+    set_owner("fiction-6", "agt-peer", actor="test", db_path=gateway.db_path)
+    assert aided.recall(query) == gateway.recall(query)
+
+
+def test_pairing_recovers_only_an_unambiguous_full_quote_when_ranking_misses(correction_trial, monkeypatch):
+    from dataclasses import replace
+    from backend.mcp import readonly_server as server
+    from backend.memory import reviewed_topics as rt
+    from scripts import summary_correction_review as cr
+
+    gateway, directory, queue, path, pair = correction_trial
+    pair[2] = [5, 0, 8]
+    review = cr.build(gateway, directory, queue, [pair])
+    augmented = cr.publish(directory, review, path)
+    assert "纸盒" not in augmented.read_text(encoding="utf-8")
+    aided = replace(gateway, reviewed_topic_index=str(augmented))
+    raw = {"memories": [], "recall_mode": "sqlite_fts5_trigram_focused_relaxed"}
+    monkeypatch.setattr(server, "adaptive_recall", lambda *a, **kw: raw)
+    query = dict(query="我记得台灯放在蓝色纸盒，后来呢？", detail="brief")
+    base = gateway.recall(query)
+    result = aided.recall(query)
+    old, new = result.pop("reviewed_topic")["originals"]
+    assert result == base
+    assert [old["role"], new["role"]] == ["assistant", "user"]
+    assert "蓝色纸盒" in aided.expand(old["expand"])["content"]
+    assert "绿色布袋" in aided.expand(new["expand"])["content"]
+    for value in ("台灯放在蓝色纸，后来呢？", "三号房台灯放在蓝色纸盒", "台灯放在蓝色纸盒" * 34):
+        assert aided.recall({**query, "query": value}) == base
+    for mode in ("sqlite_like_intent_focused", "other_backend"):
+        with monkeypatch.context() as m:
+            m.setitem(raw, "recall_mode", mode)
+            assert aided.recall(query) == gateway.recall(query)
+    with monkeypatch.context() as m:
+        m.setitem(raw, "record_time_filter", {"applied": True})
+        assert aided.recall(query) == gateway.recall(query)
+    with monkeypatch.context() as m:
+        m.setattr(server, "_fits_brief", lambda packet: "reviewed_topic" not in packet)
+        assert aided.recall(query) == base
+    ix = trial._read(augmented)
+    args = (gateway.db_path, gateway.agent_id, query["query"])
+    rival = [{"record_id": "another", "content": "之前也说过台灯放在蓝色纸盒。"}]
+    assert rt.quoted_pair_hint(ix, *args, rival) is None
+    assert rt.quoted_pair_hint(ix, gateway.db_path, "agt-peer", query["query"], []) is None
+    for bad in (["malformed"], {**ix["corrections"], "room": "other"}):
+        changed = cr._save(path.parent, "reviewed-topics", {**ix, "corrections": bad})
+        assert rt.load_for_brief(changed, gateway.agent_id, base) == trial._read(path)
+        assert replace(aided, reviewed_topic_index=str(changed)).recall(query) == base
+    ix["corrections"]["pairs"] *= 2
+    ix["corrections"]["literal_keys"] *= 2
+    assert rt.quoted_pair_hint(ix, *args, []) is None
+    ix["corrections"]["literal_keys"].pop()
+    assert rt.quoted_pair_hint(ix, *args, []) is None
+    ix["corrections"]["pairs"].pop()
+    ix["corrections"]["pairs"][0][0][3] += 1
+    assert rt.quoted_pair_hint(ix, *args, []) is None
+    set_owner("fiction-6", "agt-peer", actor="test", db_path=gateway.db_path)
+    assert aided.recall(query) == base
+
+
+def test_pairing_focused_lookup_only_qualifies_visible_words_in_source_order(correction_trial, monkeypatch):
+    from dataclasses import replace
+    from backend.mcp import readonly_server as server
+    from scripts import summary_correction_review as cr
+
+    gateway, directory, queue, path, pair = correction_trial
+    review = cr.build(gateway, directory, queue, [pair, [5, "clarification", pair[2], [5, 271, 6]]])
+    augmented = cr.publish(directory, review, path)
+    aided = replace(gateway, reviewed_topic_index=str(augmented))
+    raw = dict(recall_mode="sqlite_like_intent_focused", query="台灯放在蓝色纸盒",
+               memories=[dict(record_id="fiction-5", source_kind=review["source"],
+                              content="台灯放在蓝色纸盒里。" + "。" * 260 + "周末去森林公园赏花。")])
+    monkeypatch.setattr(server, "adaptive_recall", lambda *a, **kw: raw)
+    query = dict(query=raw["query"], detail="brief")
+    packet = aided.recall(query)
+    links = packet["memories"][0].pop("possible_corrections")
+    assert [p["record_id"] for p in links] == ["fiction-5", "fiction-6"]
+    assert packet == gateway.recall(query)
+    monkeypatch.setattr(server, "_fits_brief",
+                        lambda p: len(p["memories"][0].get("possible_corrections", [])) < 2)
+    assert aided.recall(query) == packet
+
+
+def test_pairing_rejects_mismatched_or_reversed_evidence(correction_trial):
+    from scripts import summary_correction_review as cr
+
+    gateway, directory, queue, path, pair = correction_trial
+    for rows in ([pair, pair], [[5, "confirmation", pair[2], pair[3]]],
+                 [[5, "change", pair[3], pair[2]]], [[5, "change", [5, 2, 4], [5, 4, 10]]],
+                 [[5, "change", pair[2], [6, 900, 5]]], [[5, "change", pair[2], [7, 0, 2]]],
+                 [[5, "change", [5, 0, True], pair[3]]], [[7, *pair[1:]]]):
+        with pytest.raises(SummaryError):
+            cr.build(gateway, directory, queue, rows)
+    with pytest.raises(SummaryError, match="scope_mismatch"):
+        cr.build(gateway, directory, {**queue, "plan": "0" * 64}, [pair])
+    from dataclasses import replace
+    with pytest.raises(SummaryError, match="scope_mismatch"):
+        cr.build(replace(gateway, agent_id="agt-peer"), directory, queue, [pair])
+    with pytest.raises(SummaryError, match="no_paired"):
+        cr.publish(directory, cr.build(gateway, directory, queue, [[5, "unclear", pair[2]]]), path)
+    review = cr.build(gateway, directory, queue, [pair])
+    add_row(directory.parent.parent.parent / "source #.sqlite3", 7, "又有新消息了。")
+    with pytest.raises(SummaryError, match="window_no_longer_matches"):
+        cr.build(gateway, directory, queue, [pair])
+    aided = replace(gateway, reviewed_topic_index=str(cr.publish(directory, review, path)))
+    q = dict(query="台灯放在蓝色纸盒里", detail="brief", include_projection=False)
+    assert aided.recall(q) == gateway.recall(q)
+
+
 def test_triage_credits_reviewed_join_only_for_exact_current_windows(pilot):
     from scripts import summary_room_trial as room
 
