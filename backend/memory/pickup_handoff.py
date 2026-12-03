@@ -33,13 +33,19 @@ OBJECT = r"(?P<item>《[^》]{1,24}》|[\u3400-\u9fffA-Za-z0-9]{1,16}?)"
 AFTER_VERB = re.compile(PICK + DETERMINER + OBJECT + r"(?=改|定在|约在|安排在|[吧哦啦呀啊]?$|周|星期|礼拜)")
 BEFORE_VERB = re.compile(r"(?:这|那)[本份件个张袋套]" + OBJECT + r"(?=[，,]|(?:是|定在|约在)?" + DAY + ")")
 UNCERTAIN = re.compile(r"也许|可能|要不|或许|好像|如果|打算改|考虑|还没定|没定|不确定|想改|听说|[“”「」]|说过|她说|他说")
-NEGATED_ACTION = re.compile(r"(?:不再|不想|不能|不用|不去|没去|还没|没有|取消|别去|不取|不拿|不领)")
+NEGATED_ACTION = re.compile(r"(?:不再|不想|不能|不用|不去|没去|还没|没有|尚未|没[取拿领]|取消|别去|不取|不拿|不领)")
 DENIED_CHANGE = re.compile(r"(?:不|没|并非|不是)(?:是|有|说过?|打算|要){0,2}改")
 CHANGE_QUESTION = re.compile(r"为什么|为啥|怎么.*改|改期的原因")
 PICKUP_CUE = re.compile(r"顺路|原约|约的|原定|改期|改到|哪天|几号|什么时候|去[领取拿]|[领取拿]回来|[领取拿]到了")
 IMPLICIT_PICKUP = re.compile(r"(?:那|我|就|再|今天|明天|后天|到时候|顺路|顺便|[，,\s])*(?:去)?[领取拿](?:吧|啦|哦)?[。！!？?]?")
 IMPLICIT_WHY = re.compile(r"(?:那|我们|当时|后来|之前|上次|到底)*(?:为什么|为啥|怎么)(?:要|会|又|临时)?改(?:期|时间|日子)(?:来着|了|呀|啊|呢)*[？?。]?")
 CHANGE_LEAD = re.compile(r"(?:(?:因为|由于|我)[^，,。；;]{1,80}[，,])?(?:那|所以|我们|就|时间)*")
+SELF_CORRECTION = re.compile(
+    r"^(?:(?:不对|等等|(?:我(?:刚才|刚刚|刚|之前)?|(?:刚才|刚刚|之前)我?)?"
+    r"(?:说错了|记错了)|(?:我)?更正一下)[，,。！!：:\s]*){1,2}"
+)
+SCHEDULE_STAGES = ("original", "change", "uncertain")
+ALL_STAGES = (*SCHEDULE_STAGES, "retracted_done", "completion_correction", "done")
 
 
 @dataclass
@@ -88,6 +94,18 @@ def _completed(text, item):
     ) is not None
 
 
+def _denies_completion(text, item):
+    # Match the whole present-tense report. A negation about yesterday, another
+    # person or another object in the same message cannot retract a completion.
+    report = SELF_CORRECTION.sub("", text.strip(), count=1)
+    obj = DETERMINER + re.escape(item)
+    negative = r"(?:(?:还|并)?没(?:有)?|尚未)"
+    outcome = PICK + r"(?:回来|到手|到)"
+    object_first = rf"{obj}[，,]?\s*(?:我)?(?:其实)?{negative}{outcome}"
+    speaker_first = rf"(?:我)?(?:其实)?{negative}(?:把{obj}{outcome}|{PICK}(?:回|到){obj})"
+    return re.fullmatch(rf"(?:其实)?(?:{object_first}|{speaker_first})[。！!.]?", report) is not None
+
+
 def _mentions_item(text, item):
     noun = re.escape(item)
     # A bare character inside an unrelated noun (e.g. 书 in 书店) is
@@ -100,7 +118,7 @@ def _mentions_item(text, item):
 
 
 def _evidence_ids(note, *, history=False):
-    stages = ("original", "change", "uncertain") if history else ("original", "change", "uncertain", "done")
+    stages = SCHEDULE_STAGES if history else ALL_STAGES
     return [note.links[key] for key in stages if key in note.links]
 
 
@@ -115,9 +133,10 @@ def _advance(note, row, focus):
     text, rid = row["content"], row["record_id"]
     if row["role"] not in {"user", "assistant"}:
         return note, "skip", "这条记录不是对话发言。", [], None
-    direct = (row["role"] == "user" and not row["conflict_group_id"]
-              and "question_or_prompt" not in classify_mention_types(text, row["role"])
-              and not UNCERTAIN.search(text) and not NEGATED_ACTION.search(text))
+    personal_statement = (row["role"] == "user" and not row["conflict_group_id"]
+                          and "question_or_prompt" not in classify_mention_types(text, row["role"])
+                          and not UNCERTAIN.search(text))
+    direct = personal_statement and not NEGATED_ACTION.search(text)
     plan = _new_plan(text)
     change = CHANGE.search(text)
     if note is None:
@@ -132,6 +151,11 @@ def _advance(note, row, focus):
     implicit = _implicit_turn(text, change)
     refers = named or (focus is not None and implicit)
     next_focus = rid if named else None
+    if personal_statement and "done" in note.links and _denies_completion(text, note.item):
+        previous = note.links.pop("done")
+        note.links["retracted_done"] = previous
+        note.links["completion_correction"] = rid
+        return note, "update", "本人说这件物品还没拿回，先前报过的完成状态已撤回。", [previous, rid], rid
     if direct and _completed(text, note.item):
         note.links.setdefault("done", rid)
         return note, "update", "本人明确说这件物品已拿回来。", [note.links["done"]], rid
@@ -231,7 +255,7 @@ class PickupRoom:
             sources = self._quotes(conn, note.links.values())
             return {"item": note.item, "original_day": note.original_day, "current_day": note.day,
                     "status": note.status, "evidence": {
-                        key: sources[note.links[key]] for key in ("original", "change", "uncertain", "done")
+                        key: sources[note.links[key]] for key in ALL_STAGES
                         if key in note.links}}
 
     def _turns_through(self, conn, record_id):

@@ -1,4 +1,4 @@
-"""Replay the two-room pickup conversation locally using only synthetic records."""
+"""Replay a pickup, a reschedule and a corrected completion across synthetic rooms."""
 
 import argparse
 import json
@@ -62,12 +62,23 @@ def run(directory):
     question = utterance("C", 0, "那本书当时为什么改期呀？", "2026-12-07T18:00:00+08:00")
     archive(directory, db, [question])
     history = later.receive(question["record_id"])
+
+    # Try a different continuation of the same completed handoff.
+    correction = utterance("C-correction", 0, "我刚才说错了，那本书其实还没拿回来。", "2026-12-05T15:05:00+08:00")
+    collected = utterance("D", 0, "我已经把那本书取回来了。", "2026-12-05T16:45:00+08:00")
+    archive(directory, db, [correction, collected])
+    correction_room = PickupRoom(db, OWNER, SOURCE, "C-correction", BRANCH, completed["handoff"])
+    revised = correction_room.receive(correction["record_id"])
+    following = PickupRoom(db, OWNER, SOURCE, "D", BRANCH, revised["handoff"])
+    pending = following.opening_note()
+    confirmed = following.receive(collected["record_id"])
+    after_collection = PickupRoom(db, OWNER, SOURCE, "E", BRANCH, confirmed["handoff"]).opening_note()
     return {
         "opening": opening, "mention": mention["content"], "ordinary_mention": quiet["trace"],
         "natural_turn": natural["content"], "reminder": recall["reminder"], "evidence": recall["evidence"],
         "saved_recall_reason": json.loads(saved["claim"]["content"]), "receipt_id": recall["receipt"],
         "after_reopen": again, "final_handoff": completed["handoff"], "later_question": question["content"],
-        "read_back": history["evidence"],
+        "read_back": history["evidence"], "after_correction": pending, "after_collection": after_collection,
     }
 
 
@@ -76,6 +87,8 @@ def render(result):
     reason = result["saved_recall_reason"]
     reminder = result["reminder"]
     done = result["after_reopen"]
+    pending = result["after_correction"]
+    collected = result["after_collection"]
 
     def citation(source):
         return f'- “{source["quote"]}”　`{source["record_id"]}` · `{source["source_ref"]}`'
@@ -95,6 +108,12 @@ def render(result):
         f'再次打开便笺，取{done["item"]}的状态为{done["status"]}。便笺编号为 `{result["final_handoff"]}`。', "",
         f'后来问“{result["later_question"]}”，从原始记录读回了这两句。', "",
         *(citation(source) for source in result["read_back"]), "",
+        "## 如果刚才说错了", "",
+        "从同一句完成报告另开一间房，随后收到改口。两句原话都能展开。", "",
+        citation(pending["evidence"]["retracted_done"]), citation(pending["evidence"]["completion_correction"]), "",
+        f'下一间房的便笺写的是{pending["status"]}，约定仍在{pending["current_day"]}。', "",
+        citation(collected["evidence"]["done"]), "",
+        f'再次换房，状态是{collected["status"]}，出处指向后来再次确认拿到的原话。', "",
     ]
     return "\n".join(lines)
 
