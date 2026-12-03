@@ -13,19 +13,15 @@ from contextlib import closing
 from dataclasses import asdict, dataclass, field
 
 from .event_timeline import classify_mention_types
-from .identity import IdentityError, can_read_record, require_all_claim_evidence_visible
-from .projection import _canonical_hash, _claim_id, _sha256_text, build_projection
-from .recall_projection import _claim_freshness, _conflict_annotations
 from .records_v1 import _connect_readonly
-from .reviewed_topics import BRANCH_ROWS
+from .room_evidence import MAX_CHARS, MAX_TURNS, SELF_CORRECTION, EvidenceRoom, _store
 
 
+# The local LibreChat adapter imports both limits from this module.
+__all__ = ["MAX_CHARS", "MAX_TURNS", "PickupRoom", "Pickup"]
 RULE = "local-pickup-handoff-v1"
 BUNDLE_RULE = "local-pickup-bundle-v1"
-MAX_TURNS = 32
-MAX_CHARS = 400
 MAX_ITEMS = 2
-RECORD_FIELDS = "r.id,r.record_id,r.role,r.source_ref,r.created_at,r.content_sha256,r.conflict_group_id"
 DAY = r"(?:周|星期|礼拜)([一二三四五六日天])"
 WEEKDAY = re.compile(DAY)
 CHANGE = re.compile(r"(?:改约|改期|改)(?:到|成|在|为)?了?\s*" + DAY)
@@ -47,10 +43,6 @@ BEFORE_CHANGE = re.compile(
     r"(?:(?:我们|已经|也许|可能|打算|临时|还是|我|都|要|也|就|想|又|先|再|不|没))*\s*$"
 )
 JOINED = r"(?:和|跟|还是|或者|、|以及|还有)"
-SELF_CORRECTION = re.compile(
-    r"^(?:(?:不对|等等|(?:我(?:刚才|刚刚|刚|之前)?|(?:刚才|刚刚|之前)我?)?"
-    r"(?:说错了|记错了)|(?:我)?更正一下)[，,。！!：:\s]*){1,2}"
-)
 SCHEDULE_STAGES = ("original", "change", "change_context", "uncertain", "uncertain_context")
 ALL_STAGES = (*SCHEDULE_STAGES, "retracted_done", "completion_correction", "done")
 
@@ -89,17 +81,6 @@ class _Turn:
     antecedent: str | None = None  # Context needed to audit this turn's decision.
     choices: tuple[str, ...] = ()
     question: dict | None = None   # Unresolved utterance in this replay, never in the handoff.
-
-
-def _store(db_path, agent_id, kind, rule, payload, evidence):
-    # Immutable snapshots let a retried or earlier turn keep its own branch.
-    body = json.dumps(payload, ensure_ascii=False, sort_keys=True)
-    evidence = sorted(set(evidence))
-    key = rule + ":" + _canonical_hash([body, evidence])
-    build_projection([{"claim_key": key, "claim_kind": kind, "content": body,
-                       "evidence_record_ids": evidence}],
-                     agent_id=agent_id, rule_id=rule, db_path=db_path)
-    return _claim_id(agent_id, key)
 
 
 def _plans(text):
@@ -316,38 +297,8 @@ def _advance(notes, row, previous):
 
 
 @dataclass(frozen=True)
-class PickupRoom:
-    db_path: str
-    agent_id: str
-    source: str
-    room: str
-    branch: str
-    incoming: str | None = None
-
-    def _claim(self, conn, handle):
-        claim = conn.execute(
-            "SELECT id,content,source_hash,claim_version,rule_id FROM projection_claims "
-            "WHERE claim_id=? AND agent_id=? AND rule_id IN (?,?) AND status='active'",
-            (handle, self.agent_id, RULE, BUNDLE_RULE),
-        ).fetchone()
-        if not claim:
-            raise ValueError("换房便笺不可用")
-        try:
-            require_all_claim_evidence_visible(conn, self.agent_id, claim["id"])
-        except IdentityError:
-            raise ValueError("换房便笺不可用") from None
-        if _claim_freshness(conn, claim["id"], claim["source_hash"])["freshness"] != "fresh":
-            raise ValueError("便笺所引的原话发生了变化")
-        # A reported reschedule is a new event. A formal disagreement over
-        # this Claim follows Echo's existing explicit-adjudication history.
-        for conflict in _conflict_annotations(conn, self.agent_id, claim["id"]):
-            decision = conflict.get("latest_decision") or {}
-            target = {"claim_id": handle, "claim_version": claim["claim_version"]}
-            if decision.get("decision") != "confirm_claim" or decision.get("target_claim") != target:
-                raise ValueError("这份便笺有争议，尚不能采用单一结论")
-        linked = conn.execute("SELECT r.record_id FROM claim_evidence e JOIN records_v1 r "
-                              "ON r.id=e.record_rowid WHERE e.claim_rowid=?", (claim["id"],))
-        return claim["rule_id"], json.loads(claim["content"]), {row["record_id"] for row in linked}
+class PickupRoom(EvidenceRoom):
+    rules = (RULE, BUNDLE_RULE)
 
     def _incoming(self, conn):
         if self.incoming is None:
@@ -390,32 +341,6 @@ class PickupRoom:
         evidence = [rid for note in notes.values() for rid in note.links.values()]
         return _store(self.db_path, self.agent_id, "task", BUNDLE_RULE, {"members": handles}, evidence)
 
-    def _read_body(self, conn, row):
-        if not can_read_record(conn, self.agent_id, row["id"]):
-            raise ValueError("本轮需要的短对话不可用")
-        body = conn.execute("SELECT CASE WHEN length(content)<=? THEN content END FROM records_v1 WHERE id=?",
-                            (MAX_CHARS, row["id"])).fetchone()[0]
-        if body is None or _sha256_text(body) != row["content_sha256"]:
-            raise ValueError("这句原话超出试用长度或与归档指纹不一致")
-        return body
-
-    def _quotes(self, conn, record_ids, turns=()):
-        known = {r["record_id"]: r for r in turns}
-        quotes = {}
-        for rid in record_ids:
-            if rid in known:
-                row = known[rid]
-                body = row["content"]
-            else:
-                row = conn.execute("SELECT " + RECORD_FIELDS + " FROM records_v1 r WHERE r.record_id=?",
-                                   (rid,)).fetchone()
-                if row is None:
-                    raise ValueError("便笺的出处不可用")
-                body = self._read_body(conn, row)
-            quotes[rid] = {"record_id": rid, "source_ref": row["source_ref"], "quote": body,
-                           "role": row["role"], "created_at": row["created_at"]}
-        return quotes
-
     def opening_note(self, item=None):
         """Return a short menu for multiple items; expand the named item on demand."""
         with closing(_connect_readonly(self.db_path)) as conn:
@@ -433,25 +358,6 @@ class PickupRoom:
             sources = self._quotes(conn, note.links.values())
             return {**note.summary(), "evidence": {
                 key: sources[note.links[key]] for key in ALL_STAGES if key in note.links}}
-
-    def _turns_through(self, conn, record_id):
-        rows = conn.execute(
-            "SELECT b.position," + RECORD_FIELDS + " " + BRANCH_ROWS + " ORDER BY b.position,r.created_at,r.id LIMIT ?",
-            (self.branch, self.room, self.source, MAX_TURNS + 1),
-        ).fetchall()
-        turns = []
-        for i, row in enumerate(rows[:MAX_TURNS]):
-            if i + 1 < len(rows):
-                following = rows[i + 1]
-                if (row["position"] is None) != (following["position"] is None):
-                    raise ValueError("这段记录混用了两种发言顺序")
-                key = "created_at" if row["position"] is None else "position"
-                if row[key] == following[key]:
-                    raise ValueError("无法确定这段记录的发言先后")
-            turns.append({**dict(row), "content": self._read_body(conn, row)})
-            if row["record_id"] == record_id:
-                return turns
-        raise ValueError("本房限定范围内没有这条发言")
 
     def receive(self, record_id):
         """Handle an ordinary archived turn; the caller supplies no search query."""
