@@ -1,4 +1,4 @@
-"""Local continuity trial for one pickup arrangement across room branches.
+"""Local continuity trial for source-linked pickup arrangements across rooms.
 
 The caller carries an opaque task Claim to the next room. A turn starts with
 that handoff and replays only the current room up to the incoming utterance.
@@ -21,8 +21,10 @@ from .reviewed_topics import BRANCH_ROWS
 
 
 RULE = "local-pickup-handoff-v1"
+BUNDLE_RULE = "local-pickup-bundle-v1"
 MAX_TURNS = 32
 MAX_CHARS = 400
+MAX_ITEMS = 2
 RECORD_FIELDS = "r.id,r.record_id,r.role,r.source_ref,r.created_at,r.content_sha256,r.conflict_group_id"
 DAY = r"(?:周|星期|礼拜)([一二三四五六日天])"
 WEEKDAY = re.compile(DAY)
@@ -40,11 +42,16 @@ PICKUP_CUE = re.compile(r"顺路|原约|约的|原定|改期|改到|哪天|几�
 IMPLICIT_PICKUP = re.compile(r"(?:那|我|就|再|今天|明天|后天|到时候|顺路|顺便|[，,\s])*(?:去)?[领取拿](?:吧|啦|哦)?[。！!？?]?")
 IMPLICIT_WHY = re.compile(r"(?:那|我们|当时|后来|之前|上次|到底)*(?:为什么|为啥|怎么)(?:要|会|又|临时)?改(?:期|时间|日子)(?:来着|了|呀|啊|呢)*[？?。]?")
 CHANGE_LEAD = re.compile(r"(?:(?:因为|由于|我)[^，,。；;]{1,80}[，,])?(?:那|所以|我们|就|时间)*")
+BEFORE_CHANGE = re.compile(
+    r"(?:的?(?:取件时间|领取时间|时间|安排|日期|日子))?"
+    r"(?:(?:我们|已经|也许|可能|打算|临时|还是|我|都|要|也|就|想|又|先|再|不|没))*\s*$"
+)
+JOINED = r"(?:和|跟|还是|或者|、|以及|还有)"
 SELF_CORRECTION = re.compile(
     r"^(?:(?:不对|等等|(?:我(?:刚才|刚刚|刚|之前)?|(?:刚才|刚刚|之前)我?)?"
     r"(?:说错了|记错了)|(?:我)?更正一下)[，,。！!：:\s]*){1,2}"
 )
-SCHEDULE_STAGES = ("original", "change", "uncertain")
+SCHEDULE_STAGES = ("original", "change", "change_context", "uncertain", "uncertain_context")
 ALL_STAGES = (*SCHEDULE_STAGES, "retracted_done", "completion_correction", "done")
 
 
@@ -61,6 +68,28 @@ class Pickup:
             return "已办完"
         return "待确认" if "uncertain" in self.links else "待取"
 
+    def summary(self):
+        return {"item": self.item, "original_day": self.original_day, "current_day": self.day,
+                "status": self.status}
+
+    def link_date(self, stage, record_id, subject_record):
+        self.links[stage] = record_id
+        self.links.pop(stage + "_context", None)
+        if subject_record and subject_record != self.links["original"]:
+            self.links[stage + "_context"] = subject_record
+
+
+@dataclass
+class _Turn:
+    action: str
+    reason: str
+    note: Pickup | None = None
+    evidence: list[str] = field(default_factory=list)
+    focus: str | None = None       # Where the item was named, for the next turn only.
+    antecedent: str | None = None  # Context needed to audit this turn's decision.
+    choices: tuple[str, ...] = ()
+    question: dict | None = None   # Unresolved utterance in this replay, never in the handoff.
+
 
 def _store(db_path, agent_id, kind, rule, payload, evidence):
     # Immutable snapshots let a retried or earlier turn keep its own branch.
@@ -73,15 +102,16 @@ def _store(db_path, agent_id, kind, rule, payload, evidence):
     return _claim_id(agent_id, key)
 
 
-def _new_plan(text):
+def _plans(text):
+    plans = []
     for clause in re.split(r"[，,。；;！!]", text):
         days = WEEKDAY.findall(clause)
         if len(days) != 1 or not re.search(PICK, clause):
             continue
         match = AFTER_VERB.search(clause) or BEFORE_VERB.search(clause)
         if match and match["item"] not in {"回来", "回去", "回来了", "回来啦", "到了", "了"}:
-            return match["item"], "周" + days[0].replace("天", "日")
-    return None
+            plans.append((match["item"], "周" + days[0].replace("天", "日")))
+    return plans
 
 
 def _completed(text, item):
@@ -111,15 +141,15 @@ def _mentions_item(text, item):
     # A bare character inside an unrelated noun (e.g. 书 in 书店) is
     # insufficient. Bind it to a demonstrative, an action or a clause edge.
     return bool(re.search(
-        r"(?:(?:这|那|一)[本份件个张袋套]|" + PICK + r"|(?:^|[，,。])(?:我把)?)" + noun
-        + r"(?=$|[，,。！!？?、]|改|原|当时|后来|我|已经|还|拿|取|领|是|也|的|留|放|为什么|为啥|哪天|[呢和跟])",
+        r"(?:(?:这|那|一)[本份件个张袋套]|" + PICK + r"|(?:说|指)的是|和|跟|还是|或者|还有|以及|(?:^|[，,。、])(?:我把)?)" + noun
+        + r"(?=$|[，,。！!？?、]|改|原|当时|后来|我|其实|已经|还|拿|取|领|是|也|都|的|留|放|为什么|为啥|哪天|或者|[呢呀啊和跟])",
         text,
     ) or (item.startswith("《") and item in text))
 
 
 def _evidence_ids(note, *, history=False):
     stages = SCHEDULE_STAGES if history else ALL_STAGES
-    return [note.links[key] for key in stages if key in note.links]
+    return list(dict.fromkeys(note.links[key] for key in stages if key in note.links))
 
 
 def _implicit_turn(text, change):
@@ -129,56 +159,160 @@ def _implicit_turn(text, change):
     return bool(IMPLICIT_PICKUP.fullmatch(text) or IMPLICIT_WHY.fullmatch(text))
 
 
-def _advance(note, row, focus):
-    text, rid = row["content"], row["record_id"]
-    if row["role"] not in {"user", "assistant"}:
-        return note, "skip", "这条记录不是对话发言。", [], None
-    personal_statement = (row["role"] == "user" and not row["conflict_group_id"]
-                          and "question_or_prompt" not in classify_mention_types(text, row["role"])
-                          and not UNCERTAIN.search(text))
-    direct = personal_statement and not NEGATED_ACTION.search(text)
-    plan = _new_plan(text)
-    change = CHANGE.search(text)
-    if note is None:
-        if direct and plan and not change:
-            item, day = plan
-            return Pickup(item, day, day, {"original": rid}), "update", "原话明确约定了取物日。", [rid], rid
-        return None, "skip", "还没有能核实的取物约定。", [], None
+def _personal_statement(row):
+    text = row["content"]
+    return (row["role"] == "user" and not row["conflict_group_id"]
+            and "question_or_prompt" not in classify_mention_types(text, row["role"])
+            and not UNCERTAIN.search(text))
 
-    named = _mentions_item(text, note.item)
-    if named and re.search(re.escape(note.item) + r"(?:和|跟|还是|或者|、)", text):
-        return note, "clarify", "这句有多个对象，需要先分清说的是哪件。", [], None
-    implicit = _implicit_turn(text, change)
-    refers = named or (focus is not None and implicit)
+
+def _history_question(text):
+    return "改" in text and CHANGE_QUESTION.search(text) is not None
+
+
+def _apply_turn(note, row, plan, change, *, named, subject_record=None):
+    """The object was resolved before entry. Only this one arrangement may change."""
+    text, rid = row["content"], row["record_id"]
+    personal_statement = _personal_statement(row)
+    direct = personal_statement and not NEGATED_ACTION.search(text)
     next_focus = rid if named else None
     if personal_statement and "done" in note.links and _denies_completion(text, note.item):
         previous = note.links.pop("done")
         note.links["retracted_done"] = previous
         note.links["completion_correction"] = rid
-        return note, "update", "本人说这件物品还没拿回，先前报过的完成状态已撤回。", [previous, rid], rid
+        return _Turn("update", "本人说这件物品还没拿回，先前报过的完成状态已撤回。", note, [previous, rid], rid)
     if direct and _completed(text, note.item):
         note.links.setdefault("done", rid)
-        return note, "update", "本人明确说这件物品已拿回来。", [note.links["done"]], rid
-    if change and refers and "done" not in note.links and not DENIED_CHANGE.search(text):
+        return _Turn("update", "本人明确说这件物品已拿回来。", note, [note.links["done"]], rid)
+    if change and "done" not in note.links and not DENIED_CHANGE.search(text):
+        support = [rid] + ([subject_record] if subject_record else [])
         if direct and len(CHANGE.findall(text)) == 1:
             note.day = "周" + change.group(1).replace("天", "日")
-            note.links["change"] = rid
+            note.link_date("change", rid, subject_record)
             note.links.pop("uncertain", None)
-            return note, "update", "本人明确改期，原约仍有出处。", [rid], rid
+            note.links.pop("uncertain_context", None)
+            return _Turn("update", "本人明确改期，原约仍有出处。", note, support, rid, subject_record)
         if row["role"] == "user" and not CHANGE_QUESTION.search(text):
-            note.links["uncertain"] = rid
-            return note, "clarify", "提到了另一天，尚缺明确的改期确认。", [rid], next_focus
+            note.link_date("uncertain", rid, subject_record)
+            return _Turn("clarify", "提到了另一天，尚缺明确的改期确认。", note, support, next_focus, subject_record)
     if named and direct and plan and plan[0] == note.item and plan[1] != note.day:
-        note.links["uncertain"] = rid
-        return note, "clarify", "出现另一日期，原话没有说明替换原约。", [rid], next_focus
-    history = CHANGE_QUESTION.search(text) is not None and "改" in text
-    if row["role"] == "user" and refers and (PICKUP_CUE.search(text) or history):
-        why = f"这句话提到了「{note.item}」" if named else f"本房上一句提到了「{note.item}」"
+        note.link_date("uncertain", rid, None)
+        return _Turn("clarify", "出现另一日期，原话没有说明替换原约。", note, [rid], next_focus)
+    history = _history_question(text)
+    if row["role"] == "user" and (PICKUP_CUE.search(text) or history or (subject_record and not change)):
+        why = f"这句话提到了「{note.item}」" if named else f"本房上一句谈的是「{note.item}」"
         why += "，现在问到改期的缘由。" if history else "，现在又说到这次取物安排。"
-        return note, "recall", why, _evidence_ids(note, history=history), next_focus
-    if row["role"] == "user" and implicit:
-        return note, "clarify", "这句省略了取物对象，本房前话也没指明。", [], None
-    return note, "skip", "眼前的话可以直接接，不需要翻取物约定。", [], next_focus
+        return _Turn("recall", why, note, _evidence_ids(note, history=history), next_focus, subject_record)
+    return _Turn("skip", "眼前的话可以直接接，不需要翻取物约定。", note, focus=next_focus)
+
+
+def _choice_reply(text, name):
+    return re.fullmatch(r"(?:我(?:说|指)的是|我是说|是)?" + DETERMINER + re.escape(name)
+                        + r"(?:呀|啊|啦)?[。！!.]?", text.strip()) is not None
+
+
+def _repeats_choice(text, previous):
+    text = text.strip().removeprefix("这句省略了对象，")
+    prompt = re.fullmatch(r"(?:你(?:说|指)的是|你是说|是)?(.+?)(?:呢|吗|呀)?[？?]?", text)
+    if not prompt:
+        return False
+    offered = [word.strip(" 「」“”") for word in prompt.group(1).split("还是")]
+    return len(offered) == len(previous.choices) and set(offered) == set(previous.choices)
+
+
+def _resolve_choice(notes, row, previous):
+    question = previous.question
+    text = row["content"]
+    if row["role"] == "assistant":
+        # A host may archive its spoken clarification between the two user turns.
+        if not row["conflict_group_id"] and _repeats_choice(text, previous):
+            return _Turn("skip", "仍在等对方说明是哪件物品。", choices=previous.choices, question=question)
+        return None
+    choices = [name for name in previous.choices if _choice_reply(text, name)]
+    if len(choices) != 1 or row["conflict_group_id"]:
+        return None
+    note = notes[choices[0]]
+    change = CHANGE.search(question["content"])
+    if change and not _history_question(question["content"]):
+        result = _apply_turn(note, question, None, change, named=False, subject_record=row["record_id"])
+        result.focus = row["record_id"]
+        result.antecedent = question["record_id"]
+        result.reason = f"这句点明了「{note.item}」。" + result.reason
+        return result
+    return _Turn("recall", f"上句的取物对象未定，这句点明了「{note.item}」。", note,
+                 _evidence_ids(note, history=_history_question(question["content"])),
+                 row["record_id"], question["record_id"])
+
+
+def _ask_which(names, row):
+    names = tuple(names)
+    if len(names) == 1:
+        reason = f"这句省略了对象，你说的是「{names[0]}」吗？"
+    else:
+        reason = "你说的是" + "还是".join(f"「{name}」" for name in names) + "？"
+    return _Turn("clarify", reason, choices=names, question=row)
+
+
+def _change_topic(text, change, names):
+    # Bind a changed day to the subject immediately before the verb in this
+    # clause. An object in a different clause may merely be an aside.
+    clauses = re.split(r"[，,。；;！!？?]", text[:change.start()])
+    subject = BEFORE_CHANGE.sub("", clauses[-1], count=1).strip()
+    if not subject and len(clauses) > 1:
+        # "那本书，改到周六" names the topic. "因为那本书，改到周六" only gives a reason.
+        if any(_choice_reply(clauses[-2], name) for name in names):
+            return clauses[-2].strip()
+    return subject
+
+
+def _advance(notes, row, previous):
+    text, rid = row["content"], row["record_id"]
+    if row["role"] not in {"user", "assistant"}:
+        return _Turn("skip", "这条记录不是对话发言。")
+    if previous and previous.question:
+        resolved = _resolve_choice(notes, row, previous)
+        if resolved:
+            return resolved
+    plans = _plans(text)
+    plan = plans[0] if plans else None
+    change = None if _history_question(text) else CHANGE.search(text)
+    if (len(plans) > 1 or (change and len(CHANGE.findall(text)) > 1)
+            or (plan and not plan[0].startswith("《") and re.search(r".+" + JOINED + r".+", plan[0]))):
+        return _Turn("clarify", "同一句提到了几项取物安排，各自的物品和日子要分清。")
+    if change:
+        topic = _change_topic(text, change, notes)
+        named = [name for name in notes if _mentions_item(topic, name)]
+        if not any(topic.endswith(name) for name in named):
+            named = []
+    else:
+        topic = text
+        named = [name for name in notes if _mentions_item(text, name) or _completed(text, name)
+                 or _denies_completion(text, name) or (plan and plan[0] == name)]
+    if len(named) > 1 or any(re.search(re.escape(name) + JOINED, topic) for name in named):
+        if change:
+            return _Turn("clarify", "这句改期提到了多个对象，要分别说清哪件改到哪天。")
+        if row["role"] == "user" and (PICKUP_CUE.search(text) or _history_question(text)):
+            if len(named) > 1:
+                return _ask_which(named, row)
+            return _Turn("clarify", "这句有多个对象，需要先分清说的是哪件。")
+        return _Turn("skip", "前话涉及多个对象，还没有单独指向其中一件。")
+    if plan and plan[0] not in notes and not change:
+        if _personal_statement(row) and not NEGATED_ACTION.search(text):
+            if len(notes) >= MAX_ITEMS:
+                return _Turn("skip", "这张试用便笺已经带着两件，新增约定保留在原话中。")
+            name, day = plan
+            note = Pickup(name, day, day, {"original": rid})
+            notes[name] = note
+            return _Turn("update", "原话明确约定了取物日。", note, [rid], rid)
+    if named:
+        return _apply_turn(notes[named[0]], row, plan, change, named=True)
+    if notes and _implicit_turn(text, change):
+        competing_subject = change and any(_mentions_item(text, name) for name in notes)
+        if previous and previous.focus and not competing_subject:
+            return _apply_turn(previous.note, row, plan, change, named=False, subject_record=previous.focus)
+        if row["role"] == "user":
+            return _ask_which(notes, row)
+    return _Turn("skip", "眼前的话可以直接接，不需要翻取物约定。")
 
 
 @dataclass(frozen=True)
@@ -190,13 +324,11 @@ class PickupRoom:
     branch: str
     incoming: str | None = None
 
-    def _incoming(self, conn):
-        if self.incoming is None:
-            return None
+    def _claim(self, conn, handle):
         claim = conn.execute(
-            "SELECT id,content,source_hash,claim_version FROM projection_claims "
-            "WHERE claim_id=? AND agent_id=? AND rule_id=? AND status='active'",
-            (self.incoming, self.agent_id, RULE),
+            "SELECT id,content,source_hash,claim_version,rule_id FROM projection_claims "
+            "WHERE claim_id=? AND agent_id=? AND rule_id IN (?,?) AND status='active'",
+            (handle, self.agent_id, RULE, BUNDLE_RULE),
         ).fetchone()
         if not claim:
             raise ValueError("换房便笺不可用")
@@ -210,15 +342,53 @@ class PickupRoom:
         # this Claim follows Echo's existing explicit-adjudication history.
         for conflict in _conflict_annotations(conn, self.agent_id, claim["id"]):
             decision = conflict.get("latest_decision") or {}
-            target = {"claim_id": self.incoming, "claim_version": claim["claim_version"]}
+            target = {"claim_id": handle, "claim_version": claim["claim_version"]}
             if decision.get("decision") != "confirm_claim" or decision.get("target_claim") != target:
                 raise ValueError("这份便笺有争议，尚不能采用单一结论")
-        note = Pickup(**json.loads(claim["content"]))
         linked = conn.execute("SELECT r.record_id FROM claim_evidence e JOIN records_v1 r "
                               "ON r.id=e.record_rowid WHERE e.claim_rowid=?", (claim["id"],))
-        if set(note.links.values()) != {row["record_id"] for row in linked}:
+        return claim["rule_id"], json.loads(claim["content"]), {row["record_id"] for row in linked}
+
+    def _incoming(self, conn):
+        if self.incoming is None:
+            return {}
+        rule, payload, evidence = self._claim(conn, self.incoming)
+        if rule == RULE:
+            members = [(self.incoming, (rule, payload, evidence))]
+        else:
+            handles = payload.get("members") if isinstance(payload, dict) else None
+            if (not isinstance(handles, list) or not 2 <= len(handles) <= MAX_ITEMS
+                    or not all(isinstance(h, str) for h in handles) or len(set(handles)) != len(handles)):
+                raise ValueError("换房便笺中的物品列表不可用")
+            members = [(handle, self._claim(conn, handle)) for handle in handles]
+        notes = {}
+        member_evidence = set()
+        for handle, (member_rule, body, linked) in members:
+            if member_rule != RULE:
+                raise ValueError("换房便笺不能嵌套物品列表")
+            note = Pickup(**body)
+            if set(note.links.values()) != linked or note.item in notes:
+                raise ValueError("便笺与原话出处不一致")
+            notes[note.item] = (handle, note)
+            member_evidence.update(linked)
+        if member_evidence != evidence:
             raise ValueError("便笺与原话出处不一致")
-        return note
+        return notes
+
+    def _save_handoff(self, notes, prior):
+        handles = []
+        for name, note in notes.items():
+            payload = asdict(note)
+            if name in prior and prior[name][1] == payload:
+                handles.append(prior[name][0])
+            else:
+                handles.append(_store(self.db_path, self.agent_id, "task", RULE, payload, note.links.values()))
+        if handles == [handle for handle, _ in prior.values()]:
+            return self.incoming
+        if len(handles) == 1:
+            return handles[0]
+        evidence = [rid for note in notes.values() for rid in note.links.values()]
+        return _store(self.db_path, self.agent_id, "task", BUNDLE_RULE, {"members": handles}, evidence)
 
     def _read_body(self, conn, row):
         if not can_read_record(conn, self.agent_id, row["id"]):
@@ -246,17 +416,23 @@ class PickupRoom:
                            "role": row["role"], "created_at": row["created_at"]}
         return quotes
 
-    def opening_note(self):
+    def opening_note(self, item=None):
+        """Return a short menu for multiple items; expand the named item on demand."""
         with closing(_connect_readonly(self.db_path)) as conn:
             conn.execute("BEGIN")
-            note = self._incoming(conn)
-            if note is None:
+            members = self._incoming(conn)
+            if not members:
                 return None
+            if item is None:
+                if len(members) > 1:
+                    return {"items": [note.summary() for _, note in members.values()]}
+                item = next(iter(members))
+            if item not in members:
+                raise ValueError("这份便笺中没有指定的物品")
+            _, note = members[item]
             sources = self._quotes(conn, note.links.values())
-            return {"item": note.item, "original_day": note.original_day, "current_day": note.day,
-                    "status": note.status, "evidence": {
-                        key: sources[note.links[key]] for key in ALL_STAGES
-                        if key in note.links}}
+            return {**note.summary(), "evidence": {
+                key: sources[note.links[key]] for key in ALL_STAGES if key in note.links}}
 
     def _turns_through(self, conn, record_id):
         rows = conn.execute(
@@ -281,27 +457,30 @@ class PickupRoom:
         """Handle an ordinary archived turn; the caller supplies no search query."""
         with closing(_connect_readonly(self.db_path)) as conn:
             conn.execute("BEGIN")
-            note = self._incoming(conn)
-            prior = asdict(note) if note else None
-            focus = None
+            members = self._incoming(conn)
+            prior = {name: (handle, asdict(note)) for name, (handle, note) in members.items()}
+            notes = {name: note for name, (_, note) in members.items()}
+            decision = None
             turns = self._turns_through(conn, record_id)
             for row in turns:
-                antecedent = focus
-                note, action, reason, selected, focus = _advance(note, row, focus)
-            sources = self._quotes(conn, selected, turns)
-        handle = self.incoming
-        if note and asdict(note) != prior:
-            handle = _store(self.db_path, self.agent_id, "task", RULE, asdict(note), note.links.values())
-        trace = {"turn": record_id, "action": action, "reason": reason, "evidence": selected}
+                decision = _advance(notes, row, decision)
+            sources = self._quotes(conn, decision.evidence, turns)
+        handle = self._save_handoff(notes, prior)
+        trace = {"turn": record_id, "action": decision.action, "reason": decision.reason,
+                 "evidence": decision.evidence}
+        if decision.antecedent:
+            trace["antecedent"] = decision.antecedent
+        if decision.action == "clarify" and decision.choices:
+            trace["choices"] = list(decision.choices)
+        if len(notes) > 1 and decision.note:
+            trace["item"] = decision.note.item
         receipt = None
         reminder = None
-        if action == "recall":
-            support = [record_id, *selected]
-            if antecedent and not _mentions_item(row["content"], note.item):
-                trace["antecedent"] = antecedent
-                support.append(antecedent)
+        if decision.action == "recall":
+            support = [record_id, *decision.evidence]
+            if decision.antecedent:
+                support.append(decision.antecedent)
             receipt = _store(self.db_path, self.agent_id, "note", RULE + "-recall", trace, support)
-            reminder = {"item": note.item, "original_day": note.original_day,
-                        "current_day": note.day, "status": note.status}
+            reminder = decision.note.summary()
         return {"handoff": handle, "trace": trace, "receipt": receipt, "reminder": reminder,
-                "evidence": [sources[rid] for rid in selected]}
+                "evidence": [sources[rid] for rid in decision.evidence]}

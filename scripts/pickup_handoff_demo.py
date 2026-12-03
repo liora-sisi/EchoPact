@@ -34,6 +34,30 @@ def archive(directory, db, records, *, owner=OWNER):
         import_record_package(str(package), db_path=db, owner_agent_id=owner, actor="local-demo")
 
 
+def two_pickups(directory, db, book):
+    parcel = utterance("plans", 0, "周日去取快递。", "2026-12-02T10:00:00+08:00")
+    archive(directory, db, [parcel])
+    plans = PickupRoom(db, OWNER, SOURCE, "plans", BRANCH, book)
+    handle = plans.receive(parcel["record_id"])["handoff"]
+    line = "那我明天顺路去拿。"
+    examples = []
+    for name, day, lead in (
+        ("book", 4, "我给那本书留了个位置。"),
+        ("parcel", 5, "那个快递我也腾好地方了。"),
+        ("unsure", 5, "先抱一会儿。"),
+    ):
+        room = PickupRoom(db, OWNER, SOURCE, name, BRANCH, handle)
+        context = utterance(name, 0, lead, f"2026-12-{day:02d}T09:00:00+08:00")
+        question = utterance(name, 1, line, f"2026-12-{day:02d}T09:01:00+08:00")
+        archive(directory, db, [context, question])
+        answer = room.receive(question["record_id"])
+        examples.append((lead, answer))
+    choice = utterance("unsure", 2, "快递。", "2026-12-05T09:02:00+08:00")
+    archive(directory, db, [choice])
+    clarified = PickupRoom(db, OWNER, SOURCE, "unsure", BRANCH, handle).receive(choice["record_id"])
+    return {"question": line, "examples": examples, "choice": choice["content"], "clarified": clarified}
+
+
 def run(directory):
     db = str(directory / "records.sqlite3")
     register_agent(OWNER, "Local synthetic household", actor="local-demo", db_path=db)
@@ -79,6 +103,7 @@ def run(directory):
         "saved_recall_reason": json.loads(saved["claim"]["content"]), "receipt_id": recall["receipt"],
         "after_reopen": again, "final_handoff": completed["handoff"], "later_question": question["content"],
         "read_back": history["evidence"], "after_correction": pending, "after_collection": after_collection,
+        "two_pickups": two_pickups(directory, db, first),
     }
 
 
@@ -89,6 +114,7 @@ def render(result):
     done = result["after_reopen"]
     pending = result["after_correction"]
     collected = result["after_collection"]
+    paired = result["two_pickups"]
 
     def citation(source):
         return f'- “{source["quote"]}”　`{source["record_id"]}` · `{source["source_ref"]}`'
@@ -114,7 +140,20 @@ def render(result):
         f'下一间房的便笺写的是{pending["status"]}，约定仍在{pending["current_day"]}。', "",
         citation(collected["evidence"]["done"]), "",
         f'再次换房，状态是{collected["status"]}，出处指向后来再次确认拿到的原话。', "",
+        "## 两件事都等着办", "",
+        f'三间新房各自带着同一份取书、取快递的约定。第二句都是“{paired["question"]}”', "",
     ]
+    for lead, answer in paired["examples"]:
+        lines.extend([f'先说“{lead}”', ""])
+        reminder = answer["reminder"]
+        if reminder:
+            lines.extend([f'接上的是{reminder["item"]}，约在{reminder["current_day"]}。', "",
+                          *(citation(source) for source in answer["evidence"]), ""])
+        else:
+            lines.extend([f'“{answer["trace"]["reason"]}”　递回原话 {len(answer["evidence"])} 条。', ""])
+    clarified = paired["clarified"]
+    lines.extend([f'只补一句“{paired["choice"]}”　{clarified["trace"]["reason"]}', "",
+                  *(citation(source) for source in clarified["evidence"]), ""])
     return "\n".join(lines)
 
 
