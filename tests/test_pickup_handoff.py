@@ -152,3 +152,40 @@ def test_formally_disputed_handoff_obeys_existing_decision(tmp_path):
     assert room.opening_note()["current_day"] == "周六"
     with pytest.raises(ValueError, match="有争议"):
         PickupRoom(db, OWNER, SOURCE, "B", BRANCH, early).opening_note()
+
+
+def test_two_private_histories_answer_the_same_question_from_their_own_evidence(tmp_path):
+    db = str(tmp_path / "two-homes.sqlite3")
+    agreements = {"青禾": ("周六", "书店盘点"), "白果": ("周日", "书还在路上")}
+    handles, receipts = {}, {}
+    for owner, (day, cause) in agreements.items():
+        register_agent(owner, owner, actor="test", db_path=db)
+        room_id = owner + "-old"
+        schedule = utterance(room_id, 0, "我约好了周五去取书。", "2026-12-01T10:00:00+08:00")
+        revision = utterance(room_id, 1, f"因为{cause}，取书改到{day}。", "2026-12-02T10:00:00+08:00")
+        archive(tmp_path, db, [schedule, revision], owner=owner)
+        handles[owner] = PickupRoom(db, owner, SOURCE, room_id, BRANCH).receive(revision["record_id"])["handoff"]
+
+    for owner, (day, cause) in agreements.items():
+        other = next(name for name in agreements if name != owner)
+        room_id = owner + "-new"
+        room = PickupRoom(db, owner, SOURCE, room_id, BRANCH, handles[owner])
+        for pos, prefix in enumerate(("", f"今天叫我{other}。")):
+            question = utterance(room_id, pos, prefix + "那本书后来为什么改期呀？",
+                                 f"2026-12-04T12:0{pos}:00+08:00")
+            archive(tmp_path, db, [question], owner=owner)
+            result = room.receive(question["record_id"])
+            assert result["reminder"]["current_day"] == day
+            assert result["evidence"][1]["quote"] == f"因为{cause}，取书改到{day}。"
+            assert result["trace"]["evidence"] == [owner + "-old-main-1", owner + "-old-main-2"]
+        receipts[owner] = result["receipt"]
+        with pytest.raises(ValueError, match="便笺不可用"):
+            PickupRoom(db, owner, SOURCE, room_id, BRANCH, handles[other]).opening_note()
+
+    for owner, receipt in receipts.items():
+        other = next(name for name in agreements if name != owner)
+        assert claim_provenance(receipt, other, db_path=db) is None
+        own = claim_provenance(receipt, owner, db_path=db)
+        assert {e["record_id"] for e in own["evidence"]} == {
+            owner + "-new-main-2", owner + "-old-main-1", owner + "-old-main-2",
+        }

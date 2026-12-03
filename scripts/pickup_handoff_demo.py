@@ -26,11 +26,12 @@ def utterance(room, position, text, time, *, role="user", branch=BRANCH):
     }
 
 
-def archive(directory, db, records):
-    package = directory / "incoming.json"
-    package.write_text(json.dumps({"schema_version": COMPACT_RECORD_SCHEMA_VERSION, "records": records},
-                                  ensure_ascii=False), encoding="utf-8")
-    import_record_package(str(package), db_path=db, owner_agent_id=OWNER, actor="local-demo")
+def archive(directory, db, records, *, owner=OWNER):
+    with TemporaryDirectory(dir=directory) as staging:
+        package = Path(staging) / "incoming.json"
+        package.write_text(json.dumps({"schema_version": COMPACT_RECORD_SCHEMA_VERSION, "records": records},
+                                      ensure_ascii=False), encoding="utf-8")
+        import_record_package(str(package), db_path=db, owner_agent_id=owner, actor="local-demo")
 
 
 def run(directory):
