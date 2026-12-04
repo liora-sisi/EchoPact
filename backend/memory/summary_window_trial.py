@@ -30,7 +30,9 @@ FIRST_EDITION = "private-contiguous-event-trial-v1"
 BODY_DATES_EDITION = "private-contiguous-event-trial-v2"
 CLOCKS_EDITION = "private-contiguous-event-trial-v3"
 DISPLAY_EDITION = "private-contiguous-event-trial-v4"
-EDITION = "private-contiguous-event-trial-v5"
+NOTES_EDITION = "private-contiguous-event-trial-v5"
+EDITION = "private-contiguous-event-trial-v6"
+NOTES_EDITIONS = {NOTES_EDITION, EDITION}
 FIRST_JOINED_EDITION = "private-contiguous-event-trial-joined-v1"
 JOINED_EDITION = "private-contiguous-event-trial-joined-v2"
 JOINED_EDITIONS = {FIRST_JOINED_EDITION, JOINED_EDITION}
@@ -97,6 +99,53 @@ def _read(path):
 def _is_message_clock(body, offset):
     line = body[body.rfind("\n", 0, offset)+1:].split("\n", 1)[0]
     return MESSAGE_CLOCK.fullmatch(line) is not None
+
+
+_COVERAGE_LABEL = re.compile(r"(?:已核验的?)?(?:记忆|记录|资料|数据)覆盖截止时间[：:]?")
+_COVERAGE_STAMP = re.compile(r"\d{4}-\d{2}-\d{2} (?:[01]\d|2[0-3]):[0-5]\d（成都）")
+
+
+def _coverage_dates(records, catalog, dates):
+    """Recover only a paired label and value within one original, including split spans."""
+    bodies = {r["record_id"]: r["content"] for r in records}
+    result = {}
+    for tid, entry in dates.items():
+        rid = entry["record_id"]
+        body = bodies[rid]
+        offset = entry["date_start"]
+        line_start = body.rfind("\n", 0, offset) + 1
+        if not line_start:
+            continue
+        start = body.rfind("\n", 0, line_start - 1) + 1
+        label = body[start:line_start].strip()
+        if label.startswith("<caption>") and label.endswith("</caption>"):
+            label = label[len("<caption>"):-len("</caption>")].strip()
+        if not _COVERAGE_LABEL.fullmatch(label):
+            continue
+        line = body[line_start:].split("\n", 1)[0].strip()
+        if line.startswith("**") and line.endswith("**"):
+            line = line[2:-2].strip()
+        if not _COVERAGE_STAMP.fullmatch(line) or not body.startswith(line, offset):
+            continue
+        end = offset + len(line)
+        refs = [sid for sid, span in catalog.items() if span["record_id"] == rid
+                and span["start"] < end and span["end"] > start]
+        result[tid] = dict(entry, start=start, end=end, quote=body[start:end], evidence_ids=refs,
+                           context_truncated=False, kind="coverage_cutoff")
+    return result
+
+
+def _with_cutoffs(prepared, cutoffs):
+    """Only current prose can cite these. Timeline and superseded-date enums stay closed."""
+    if not cutoffs:
+        return prepared
+    dates = {**prepared["date_catalog"], **cutoffs}
+    schema = deepcopy(prepared["response_schema"])
+    fact = schema["properties"]["events"]["items"]["properties"]["facts"]["items"]
+    evidence = fact["properties"]["time_evidence"]
+    evidence["items"]["enum"] = list(dates)
+    evidence["maxItems"] = 6
+    return dict(prepared, date_catalog=dates, response_schema=schema)
 
 
 def _label_leading_clock(spans, record):
@@ -187,7 +236,7 @@ def room_snapshot(gateway):
 
 
 def load_window(gateway, selector, *, edition=EDITION, snapshot=None):
-    if edition not in {FIRST_EDITION, BODY_DATES_EDITION, CLOCKS_EDITION, DISPLAY_EDITION, EDITION, *JOINED_EDITIONS}:
+    if edition not in {FIRST_EDITION, BODY_DATES_EDITION, CLOCKS_EDITION, DISPLAY_EDITION, *NOTES_EDITIONS, *JOINED_EDITIONS}:
         raise SummaryError("unknown_private_trial_edition")
     if set(selector) != {"source", "room", "branch", "start", "count"}:
         raise SummaryError("invalid_window_selector")
@@ -232,24 +281,26 @@ def load_window(gateway, selector, *, edition=EDITION, snapshot=None):
     prepared = book._encode_window(records)
     evidence_author.bind_evidence(prepared, records)
     dates = date_author.date_catalog(records, prepared["catalog"])
+    cutoffs = _coverage_dates(records, prepared["catalog"], dates) if edition == EDITION else {}
     if edition != FIRST_EDITION:
         bodies = {row["record_id"]: row["content"] for row in records}
         dates = {tid: entry for tid, entry in dates.items()
                  if not _is_message_clock(bodies[entry["record_id"]], entry["date_start"])}
     date_author.bind_dates(prepared, dates)
     author.bind_timeline(prepared)
+    prepared = _with_cutoffs(prepared, cutoffs)
     if edition != FIRST_EDITION:
         prepared["messages"][0]["content"] += (
             "\n单独成行的消息落款只表示发言时间。原文说“你说过”时，保留谁在转述谁；"
             "区分问候语和人的名字。角色清楚时写出发言者或被指的人，不猜姓名。")
-    split_clocks = edition in {CLOCKS_EDITION, DISPLAY_EDITION, EDITION, *JOINED_EDITIONS}
-    label_process = edition in {DISPLAY_EDITION, EDITION, *JOINED_EDITIONS}
+    split_clocks = edition in {CLOCKS_EDITION, DISPLAY_EDITION, *NOTES_EDITIONS, *JOINED_EDITIONS}
+    label_process = edition in {DISPLAY_EDITION, *NOTES_EDITIONS, *JOINED_EDITIONS}
     if split_clocks:
         prepared["messages"][0]["content"] += (
             "\nleading_clock 单列了发言开头的钟点，recorded_at 是消息记录时间。写事情发生在哪天，"
             "看 text 里怎样交代。只有留言时间时，事件日期留空，事实句直接写谁做了什么。同一天在正文另有明确依据时，"
             "照常引用正文。")
-    if edition == EDITION:
+    if edition in NOTES_EDITIONS:
         prepared["messages"][0]["content"] += (
             "\nactivity_label、elapsed_time 留在原文附页。逐条核对 process_text 的 s 编号，"
             "保留原意和出处，同一意图可合引，不硬凑。设想、拟稿、工具标题不能证明已完成，"
@@ -260,6 +311,10 @@ def load_window(gateway, selector, *, edition=EDITION, snapshot=None):
             "工具标题只能说明界面显示了这条活动。其余有字的过程记录仍须读到、保留重要内容及出处。"
             "事件标题也核对谁做了什么。引述另一人的发言标为转述，问句保留未确认的意思。"
             "已经发生与准备去做的事分成两条事实。")
+    if cutoffs:
+        prepared["messages"][0]["content"] += (
+            "\ncoverage_cutoff 仅表示资料覆盖截止时间。原样保留日期和钟点，单列为 not_applicable，"
+            "只用 time_evidence 引用，同时引标题和值。不能用作事件日期。")
     if edition in JOINED_EDITIONS:
         prepared["messages"][0]["content"] += (
             "\n这是按发言顺序接在一起的相邻原文。先读到末尾，再按事情写一份短摘要。"
@@ -287,12 +342,13 @@ def load_window(gateway, selector, *, edition=EDITION, snapshot=None):
         if split_clocks:
             _label_leading_clock(row["spans"], original)
         # Previously funded requests and joined windows must replay byte for byte.
-        if label_process and (kind := process_record_kind(original, legacy=edition != EDITION)) is not None:
+        if label_process and (kind := process_record_kind(original, legacy=edition not in NOTES_EDITIONS)) is not None:
             row["process_kind"] = kind
         del row["source_kind"]
         if row["phase"]:
             row["role"] += "/" + row["phase"]
         del row["phase"]
+    payload["date_catalog"].update(deepcopy(cutoffs))
     for entry in payload["date_catalog"].values():
         del entry["quote"]
     prepared["messages"][1]["content"] = json.dumps(payload, ensure_ascii=False)
@@ -433,6 +489,11 @@ def inspect_answer(directory, window, *, revised=False):
 
 def _assess(window, receipt):
     manifest, records, prepared = window
+    if (manifest["edition"] in {BODY_DATES_EDITION, CLOCKS_EDITION, DISPLAY_EDITION, NOTES_EDITION}
+            and receipt.get("revision_of") and receipt["provider"] in {"codex-session", "human"}):
+        # Never mutate the funded request, or retroactively change a first answer's schema.
+        all_dates = date_author.date_catalog(records, prepared["catalog"])
+        prepared = _with_cutoffs(prepared, _coverage_dates(records, prepared["catalog"], all_dates))
     projected, dates = author.project_prepared(receipt["answer"], records, prepared)
     topic_sources, joined_errors = {}, []
     if manifest["edition"] == JOINED_EDITION:
@@ -470,7 +531,17 @@ def _assess(window, receipt):
     # to its exact occurrence; use that offset to distinguish standalone clocks
     # from a date actually stated in the narrative, even on the same day.
     bodies = {row["record_id"]: row["content"] for row in records}
+    facts = {f"{event['event_id']}.f{i}": f for event in projected["events"]
+             for i, f in enumerate(event["facts"], 1)}
     for entry in dates["entries"]:
+        if entry.get("kind") == "coverage_cutoff":
+            fact = facts[entry["item_id"]]
+            stamp = bodies[entry["record_id"]][entry["date_start"]:entry["end"]]
+            if (fact["event_status"] != "not_applicable" or fact["supersedes"] or entry["historical"]
+                    or not re.search(r"覆盖截止时间(?:为|是|[：:])?\s*" + re.escape(stamp), fact["text"])
+                    or len(date_author.DATES.findall(fact["text"])) != 1):
+                diagnostics["date"].append({"code": "invalid_coverage_cutoff_claim",
+                                            "item_id": entry["item_id"], "date_ref": entry["date_ref"]})
         if not entry["date_roles"]:
             continue
         body = bodies[entry["record_id"]]

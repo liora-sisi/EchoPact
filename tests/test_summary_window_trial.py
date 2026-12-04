@@ -754,6 +754,93 @@ def test_source_checks_never_promote_clock_only_warnings_to_event_dates():
     assert checks._clock_kind({"2040-04-07"}, {"2040-04-07"}, [row], set()) == "message_dates_only"
 
 
+def test_verified_rollover_requires_the_same_cited_leading_minute_and_explicit_zone():
+    from backend.memory import summary_review_assist as checks
+
+    header = "2040-04-08 01:10（成都）"
+    row = dict(record_id="m1", role="assistant", content=header + "\n有人问画展的日期。",
+               recorded_at="2040-04-07T17:10:59Z")
+    dates = {"2040-04-07", "2040-04-08"}
+    span = dict(record_id="m1", start=0, quote=header)
+    assert checks.verified_clock_pair(row, span, dates)
+    for recorded in ("2040-04-07T17:11:00Z", "2040-04-07T17:10:00", "unknown"):
+        assert not checks.verified_clock_pair(dict(row, recorded_at=recorded), span, dates)
+    for wrong in (dict(span, start=1), dict(span, record_id="m2"), dict(span, quote=header[:10])):
+        assert not checks.verified_clock_pair(row, wrong, dates)
+    assert not checks.verified_clock_pair(row, span, dates | {"2040-04-09"})
+    body = "资料覆盖截止时间\n" + header
+    assert not checks.verified_clock_pair(dict(row, content=body), dict(span, quote=body), dates)
+    assert checks._clock_kind(dates, dates, [dict(row, content=body)], set()) == "check_date_source"
+
+
+def test_coverage_cutoff_binds_split_title_and_minute_and_cannot_date_an_event(pilot):
+    gateway, directory, scope = pilot
+    stamp = "2040-04-03 02:11（成都）"
+    body = "图" * 222 + "\r\n  <caption>已核验的记录覆盖截止时间</caption>\r\n  **" + stamp + "**\r\n"
+    add_row(directory.parent / "source #.sqlite3", 5, body)
+    window = trial.load_window(gateway, dict(scope, start=5, count=1))
+    entry = window[2]["date_catalog"]["t1"]
+    assert entry["kind"] == "coverage_cutoff" and entry["evidence_ids"] == ["s1", "s2"]
+    assert body[entry["start"]:entry["end"]] == entry["quote"]
+    payload = json.loads(window[2]["messages"][1]["content"])
+    assert payload["date_catalog"]["t1"] == {k: v for k, v in entry.items() if k != "quote"}
+    answer = draft()
+    fact = answer["events"][0]["facts"][0]
+    fact.update(text="显示的记录覆盖截止时间为 " + stamp, time_evidence=["t1"], event=dict(status="not_applicable"))
+    receipt = dict(answer=answer, provider="human", model="fixture")
+    assert trial._assess(window, receipt)[-1]
+    for wrong in (dict(text="画展始于 " + stamp), dict(text=fact["text"].replace("02:11", "02:12")),
+                  dict(evidence_ids=["s2"]), dict(event=dict(status="happened", occurred_at_ref=None))):
+        original = fact.copy()
+        fact.update(wrong)
+        assert not trial._assess(window, receipt)[-1]
+        fact.update(original)
+    for when in (dict(status="happened", occurred_at_ref="t1"),
+                 dict(status="planned", planned_for_ref="t1", plan_scope="current", replaced_by=None),
+                 dict(status="cancelled", planned_for_ref=None, cancelled_at_ref="t1")):
+        fact["event"] = when
+        with pytest.raises(SummaryError, match="timeline_invalid_shape"):
+            trial._assess(window, receipt)
+    fact.update(event=dict(status="not_applicable"), history_time_evidence=["t1"])
+    with pytest.raises(SummaryError, match="timeline_invalid_shape"):
+        trial._assess(window, receipt)
+
+
+@pytest.mark.parametrize("edition", [trial.DISPLAY_EDITION, trial.NOTES_EDITION])
+def test_cutoff_in_local_revision_does_not_change_funded_input_or_approve_anything(pilot, edition):
+    gateway, directory, scope = pilot
+    stamp = "2040-04-03 02:11（成都）"
+    add_row(directory.parent / "source #.sqlite3", 5, "记忆覆盖截止时间\n" + stamp)
+    window = trial.load_window(gateway, dict(scope, start=5, count=1), edition=edition)
+    manifest = window[0]
+    case = directory.parent / edition
+    case.mkdir()
+    trial._publish(case / "window.json", manifest)
+    assert not window[2]["date_catalog"]
+    answer = draft()
+    fact = answer["events"][0]["facts"][0]
+    fact.update(text="记忆覆盖截止时间为 " + stamp, event=dict(status="not_applicable"), evidence_ids=["s1"])
+    kwargs = dict(window=trial.fingerprint(manifest), model="fixture", answer=answer)
+    parent = trial.submit(case, manifest, provider="deepseek", **kwargs)["first_answer"]
+    assert not trial.inspect_answer(case, window)[-1]
+    fact["time_evidence"] = ["t1"]
+    with pytest.raises(SummaryError, match="timeline_invalid_shape"):
+        trial._assess(window, dict(**kwargs, provider="deepseek", revision_of=parent))
+    trial.submit(case, manifest, provider="codex-session", revision_of=parent, **kwargs)
+    assert trial.inspect_answer(case, window, revised=True)[-1]
+    assert not trial.inspect_answer(case, window)[-1]
+    assert trial.read_trial(case, window)["status"] == "use_original_recall"
+    assert trial.current(gateway, case) == window
+
+
+@pytest.mark.parametrize("prefix", ["", "画展截止时间\n", "记忆覆盖截止时间\n\n", "并非记忆覆盖截止时间\n"])
+def test_unpaired_clocks_never_become_coverage_evidence(pilot, prefix):
+    gateway, directory, scope = pilot
+    add_row(directory.parent / "source #.sqlite3", 5, "记忆覆盖截止时间")
+    add_row(directory.parent / "source #.sqlite3", 6, prefix + "2040-04-03 02:11（成都）\n稍后再聊。")
+    assert not trial.load_window(gateway, dict(scope, start=5, count=2))[2]["date_catalog"]
+
+
 def test_pairing_changes_only_the_cited_preview_and_preserves_existing_results(correction_trial, monkeypatch):
     from dataclasses import replace
     from backend.mcp import readonly_server as server

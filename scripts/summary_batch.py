@@ -57,7 +57,7 @@ def attempted(case):
 
 
 def segment(view, key, tree, rows, revision, *, edition=trial.EDITION):
-    if edition not in {trial.DISPLAY_EDITION, trial.EDITION}:
+    if edition not in {trial.DISPLAY_EDITION, *trial.NOTES_EDITIONS}:
         raise SummaryError("unknown_batch_writer_edition")
     scope = tree.members[rows[0]["record_id"]]
     start = rows[0]["position"]
@@ -176,7 +176,7 @@ def _preflight(gateway, cabinet, stamp, *, for_run=False):
 
 def _screen(gateway, cabinet, stamp, info, plans):
     results, checks, first, gaps = Counter(), Counter(), Counter(), Counter()
-    appendix = Counter()
+    appendix, current = Counter(), Counter()
     details = []
     for ref, plan in zip(info["segments"], plans):
         child = cabinet / ref["trial"]
@@ -194,12 +194,16 @@ def _screen(gateway, cabinet, stamp, info, plans):
         results.update(status["windows"])
         checks.update({k: result["totals"][k] for k in ("reviewed", "focus", "sample", "deferred")})
         first.update(audit["totals"]["windows"])
+        current.update(audit["totals"]["current_drafts"])
         gaps.update(audit["totals"]["still_requires_citation_by_phase"])
         appendix.update(audit["totals"].get("process_appendix", {}))
         details.append(dict(ref, sweep=trial.fingerprint(result), audit=result["audit"]))
     if sum(first.values()) + checks["unchecked_windows"] != info["windows"]:
         raise SummaryError("summary_batch_review_incomplete")
-    totals = dict(windows=dict(results), screening=dict(checks), first_drafts=dict(first), citation_gaps=dict(gaps))
+    if current["ready_for_source_review"] + current["unresolved"] + checks["unchecked_windows"] != info["windows"]:
+        raise SummaryError("summary_batch_review_incomplete")
+    totals = dict(windows=dict(results), screening=dict(checks), first_drafts=dict(first),
+                  current_drafts=dict(current), citation_gaps=dict(gaps))
     if appendix:
         totals["process_appendix"] = dict(appendix)
         totals["ready_with_appendix"] = first["ready_for_source_review"] + appendix["windows"]

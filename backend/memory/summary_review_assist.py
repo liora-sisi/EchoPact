@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from collections import Counter, deque
 from datetime import datetime, timedelta, timezone
+import re
 
 from . import summary_window_trial as trial
 from . import summary_correction_cues as cues
@@ -21,6 +22,26 @@ LOOKAHEAD = 2
 CHENGDU = timezone(timedelta(hours=8))
 
 
+def verified_clock_pair(row, span, mentioned):
+    """Verify an explicit clock on this exact message, never infer an event date."""
+    if (row["role"] != "assistant" or span["record_id"] != row["record_id"] or span["start"] != 0
+            or not row["content"].startswith(span["quote"])):
+        return False
+    try:
+        instant = datetime.fromisoformat(row["recorded_at"].replace("Z", "+00:00"))
+        if instant.tzinfo is None:
+            return False
+        local = instant.astimezone(CHENGDU)
+    except (AttributeError, ValueError, OverflowError):
+        return False
+    pair = {instant.date().isoformat(), local.date().isoformat()}
+    label, newline, rest = row["content"].partition("\n")
+    if len(pair) != 2 or pair != mentioned or not newline or not rest.strip() or not span["quote"].startswith(label):
+        return False
+    stamp = local.strftime("%Y-%m-%d %H:%M")
+    return re.fullmatch(r"(?:\*\*)?" + stamp + r"（(?:成都|北京|上海)(?:时间)?）(?:\*\*)?", label.strip()) is not None
+
+
 def _clock_kind(mentioned, missing, cited, dates):
     """A message clock can explain a warning, never establish the date of an event."""
     if not missing or not mentioned.isdisjoint(dates):
@@ -28,9 +49,9 @@ def _clock_kind(mentioned, missing, cited, dates):
     clocks, recorded, rollovers = set(), set(), set()
     for row in cited:
         local_labels = set()
-        for line in row["content"].splitlines():
-            if MESSAGE_CLOCK.fullmatch(line):
-                local_labels.update(_explicit_dates(line))
+        line = row["content"].lstrip().partition("\n")[0]
+        if MESSAGE_CLOCK.fullmatch(line):
+            local_labels.update(_explicit_dates(line))
         clocks.update(local_labels)
         try:
             stamp = datetime.fromisoformat(row["recorded_at"].replace("Z", "+00:00"))
@@ -67,7 +88,12 @@ def _date_flags(draft, prepared, records, diagnostics):
         missing = mentioned - referenced_dates(prepared["catalog"], refs, join_contiguous=True)
         members = {prepared["catalog"][sid]["record_id"] for sid in refs}
         kind = _clock_kind(mentioned, missing, [sources[rid] for rid in members], dates)
-        flags.append(dict(kind=kind, event=error.get("event_id"), index=error["uncertainty_index"], refs=refs))
+        flag = dict(kind=kind, event=error.get("event_id"), index=error["uncertainty_index"], refs=refs)
+        if kind == "possible_timezone_rollover" and len(refs) == 1:
+            span = prepared["catalog"][refs[0]]
+            if verified_clock_pair(sources[span["record_id"]], span, mentioned):
+                flag["same_minute"] = True
+        flags.append(flag)
     return flags
 
 

@@ -150,6 +150,32 @@ def test_multi_room_real_writer_path_offline_resume_and_check(tmp_path, monkeypa
     assert all(list(child.glob("review-sweep-*.json")) for child, _ in (first, second))
 
 
+def test_current_drafts_count_valid_revisions_without_hiding_initial_defect(tmp_path):
+    gateway = official(tmp_path, "a", ["准备看展。", "后来约了画画。"])
+    cabinet = tmp_path / "rooms"
+    report = backlog.prepare(gateway, cabinet, limit=2, save=True)
+    (folder, plan), = unpack(cabinet, report)
+    case, window = room._current_job(gateway, folder, plan, plan["jobs"][0])
+    answer = draft(None)
+    fact = answer["events"][0]["facts"][0]
+    fact["evidence_ids"] = ["s1"]
+    kwargs = dict(window=trial.fingerprint(window[0]), model="fixture", answer=answer)
+    first = trial.submit(case, window[0], provider="deepseek", **kwargs)
+    before = batch.check(gateway, cabinet, report["batch"])
+    assert before["current_drafts"] == {"unresolved": 1}
+    fact["evidence_ids"].append("s2")
+    trial.submit(case, window[0], provider="human", revision_of=first["first_answer"], **kwargs)
+    after = batch.check(gateway, cabinet, report["batch"])
+    assert after["current_drafts"] == {"ready_for_source_review": 1, "revisions": 1}
+    assert after["first_drafts"] == before["first_drafts"]
+    assert after["screening"]["reviewed"] == 0
+    assert trial.read_trial(case, window)["status"] == "use_original_recall"
+    revision = case / "revised-answer.json"
+    revision.write_bytes(trial.compact(dict(trial._read(revision), revision_of="other")))
+    broken = batch.check(gateway, cabinet, report["batch"])
+    assert broken["current_drafts"] == {"unresolved": 1, "revisions": 1}
+
+
 def test_checks_every_segment_before_funding_and_never_requeues_ambiguous_attempts(tmp_path):
     gateway = official(tmp_path, "a", ["第一句。", "第二句。"])
     second_room(tmp_path, gateway, "a")

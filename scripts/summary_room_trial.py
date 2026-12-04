@@ -486,6 +486,7 @@ def _inspect_room(gateway, directory, plan, *, observe=None, snapshot=None, assi
     required_phases = Counter()
     activity_originals = 0
     annotated = Counter()
+    latest = Counter()
     correction_target_count = 0
     source_reviews = Counter()
     details, cited_spans, source_records, source_chars = [], 0, 0, 0
@@ -493,6 +494,8 @@ def _inspect_room(gateway, directory, plan, *, observe=None, snapshot=None, assi
     for index, job in enumerate(plan['jobs']):
         case_dir, window = _current_job(gateway, directory, plan, job, snapshot=snapshot)
         row = dict(start=job['start'], window=job['window'])
+        revised = (case_dir / 'revised-answer.json').is_file()
+        ready = False
         audit = diagnostics = None
         corrections = []
         source_records += len(window[1])
@@ -524,8 +527,9 @@ def _inspect_room(gateway, directory, plan, *, observe=None, snapshot=None, assi
                 missing = diagnostics['uncited_records']
                 phases = [sources[rid]['phase'] or sources[rid]['role'] for rid in missing]
                 effective = first
-                if not (case_dir / 'revised-answer.json').is_file():
+                if not revised:
                     effective = trial.with_process_notes(case_dir, window, first)
+                    ready = effective[-1]
                 attached = effective[0].get('process_notes')
                 if attached:
                     row['process_appendix'] = trial.fingerprint(attached)
@@ -581,6 +585,18 @@ def _inspect_room(gateway, directory, plan, *, observe=None, snapshot=None, assi
                 source_reviews['reviewed_local_revision'] += 1
         if row['state'] in ('no_parseable_first_draft', 'invalid_draft'):
             row['fallback_originals'] = [pointers[record['record_id']] for record in window[1]]
+        # Keep initial defects visible, even when a distinct revision now passes.
+        if revised:
+            try:
+                current = trial.checked_answer(case_dir, window, revised=True)
+            except SummaryError as exc:
+                row['revision_error'] = str(exc)
+            else:
+                row['revision'] = trial.fingerprint(current[0])
+                ready = current[-1]
+        latest['ready_for_source_review' if ready else 'unresolved'] += 1
+        if revised:
+            latest['revisions'] += 1
         groups[row['state']] += 1
         details.append(row)
         if observe is not None:
@@ -589,7 +605,7 @@ def _inspect_room(gateway, directory, plan, *, observe=None, snapshot=None, assi
             assistant.observe(window, row, audit, diagnostics)
     if (source_records, source_chars) != (plan['records'], plan['chars']):
         raise SummaryError('room_window_totals_changed')
-    totals = dict(windows=dict(groups), source_records=source_records, source_chars=source_chars,
+    totals = dict(windows=dict(groups), current_drafts=dict(latest), source_records=source_records, source_chars=source_chars,
                   uncited_records_by_phase=dict(missing_phases), uncited_activity_in_originals=activity_originals,
                   still_requires_citation_by_phase=dict(required_phases),
                   diagnostic_counts=dict(issues), exact_cited_spans=cited_spans, source_reviews=dict(source_reviews),
