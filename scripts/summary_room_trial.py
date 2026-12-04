@@ -42,22 +42,17 @@ def _check_selection(directory, source, room, selection):
             raise SummaryError('room_plan_changed_use_another_trial')
 
 
-def _freeze_job(directory, manifest, prepared):
+def _job(manifest, prepared):
     selector = manifest['selector']
     payload = single._request(prepared, PROVIDER, MODEL)
     upper = single.reservation_usd(payload, PROVIDER)
     if upper > Decimal('0.02'):
         raise SummaryError('whole_window_exceeds_per_call_reservation')
-    case_dir = window_dir(directory, selector['start'])
-    case_dir.mkdir(parents=True, exist_ok=True)
-    path = case_dir / 'window.json'
-    if not trial._publish(path, manifest) and trial._read(path) != manifest:
-        raise SummaryError('saved_window_differs_from_room')
     return dict(start=selector['start'], count=selector['count'], chars=manifest['source_chars'],
                 window=trial.fingerprint(manifest), request=trial.fingerprint(payload), reserved_usd=str(upper))
 
 
-def _save_plan(directory, manifest, jobs, selection, *, continuation=None):
+def _room_plan(manifest, jobs, selection, *, continuation=None):
     scope = manifest['selector']
     plan = dict(schema='echo-room-summary-trial-v1', provider=PROVIDER, model=MODEL, room=scope['room'],
                 source=scope['source'], branch=scope['branch'], branch_sha256=manifest['branch_sha256'],
@@ -68,6 +63,16 @@ def _save_plan(directory, manifest, jobs, selection, *, continuation=None):
         plan['selection'] = selection
     if continuation is not None:
         plan['continuation'] = continuation
+    return plan
+
+
+def _publish_plan(directory, plan, manifests):
+    for manifest in manifests:
+        case_dir = window_dir(directory, manifest['selector']['start'])
+        case_dir.mkdir(parents=True, exist_ok=True)
+        path = case_dir / 'window.json'
+        if not trial._publish(path, manifest) and trial._read(path) != manifest:
+            raise SummaryError('saved_window_differs_from_room')
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / 'room-plan.json'
     if not trial._publish(path, plan) and trial._read(path) != plan:
@@ -95,7 +100,7 @@ def prepare(gateway, directory, source, room, *, start=None, count=None):
 
 
 def _prepare(snapshot, directory, source, room, rows, start, count, *, continuation=None):
-    branch, first = rows[0]['branch_id'], rows[0]['position']
+    first = rows[0]['position']
     selection = None
     if start is not None or count is not None:
         if (type(start) is not int or type(count) is not int or count < 1
@@ -110,7 +115,14 @@ def _prepare(snapshot, directory, source, room, rows, start, count, *, continuat
     edition = trial._read(first_manifest)['edition'] if first_manifest.is_file() else trial.EDITION
     if edition in trial.JOINED_EDITIONS:
         raise SummaryError('room_plan_changed_use_another_trial')
-    jobs, branch_hash, offset = [], None, 0
+    plan, manifests = _stage(snapshot, source, room, rows, selection, edition=edition, continuation=continuation)
+    return _publish_plan(directory, plan, manifests)
+
+
+def _stage(snapshot, source, room, rows, selection, *, edition=trial.EDITION, continuation=None):
+    """Check a consecutive range before publishing. Keep hashes and links, never bodies."""
+    branch, first = rows[0]['branch_id'], rows[0]['position']
+    jobs, manifests, offset = [], [], 0
     while offset < len(rows):
         window_count = chars = 0
         for row in rows[offset:offset+trial.MAX_WINDOW_RECORDS]:
@@ -123,12 +135,12 @@ def _prepare(snapshot, directory, source, room, rows, start, count, *, continuat
         window_start = first + offset
         selector = dict(source=source, room=room, branch=branch, start=window_start, count=window_count)
         manifest, _, prepared = trial.load_window(snapshot.gateway, selector, edition=edition, snapshot=snapshot)
-        if branch_hash is not None and manifest['branch_sha256'] != branch_hash:
+        if manifests and manifest['branch_sha256'] != manifests[0]['branch_sha256']:
             raise SummaryError('room_changed_during_preparation')
-        branch_hash = manifest['branch_sha256']
-        jobs.append(_freeze_job(directory, manifest, prepared))
+        manifests.append(manifest)
+        jobs.append(_job(manifest, prepared))
         offset += window_count
-    return _save_plan(directory, manifest, jobs, selection, continuation=continuation)
+    return _room_plan(manifest, jobs, selection, continuation=continuation), manifests
 
 
 def _official_leaf(branch):
@@ -372,8 +384,8 @@ def prepare_joined(gateway, directory, prior_directory, starts):
     manifest, _, prepared = trial.load_window(gateway, {**scope, **selection}, edition=edition)
     if manifest['branch_sha256'] != prior['branch_sha256'] or list(manifest['links'].values()) != links:
         raise SummaryError('room_changed_during_preparation')
-    job = _freeze_job(directory, manifest, prepared)
-    return _save_plan(directory, manifest, [job], selection)
+    plan = _room_plan(manifest, [_job(manifest, prepared)], selection)
+    return _publish_plan(directory, plan, [manifest])
 
 
 def load_plan(directory, approved):
