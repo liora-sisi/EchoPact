@@ -1,31 +1,77 @@
-"""Local, one-turn handoff between two independent brief recalls. No MCP session state."""
+"""Carry one reviewed topic through brief acknowledgements. No MCP session state."""
 from __future__ import annotations
 
 from contextlib import closing
+from copy import deepcopy
 import re
 import sqlite3
 from typing import NamedTuple
 
 from backend.mcp.recall_packets import _fits_brief
 from backend.memory import reviewed_topics as topics
-from backend.memory.recent_handoff import NO_LOOKUP
+from backend.memory.recent_handoff import ACK, NO_LOOKUP
 from backend.memory.records_v1 import _connect_readonly, _focused_query_segments
+from backend.memory.room_evidence import MAX_CHARS
 
 
 # Only a request for the continuation. New qualifiers, dates and named scopes
 # must be resolved by normal recall, not by attaching the last available story.
 _UNIT = r"[件个枚条本只张幅份双把支套盒杯盏台款盆顶座辆家封组册]"
+_LATER = r"(?:那|再)?(?:后来|之后|接着|然后|结果)(?:怎样了?|怎么样了?|怎么了)?"
 _NEXT = re.compile(
     rf"(?:老公|老婆)?[，,]*(?:就)?(?:[这那](?:几{_UNIT}|些|{_UNIT})(?P<noun>[\u3400-\u9fff]{{1,10}}?)[，,。]*)?"
-    r"(?:那|再)?(?:后来|之后|接着|然后|结果)(?:怎样了?|怎么样了?|怎么了)?[呢呀啊嘛嘞哇？?。！!]*"
+    rf"{_LATER}[呢呀啊嘛嘞哇？?。！!]*"
+)
+_BACK = re.compile(
+    r"(?:老公|老婆)?(?:就那个|(?:就|还是|说回)?(?:刚才|刚刚)(?:我们)?"
+    r"(?:(?:说|聊|提到)(?:过)?的)?(?:那个|那件事(?:情)?|那回事))"
+    rf"[呀啊嘛]*(?P<later>{_LATER})?[呢呀啊嘛嘞哇？?]*"
 )
 _COUNTED = re.compile(rf"[那这几零一二两三四五六七八九十百\d]+{_UNIT}([\u3400-\u9fff]{{1,10}})$")
+
+MAX_ASIDES = 3
+MAX_ASIDE_CHARS = 48
+_PAUSES = re.compile(r"[\s，,。.!！、～~…]+")
+_CLOSING = re.compile(r"(?:好[的啦]?|老公|老婆)*(?:晚安|回头聊|先不聊了|先不说了|先到这[里儿]?|改天聊|再见)[啦呀哦]*")
+# Consume complete phrases only. A laugh followed by a new fact is not an aside.
+_REACTION = re.compile(
+    r"老公|老婆|谢谢你?|辛苦(?:你)?了|知道了|明白了|懂了|好[的啦嘞呀啊]?|"
+    r"笑死(?:我)?了|我在听|我听着呢|你(?:继续|接着说)吧?|"
+    r"亲亲你?|抱抱你?|木嘛|[嗯哦哈嘿嘻噗]|[😂🤣😄😁😆🤭😊😘🥰❤]\ufe0f?"
+)
+
+
+def _aside(text):
+    if len(text) > MAX_ASIDE_CHARS:
+        return False
+    compact = _PAUSES.sub("", text)
+    return bool(compact) and (ACK.fullmatch(compact) is not None or not _REACTION.sub("", compact))
+
+
+def _followup_text(text):
+    """Remove only whole social clauses for pointer matching, never for the underlying search."""
+    compact = re.sub(r"\s+", "", text)
+    start = 0
+    for pause in _PAUSES.finditer(compact):
+        if pause.end() > MAX_ASIDE_CHARS or not _aside(compact[:pause.start()]):
+            break
+        start = pause.end()
+    return compact[start:]
 
 
 class _Anchor(NamedTuple):
     window: int
     event: int
     nouns: frozenset[str]
+    offered: tuple
+
+
+class _Focus(NamedTuple):
+    scope: tuple
+    turn: int
+    anchor: _Anchor
+    skipped: int = 0
+    resumed: bool = False
 
 
 def _anchor(index, query, hint):
@@ -34,11 +80,10 @@ def _anchor(index, query, hint):
     if not match:
         return None
     window, event, _ = match
-    change = event.get("change")
-    if not change or hint["topic"] != event["topic"] or hint["source_kind"] != window["source"]:
+    if hint["topic"] != event["topic"] or hint["source_kind"] != window["source"]:
         return None
     # The earlier side of the change must actually have been offered to the reader.
-    for i, start, size in change["before"]:
+    for i, start, size in event.get("change", {}).get("before", ()):
         rid, digest = window["members"][i]
         if not any(p["record_id"] == rid and p["expected_content_sha256"] == digest
                    and p["offset"] <= start and start + size <= p["offset"] + p["length"]
@@ -47,13 +92,39 @@ def _anchor(index, query, hint):
     nouns = frozenset(m[1] for part in _focused_query_segments(query) if (m := _COUNTED.search(part)))
     if len(nouns) > 1:
         return None
-    return _Anchor(index["windows"].index(window), window["events"].index(event), nouns)
+    return _Anchor(index["windows"].index(window), window["events"].index(event), nouns,
+                   tuple(deepcopy(hint["originals"])))
+
+
+def _resume_hint(gateway, index, anchor):
+    """Reopen exactly what was offered, without interpreting a pronoun as a request for an outcome."""
+    window = index["windows"][anchor.window]
+    event = window["events"][anchor.event]
+    with closing(_connect_readonly(gateway.db_path)) as conn:
+        conn.execute("BEGIN")
+        checked = topics._checked_window(conn, gateway.agent_id, window)
+        if not checked:
+            return None
+        rows, bodies = checked
+        for point in anchor.offered:
+            p = point["expand"]
+            i = window["members"].index([p["record_id"], p["expected_content_sha256"]])
+            if (rows[i]["role"] != point["role"] or p["offset"] < 0
+                    or not 0 < p["length"] <= min(480, len(bodies[i]) - p["offset"])):
+                return None
+    hint = dict(topic=event["topic"], source_kind=window["source"], reason="resume_reviewed_topic",
+                originals=deepcopy(list(anchor.offered)))
+    if event.get("change"):
+        hint["change_available"] = True
+    return hint
 
 
 def _change_hint(gateway, index, anchor, noun):
     window = index["windows"][anchor.window]
     old = window["events"][anchor.event]
-    change = old["change"]
+    change = old.get("change")
+    if not change:
+        return None
     target = change["target"]
     if (type(target) is not int or target == anchor.event or not 0 <= target < len(window["events"])
             or change["kind"] not in ("corrects", "updates")):
@@ -101,26 +172,44 @@ class BriefDialogue:
         self._gateway = gateway
         self._previous = None
 
+    def clear(self):
+        """The host can end a topic, including when its own reply changes the subject."""
+        self._previous = None
+
     def ask(self, query, *, room, branch, turn, limit=5):
-        """Return the usual brief plus an optional complete pair, or None for an explicit opt-out."""
+        """Return an ordinary brief with optional pointers. Opt-outs and social asides do no search."""
         prior, self._previous = self._previous, None
         if (not all(isinstance(x, str) and x.strip() for x in (room, branch, query))
                 or type(turn) is not int or turn < 0):
             raise ValueError("room, branch, turn number and query required")
-        if NO_LOOKUP.search(query):
+        if NO_LOOKUP.search(query) or (len(query) <= MAX_ASIDE_CHARS and _CLOSING.fullmatch(_PAUSES.sub("", query))):
             return None
         gateway = self._gateway
-        packet = gateway.recall(dict(query=query, detail="brief", limit=limit))
         path = gateway.reviewed_topic_index
-        if not path or len(query) > 400:
+        scope = (room, branch, gateway.db_path, gateway.agent_id, path)
+        if prior and (prior.scope != scope or prior.turn + 1 != turn):
+            prior = None
+        if _aside(query):
+            if prior and prior.skipped < MAX_ASIDES:
+                self._previous = prior._replace(turn=turn, skipped=prior.skipped + 1)
+            return None
+        packet = gateway.recall(dict(query=query, detail="brief", limit=limit))
+        if not path or len(query) > MAX_CHARS:
             return packet
-        follow = _NEXT.fullmatch(re.sub(r"\s+", "", query))
         direct = packet.get("reviewed_topic")
         eligibility = packet
         if not direct:
-            if not follow or not prior or prior[0] != (room, branch, turn, path):
+            if not prior:
                 return packet
-            anchor, noun = prior[1], follow["noun"] or ""
+            text = _followup_text(query)
+            follow = _NEXT.fullmatch(text)
+            back = _BACK.fullmatch(_PAUSES.sub("", text))
+            if not (follow or back):
+                return packet
+            resume = back is not None and not back["later"]
+            if resume and prior.resumed:
+                return packet
+            anchor, noun = prior.anchor, (follow["noun"] or "") if follow else ""
             if noun:
                 if anchor.nouns != {noun}:
                     return packet
@@ -135,11 +224,18 @@ class BriefDialogue:
             if direct:
                 anchor = _anchor(index, query, direct)
                 if anchor:
-                    self._previous = ((room, branch, turn + 1, path), anchor)
+                    self._previous = _Focus(scope, turn, anchor)
             elif topics._ordinary_plan(query):
-                hint = _change_hint(gateway, index, anchor, noun)
-                if hint and _fits_brief({**packet, "reviewed_topic": hint}):
+                hint = (_resume_hint(gateway, index, anchor) if resume
+                        else _change_hint(gateway, index, anchor, noun))
+                if not hint:
+                    return packet
+                if prior.skipped:
+                    hint["intervening_asides"] = prior.skipped
+                if _fits_brief({**packet, "reviewed_topic": hint}):
                     packet["reviewed_topic"] = hint
+                    if resume and hint.get("change_available"):
+                        self._previous = prior._replace(turn=turn, resumed=True)
         except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError, OverflowError, sqlite3.Error):
             # Any stale or unusable link leaves this turn's independent results intact.
             pass

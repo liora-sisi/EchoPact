@@ -1,4 +1,5 @@
-"""A host can carry a reviewed update for one turn without changing ordinary recall."""
+"""Brief dialogue reopens only grounded topics without changing independent recall."""
+from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 
@@ -50,6 +51,124 @@ def ask(chat, query=NEXT, *, room="current", branch="a", turn=2):
 
 def ordinary(gateway, query=NEXT):
     return gateway.recall(dict(query=query, detail="brief"))
+
+
+def test_asides_cost_no_search_and_preserve_an_exact_one_time_resume(pair, monkeypatch):
+    gateway, _ = pair
+    chat = dialogue.BriefDialogue(gateway)
+    first = ask(chat, FIRST, turn=1)
+    offered = deepcopy(first["reviewed_topic"]["originals"])
+    first["reviewed_topic"]["originals"][0]["expand"]["offset"] += 42
+    with monkeypatch.context() as m:
+        m.setattr(type(gateway), "recall", lambda *a: pytest.fail("unexpected archive lookup"))
+        m.setattr(dialogue.topics, "load_for_brief", lambda *a: pytest.fail("unexpected index read"))
+        for turn, text in enumerate(["噗哈哈哈哈😂", "嗯，知道了~", "好啦，你接着说吧。"], 2):
+            assert ask(chat, text, turn=turn) is None
+    query = "刚 刚，那个呀～"
+    result = ask(chat, query, turn=5)
+    hint = result.pop("reviewed_topic")
+    assert result == ordinary(gateway, query)
+    assert hint["originals"] == offered
+    assert hint["reason"] == "resume_reviewed_topic" and hint["change_available"]
+    assert hint["intervening_asides"] == 3
+    follow = ask(chat, "后来呢？", turn=6)["reviewed_topic"]
+    assert follow["reason"] == "previous_reviewed_topic"
+    assert gateway.expand(follow["originals"][-1]["expand"])["content"] == "已经移进纸箱了。"
+    assert ask(chat, "后来呢？", turn=7) == ordinary(gateway, "后来呢？")
+
+
+@pytest.mark.parametrize("query", ["刚才那件事，后来怎么样了？", "刚刚那个后来呢？",
+                                    "哈哈哈哈，老公，刚才那个后来呢？", "嗯，嘿嘿。就那几本相册，后来呢？",
+                                    "老公，刚才我们说的那个呀，后来呢？", NEXT, "那后来呢？"])
+def test_same_reviewed_pair_after_two_light_turns(pair, query):
+    gateway, _ = pair
+    chat = dialogue.BriefDialogue(gateway)
+    ask(chat, FIRST, turn=1)
+    assert ask(chat, "亲亲你，嘿嘿～😘") is None
+    assert ask(chat, "我听着呢。", turn=3) is None
+    result = ask(chat, query, turn=4)
+    hint = result.pop("reviewed_topic")
+    assert result == ordinary(gateway, query)
+    assert hint["intervening_asides"] == 2 and hint["relation"] == "updates"
+    assert [p["expand"]["record_id"] for p in hint["originals"]] == [f"fiction-{n}" for n in (5, 6, 7)]
+
+
+@pytest.mark.parametrize("query", ["哈哈，雨停了，刚刚那个呀", "刚才那个呀，不过这次是另外几本。",
+                                    "先别管相册，我们说说展厅里的灯。", "嗯，刚才那件事是谁先说的？",
+                                    "相册，刚才那件事，后来呢？", "嗯？", "嗯" * 49])
+def test_no_clipping_of_meaningful_clauses_or_unrecognized_reactions(pair, query):
+    gateway, _ = pair
+    chat = dialogue.BriefDialogue(gateway)
+    ask(chat, FIRST, turn=1)
+    assert ask(chat, query) == ordinary(gateway, query)
+
+
+def test_ending_a_chat_skips_search_and_clears_the_topic(pair, monkeypatch):
+    gateway, _ = pair
+    chat = dialogue.BriefDialogue(gateway)
+    ask(chat, FIRST, turn=1)
+    with monkeypatch.context() as m:
+        m.setattr(type(gateway), "recall", lambda *a: pytest.fail("unexpected archive lookup"))
+        assert ask(chat, "好啦，晚安。") is None
+    assert ask(chat, "刚刚那个呀", turn=3) == ordinary(gateway, "刚刚那个呀")
+
+
+def test_no_change_can_reopen_an_ordinary_topic_but_cannot_invent_an_outcome(pair):
+    _, gateway = pair
+    chat = dialogue.BriefDialogue(gateway)
+    first = ask(chat, FIRST, turn=1)["reviewed_topic"]
+    assert ask(chat, "谢谢你！") is None
+    hint = ask(chat, "就那个呀", turn=3)["reviewed_topic"]
+    assert hint["originals"] == first["originals"] and "change_available" not in hint
+    assert ask(chat, "后来呢？", turn=4) == ordinary(gateway, "后来呢？")
+    ask(chat, FIRST, turn=5)
+    assert ask(chat, "哈哈哈", turn=6) is None
+    assert ask(chat, "刚才那个后来呢", turn=7) == ordinary(gateway, "刚才那个后来呢")
+
+
+@pytest.mark.parametrize("block", ["room", "branch", "gap", "too_many", "reset", "other_object",
+                                  "date", "correction", "end", "opt_out", "repeated_resume"])
+def test_ambiguous_or_interrupted_dialogue_cannot_revive_an_earlier_hit(pair, block):
+    gateway, _ = pair
+    chat = dialogue.BriefDialogue(gateway)
+    ask(chat, FIRST, turn=1)
+    assert ask(chat, "嗯嗯") is None
+    when = 4
+    if block == "too_many":
+        for t in (3, 4, 5):
+            assert ask(chat, "嘿嘿", turn=t) is None
+        when = 6
+    elif block == "reset":
+        chat.clear()
+        when = 3
+    elif block != "gap":
+        text = {"other_object": "哈哈哈，窗台那盆草莓冒芽啦。", "correction": "哦不对，是另一批。",
+                "end": "好啦，晚安。", "opt_out": "别查那个了", "date": "改到周三吧。",
+                "repeated_resume": "刚刚那个呀"}.get(block, "哈哈")
+        ask(chat, text, room="new" if block == "room" else "current", branch="b" if block == "branch" else "a", turn=3)
+    query = "刚刚那个呀"
+    assert ask(chat, query, turn=when) == ordinary(gateway, query)
+    assert ask(chat, turn=when+1) == ordinary(gateway)
+
+
+@pytest.mark.parametrize("block", ["unoffered", "acl", "budget", "branch_changed", "missing_index"])
+def test_reopening_rechecks_the_whole_window_after_asides(pair, block, monkeypatch):
+    gateway, _ = pair
+    chat = dialogue.BriefDialogue(gateway)
+    ask(chat, FIRST, turn=1)
+    assert ask(chat, "木嘛！") is None
+    if block == "acl":
+        set_owner("fiction-8", "agt-peer", actor="test", db_path=gateway.db_path)
+    elif block == "branch_changed":
+        add_row(Path(gateway.db_path), 9, "稍等，之前说错了。")
+    elif block == "missing_index":
+        Path(gateway.reviewed_topic_index).unlink()
+    elif block == "budget":
+        monkeypatch.setattr(dialogue, "_fits_brief", lambda packet: False)
+    else:
+        chat = dialogue.BriefDialogue(gateway)
+    query = "说回刚才那件事。"
+    assert ask(chat, query, turn=3) == ordinary(gateway, query)
 
 
 @pytest.mark.parametrize("query", [NEXT, "那后来呢", "就 那 几 本 相 册 然 后 怎 么 样 了 呀？"])
