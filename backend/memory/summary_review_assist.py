@@ -7,21 +7,15 @@ from __future__ import annotations
 
 from collections import Counter, deque
 from datetime import datetime, timedelta, timezone
-import re
 
 from . import summary_window_trial as trial
+from . import summary_correction_cues as cues
 from .caretaker_summary import SummaryError
 from .caretaker_summary_v2 import _explicit_dates
-from .quote_window import MESSAGE_CLOCK, body_start, starts_correction
+from .quote_window import MESSAGE_CLOCK
 from .summary_faithfulness import referenced_dates
 
 
-# These are reading cues, never verdicts. Prefer a short look back over
-# classifying an arbitrary negation in a long conversation as a correction.
-CLARIFY = re.compile(
-    r"(?:我|你|刚才|刚刚|这里|前面)(?:刚才|刚刚|好像|可能|又|自己|给)?"
-    r"(?:记错|说错|写错|打错|看错|听错|弄错|搞错|认错|理解错|说反|弄反|搞反|口误|收回)"
-    r"|(?:更正|纠正|改口)(?:一下|刚才|前面)|(?:原来|刚才|前面)说的.{0,12}不对")
 LOOKBACK = 3
 LOOKAHEAD = 2
 CHENGDU = timezone(timedelta(hours=8))
@@ -78,10 +72,11 @@ def _date_flags(draft, prepared, records, diagnostics):
 
 
 class SourceChecks:
-    """One chronological pass. Only keep positions, not the full room's text."""
+    """One chronological pass, with a bounded, branch-local lookback."""
 
     def __init__(self):
         self.recent = deque(maxlen=LOOKBACK)
+        self.history = cues.DialogueHistory()
         self.pending = deque(maxlen=LOOKAHEAD)
         self.cards = []
         self.flags = []
@@ -107,7 +102,7 @@ class SourceChecks:
         def positions(refs):
             return {links[prepared["catalog"][ref]["record_id"]]["position"] for ref in refs} & dialogue.keys()
 
-        marked = {}
+        marked, draft_offsets = {}, {}
         if audit is not None:
             draft = audit["draft"]
             flags = _date_flags(draft, prepared, records, diagnostics)
@@ -117,8 +112,15 @@ class SourceChecks:
                 for fact in event["facts"]:
                     if fact["statement_role"] != "correction":
                         continue
-                    old = positions((fact["supersedes"] or {}).get("evidence_ids", []))
+                    displaced = (fact["supersedes"] or {}).get("evidence_ids", [])
+                    old = positions(displaced)
                     current = positions(fact["evidence_ids"])
+                    for ref in [*displaced, *fact["evidence_ids"]]:
+                        span = prepared["catalog"][ref]
+                        target = links[span["record_id"]]["position"]
+                        # Center the cited span, not its first character. A 240-character
+                        # citation must remain readable all the way to its final word.
+                        draft_offsets.setdefault(target, (span["start"] + span["end"]) // 2)
                     for pos in current - old or current:
                         earlier = {p for p in old if p < pos}
                         self.direct.update((p, pos) for p in earlier)
@@ -132,25 +134,49 @@ class SourceChecks:
                 if pending is not None:
                     pending["following"].append(pos)
             text = record["content"]
-            offset = body_start(text)
-            cue = starts_correction(text) or bool(CLARIFY.search(text[offset:offset + 120]))
+            focus, split, replaced = cues.locate(text, record["role"])
             card = None
-            if cue or pos in marked:
+            if focus is not None or pos in marked:
                 cited = sorted(marked.get(pos, ()), reverse=True)
                 prior = list(dict.fromkeys([*cited, *reversed(self.recent)]))[:LOOKBACK]
-                card = dict(position=pos, earlier=prior, following=[], source_cue=cue, draft=pos in marked)
+                center = focus if focus is not None else draft_offsets.get(pos, 0)
+                extra = self.history.find(text, center, replaced, prior)
+                offsets = {str(p): cues.excerpt_start(len(dialogue[p]["content"]), draft_offsets[p])
+                           for p in prior if p in draft_offsets}
+                offsets[str(pos)] = cues.excerpt_start(len(text), split if split is not None else center)
+                offsets.update({str(e["position"]): e["offset"] for e in extra})
+                card = dict(position=pos, earlier=prior, following=[], source_cue=focus is not None,
+                            draft=pos in marked, split=split, offsets=offsets,
+                            alternatives=self.history.alternatives(text, prior, offsets),
+                            further=[e["position"] for e in extra])
                 self.cards.append(card)
             self.pending.append(card)
             self.recent.append(pos)
+            self.history.add(pos, text)
 
     def report(self, audit):
-        positions = {p for card in self.cards for p in (card["position"], *card["earlier"], *card["following"])}
+        positions = {p for card in self.cards for p in card_positions(card)}
         totals = dict(dialogue=self.dialogue, cards=len(self.cards), positions=len(positions),
+                      inline_cues=sum(c["split"] is not None for c in self.cards),
+                      further=sum(len(c["further"]) for c in self.cards),
+                      alternatives=sum(len(c["alternatives"]) for c in self.cards),
                       source_only=sum(not c["draft"] for c in self.cards),
                       dates=dict(Counter(f["kind"] for row in self.flags for f in row["dates"])))
-        return dict(schema="echo-room-source-checks-v2", plan=audit["plan"], audit=trial.fingerprint(audit),
+        return dict(schema="echo-room-source-checks-v3", plan=audit["plan"], audit=trial.fingerprint(audit),
                     totals=totals, cards=self.cards, direct=sorted(map(list, self.direct)), flags=self.flags,
                     semantic_approval_granted=False)
+
+
+def card_positions(card):
+    return sorted({card["position"], *card["earlier"], *card["following"], *card.get("further", [])})
+
+
+def _shown(card, point, *, alternate=False):
+    key = str(point[0])
+    start = card.get("offsets", {}).get(key, 0)
+    if alternate:
+        start = card.get("alternatives", {}).get(key, start)
+    return len(point) == 5 and start <= point[3] and point[3] + point[4] <= start + cues.WIDTH
 
 
 def compare(report, review):
@@ -158,28 +184,43 @@ def compare(report, review):
     cards = {card["position"]: card for card in report["cards"]}
     nearby = {}
     for pos, card in cards.items():
-        for p in [pos, *card["earlier"], *card["following"]]:
+        for p in card_positions(card):
             nearby.setdefault(p, set()).add(pos)
     direct = {tuple(pair) for pair in report["direct"]}
     paired = unpaired = cited = 0
     ranks = Counter()
-    missed, context_only = [], []
+    missed, context_only, inline, further, visible, second = [], [], [], [], [], []
     for i, case in enumerate(review["cases"]):
         if len(case["passages"]) != 2:
             unpaired += 1
             continue
-        a, b = [p[0] for p in case["passages"]]
+        left, right = case["passages"]
+        a, b = left[0], right[0]
         paired += 1
         cited += (a, b) in direct
-        choices = cards.get(b, {}).get("earlier", [])
+        card = cards.get(b, {})
+        choices = card.get("earlier", [])
+        shared = nearby.get(a, set()) & nearby.get(b, set())
+        if a != b and any(_shown(cards[p], left) and _shown(cards[p], right) for p in shared):
+            visible.append(i)
+        elif a != b and any(all(_shown(cards[p], point) or _shown(cards[p], point, alternate=True)
+                                for point in (left, right)) for p in shared):
+            second.append(i)
         if a != b and a in choices:
             ranks[str(choices.index(a) + 1)] += 1
-        elif a != b and (shared := nearby.get(a, set()) & nearby.get(b, set())):
+        elif a != b and a in card.get("further", []):
+            further.append(i)
+        elif (a == b and card.get("split") is not None and _shown(card, left) and _shown(card, right)
+              and left[3] + left[4] <= card["split"] <= right[3]):
+            inline.append(i)
+            visible.append(i)
+        elif a != b and shared:
             context_only.append(dict(case=i, position=min(shared)))
         else:
             reason = "same_message" if a == b else ("no_cue" if b not in cards else "outside_shortlist")
             missed.append(dict(case=i, reason=reason))
-    return dict(schema="echo-room-source-check-comparison-v2", report=trial.fingerprint(report),
+    return dict(schema="echo-room-source-check-comparison-v3", report=trial.fingerprint(report),
                 review=trial.fingerprint(review), paired=paired, unpaired=unpaired, direct=cited,
                 in_shortlist=sum(ranks.values()), by_rank=dict(ranks), context_only=context_only, missed=missed,
+                further=further, inline=inline, both_excerpts_visible=visible, with_alternate_only=second,
                 semantic_approval_granted=False)

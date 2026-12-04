@@ -633,6 +633,34 @@ def test_source_checks_distinguish_an_actual_pair_from_neighbours_and_self_repor
     assert not tally["semantic_approval_granted"]
 
 
+def test_source_card_can_expand_a_late_cue_and_an_optional_earlier_excerpt(pilot):
+    from scripts import summary_review_assist as assist, summary_room_trial as room
+
+    gateway, trial_dir, scope = pilot
+    db = trial_dir.parent / "source #.sqlite3"
+    earlier = "开头要留下。" + "风吹过。" * 105 + "彩色风筝挂在北墙的铜钩上。"
+    later = "还有一件事。" * 60 + "正式更正：北墙的铜钩已经拆掉了。"
+    add_row(db, 5, earlier)
+    add_row(db, 6, later, role="user")
+    directory = trial_dir.parent / "cabinet" / "real-summary-rooms" / "late"
+    plan = room.prepare(gateway, directory, scope["source"], scope["room"], start=5, count=2)
+    report, points = assist.scan(gateway, directory, card=6)
+    assert report["totals"]["alternatives"] == 1
+    old, new = points
+    assert gateway.expand(old["expand"])["content"] == earlier[:240]
+    assert "北墙的铜钩" in gateway.expand(old["also_expand"])["content"]
+    assert "正式更正" in gateway.expand(new["expand"])["content"]
+    assert old["expand"]["record_id"] == old["also_expand"]["record_id"]
+    assert old["expand"]["expected_content_sha256"] == old["also_expand"]["expected_content_sha256"]
+    assert "北墙" not in json.dumps([report, points], ensure_ascii=False)
+    with trial.room_snapshot(gateway) as view:
+        with pytest.raises(SummaryError, match="scope_changed"):
+            assist._point(view, plan, 5, alternate=len(earlier))
+    set_owner("fiction-5", "agt-peer", actor="test", db_path=gateway.db_path)
+    with pytest.raises(SummaryError, match="unavailable"):
+        assist.scan(gateway, directory, card=6)
+
+
 def test_source_checks_never_promote_clock_only_warnings_to_event_dates():
     from backend.memory import summary_review_assist as checks
 

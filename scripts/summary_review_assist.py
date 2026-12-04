@@ -9,19 +9,34 @@ import re
 from backend.memory import summary_review_assist as checks
 from backend.memory import summary_window_trial as trial
 from backend.memory.caretaker_summary import SummaryError
+from backend.memory.summary_correction_cues import WIDTH
 from scripts import summary_correction_review as corrections
 from scripts import summary_room_trial as room
 
 
-def _point(snapshot, plan, pos):
+def _point(snapshot, plan, pos, offset=0, alternate=None):
     selector = dict(source=plan["source"], room=plan["room"], branch=plan["branch"], start=pos, count=1)
     manifest, records, _ = trial.load_window(snapshot.gateway, selector, snapshot=snapshot)
     if (manifest["branch_sha256"] != plan["branch_sha256"] or trial.process_record_kind(records[0]) is not None
             or records[0]["role"] not in ("user", "assistant")):
         raise SummaryError("review_assist_scope_changed")
     link = manifest["links"]["m1"]
-    return dict(position=pos, role=link["role"], expand=dict(record_id=link["record_id"],
-                expected_content_sha256=link["sha256"], offset=0, length=min(240, manifest["source_chars"])))
+
+    def pointer(start):
+        if type(start) is not int or not 0 <= start < manifest["source_chars"]:
+            raise SummaryError("review_assist_scope_changed")
+        return dict(record_id=link["record_id"], expected_content_sha256=link["sha256"],
+                    offset=start, length=min(WIDTH, manifest["source_chars"] - start))
+
+    result = dict(position=pos, role=link["role"], expand=pointer(offset))
+    if alternate is not None:
+        result["also_expand"] = pointer(alternate)
+    return result
+
+
+def _card_points(snapshot, plan, hit):
+    return [_point(snapshot, plan, p, hit["offsets"].get(str(p), 0), hit["alternatives"].get(str(p)))
+            for p in checks.card_positions(hit)]
 
 
 def scan(gateway, directory, *, card=None):
@@ -45,7 +60,7 @@ def scan(gateway, directory, *, card=None):
             hit = next((c for c in report["cards"] if c["position"] == card), None)
             if hit is None:
                 raise SummaryError("review_card_not_found")
-            points = [_point(snapshot, plan, p) for p in sorted([*hit["earlier"], card, *hit["following"]])]
+            points = _card_points(snapshot, plan, hit)
     return report, points
 
 
@@ -93,6 +108,9 @@ def main(argv=None):
         result = grade(gateway, directory, report, args.against)
         output["comparison"] = dict(paired=result["paired"], unpaired=result["unpaired"],
             direct=result["direct"], in_shortlist=result["in_shortlist"], context_only=len(result["context_only"]),
+            further=len(result["further"]), inline=len(result["inline"]),
+            both_excerpts_visible=len(result["both_excerpts_visible"]),
+            with_alternate_only=len(result["with_alternate_only"]),
             missed=dict(Counter(m["reason"] for m in result["missed"])), fingerprint=trial.fingerprint(result))
         if args.save:
             corrections._save(directory, "source-comparison", result)
