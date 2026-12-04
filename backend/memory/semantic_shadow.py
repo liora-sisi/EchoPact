@@ -191,10 +191,16 @@ def semantic_candidates(db_path, agent_id, index_path, encoder, query, limit):
     import numpy as np
     if type(limit) is not int or not 1 <= limit <= MAX_CANDIDATES:
         raise SemanticError("invalid_candidate_limit")
-    rows = visible_records(db_path, agent_id)  # Active identity and live grants first.
     index = sqlite3.connect(Path(index_path).resolve(strict=True).as_uri() + "?mode=ro", uri=True)
     try:
         index.execute("PRAGMA query_only=ON")
+        from . import semantic_incremental
+        if index.execute("PRAGMA application_id").fetchone()[0] == semantic_incremental.APPLICATION_ID:
+            try:
+                return semantic_incremental.candidates(index, db_path, agent_id, encoder, query, limit)
+            except (KeyError, TypeError, IndexError, OverflowError, AttributeError) as exc:
+                raise SemanticError("invalid_incremental_vector_index") from exc
+        rows = visible_records(db_path, agent_id)  # Active identity and live grants first.
         meta = {k: json.loads(v) for k, v in index.execute("SELECT name,value FROM meta")}
         if (meta.get("version") != VERSION or meta.get("complete") is not True
                 or meta.get("agent_id") != agent_id or meta.get("encoder") != encoder.fingerprint
