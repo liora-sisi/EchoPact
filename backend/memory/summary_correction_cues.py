@@ -27,6 +27,12 @@ REPLACE = re.compile(
 INLINE = re.compile(
     r"(?:[啊哦噢呃诶哎嗯][，,。\s]*(?:其实是|应该是|说错了|不对[，,。]|我说错了|准确地说)"
     r"|[。！？!，,；;]\s*(?:不对[，,。]|说错了[，,。]|我说错了|更正一下|准确地说[，,：:]))")
+# A spoken restart needs material on both sides. For a change of impression,
+# center the preview on the reveal, not the start of the mistaken impression.
+SPOKEN_TURN = re.compile(
+    r"(?<=[，,；;\s])(?P<restart>[哦噢啊][，, ]?呸)[，,；;\s]+"
+    r"|我(?:还|本来|原本|一直)?以为[\u3400-\u9fffA-Za-z0-9][^。！？!?\n]{0,35}?"
+    r"(?P<reveal>结果(?:却|竟然)?是|原来是|其实是)")
 QUOTED = re.compile(r'[“「‘"]([^“”「」‘’"\n]{2,24})[”」’"]')
 LITERAL = re.compile(r"`([^`\n]{1,20})`")
 COUNT = re.compile(r"([1-9一二三四五六七八九])([个件本张只把次枚条台辆份]?)([\u3400-\u9fff]{1,6})")
@@ -45,6 +51,12 @@ def locate(text, role):
     explicit = CLARIFY.search(text, start)
     cue = explicit or contrast or repair
     focus = cue.start() if cue else (start if starts_correction(text) else None)
+    if role == "user" and cue is None and focus is None:
+        for turn in SPOKEN_TURN.finditer(text, start):
+            boundary = turn.start("reveal" if turn["reveal"] else "restart")
+            if (text[start:boundary].strip(" \r\n\t，,；;")
+                    and text[turn.end():].lstrip()[:1].isalnum()):
+                return boundary, boundary, ""
     return focus, split, contrast["old"].strip() if contrast else ""
 
 

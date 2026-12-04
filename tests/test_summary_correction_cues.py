@@ -31,6 +31,26 @@ def test_plain_negation_question_or_contrast_is_not_enough(text, role):
     assert cues.locate(text, role) == (None, None, "")
 
 
+@pytest.mark.parametrize(("text", "marker"), [
+    ("要去买提箱，哦呸，提琴，租金也问一下。", "哦呸"),
+    ("刚才的故事。" * 65 + "我还以为是蓝莓，结果却是葡萄。", "结果却是"),
+    ("我以为门口是石像原来是只猫", "原来是"),
+])
+def test_spoken_turn_opens_at_the_replacement_without_inventing_a_prior_message(text, marker):
+    boundary = text.index(marker)
+    assert cues.locate(text, "user") == (boundary, boundary, "")
+    assert cues.locate(text, "assistant") == (None, None, "")
+
+
+@pytest.mark.parametrize("text", [
+    "哦呸，笑死我了。", "拿提箱，我呸，这什么天气。", "拿提箱，哦呸，",
+    "我以为取消了。另一场的结果是平局。", "我还以为你没来。", "比赛的结果是第一。",
+    "我以为是蓝莓，结果是？", "我以为，结果是葡萄。",
+])
+def test_a_reaction_or_guess_alone_does_not_open_a_correction(text):
+    assert cues.locate(text, "user") == (None, None, "")
+
+
 def test_same_message_credit_requires_a_real_boundary_inside_the_primary_excerpt():
     text = "我刚拿起橙色雨衣哦其实是雨伞"
     _, split, _ = cues.locate(text, "user")
