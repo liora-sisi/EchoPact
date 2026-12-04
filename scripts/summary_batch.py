@@ -1,0 +1,234 @@
+"""Freeze and resume disjoint official-summary work in the private trial cabinet."""
+from __future__ import annotations
+
+from collections import Counter, defaultdict
+from decimal import Decimal
+import re
+import sqlite3
+
+from backend.memory import summary_window_trial as trial
+from backend.memory.caretaker_summary import SummaryError
+from scripts import summary_branch_trial as branch
+from scripts import summary_review_sweep as sweep
+from scripts import summary_room_trial as room
+
+
+LOCAL_ONLY = re.compile(r"https?://|www\.|libfile_|file-[a-z0-9]{10,}|[\w.%+-]{1,64}@[\w.-]+\.[a-z]{2,}"
+                        r"|(?<!\d)1[3-9]\d{9}(?!\d)", re.I)
+
+
+def private_reference(view, row):
+    body = view.conn.execute("SELECT content FROM records_v1 WHERE id=?", (row["id"],)).fetchone()[0]
+    return bool(LOCAL_ONLY.search(body))
+
+
+def windows(cabinet, principal):
+    """Include standalone, revised and joined trials, not just the latest room plan."""
+    index = defaultdict(list)
+    root = cabinet.parent / "real-summary-windows"
+    if not root.exists():
+        return index
+    for case in sorted(root.iterdir()):
+        if not case.is_dir():
+            continue
+        path = case / "window.json"
+        if not path.is_file():
+            if attempted(case):
+                raise SummaryError("unlocated_summary_attempt")
+            continue
+        try:
+            m = trial._read(path)
+            sel = m["selector"]
+            if m["principal"] != principal or sel["source"] != branch.SOURCE:
+                continue
+            links = [m["links"][f"m{i+1}"] for i in range(sel["count"])]
+            ids = {link["record_id"] for link in links}
+            if not ids or len(ids) != len(links) or len(ids) != len(m["links"]):
+                raise ValueError
+            index[sel["room"]].append((case, ids))
+        except (ValueError, KeyError, TypeError) as exc:
+            raise SummaryError("unlocated_summary_window") from exc
+    return index
+
+
+def attempted(case):
+    return any(p.name.endswith(("-attempt.json", "-answer.json", "-error.json", "-final.json"))
+               or p.name == "room-result.json" for p in case.iterdir())
+
+
+def segment(view, key, tree, rows, revision):
+    scope = tree.members[rows[0]["record_id"]]
+    start = rows[0]["position"]
+    if any(row["branch_id"] != scope[0] or tree.members[row["record_id"]] != scope for row in rows):
+        raise SummaryError("branch_window_mismatch")
+    # Do not feed a held original back into review through a neighbouring pointer.
+    prior = []
+    for pos in reversed(branch._prior_dialogue(tree, scope[0], start)):
+        point = tree.paths[scope[0]][pos]
+        if private_reference(view, point):
+            break
+        try:
+            trial.load_window(view.gateway, dict(source=branch.SOURCE, room=key, branch=scope[0],
+                                                  start=pos, count=1), snapshot=view)
+        except SummaryError:
+            break
+        prior.append(pos)
+    context = dict(prior_dialogue=prior[::-1], branches=scope,
+                   current_tree=revision, on_current=tree.current in scope)
+    plan, manifests = room._stage(view, branch.SOURCE, key, rows, dict(start=start, count=len(rows)),
+                                  continuation=context)
+    if ([link["record_id"] for m in manifests for link in m["links"].values()]
+            != [row["record_id"] for row in rows]):
+        raise SummaryError("branch_window_mismatch")
+    return plan, manifests
+
+
+def describe(principal, staged):
+    return dict(schema="echo-summary-batch-v1", principal=principal, source=branch.SOURCE,
+                provider=room.PROVIDER, model=room.MODEL,
+                segments=[dict(trial="batch-" + stamp[:32], plan=stamp)
+                          for plan, _ in staged for stamp in [trial.fingerprint(plan)]],
+                rooms=len({plan["room"] for plan, _ in staged}),
+                records=sum(p["records"] for p, _ in staged), chars=sum(p["chars"] for p, _ in staged),
+                windows=sum(len(ms) for _, ms in staged),
+                reserved_usd=str(sum(Decimal(p["reserved_usd"]) for p, _ in staged)))
+
+
+def freeze(cabinet, principal, staged):
+    if not staged:
+        raise SummaryError("empty_summary_batch")
+    info = describe(principal, staged)
+    if Decimal(info["reserved_usd"]) > 20:
+        raise SummaryError("split_batch_before_freezing")
+    stamp = trial.fingerprint(info)
+    # Persist every selector before registering any work as frozen. If a write
+    # stops mid-way, the exact batch can recover missing unattempted windows.
+    cabinet.mkdir(parents=True, exist_ok=True)
+    for ref, (plan, _) in zip(info["segments"], staged):
+        child = cabinet / ref["trial"]
+        child.mkdir(parents=True, exist_ok=True)
+        path = child / "room-plan.json"
+        if not trial._publish(path, plan) and trial._read(path) != plan:
+            raise SummaryError("room_plan_changed_use_another_trial")
+    path = cabinet / f"batch-{stamp}.json"
+    if not trial._publish(path, info) and trial._read(path) != info:
+        raise SummaryError("summary_batch_changed")
+    for ref, (plan, manifests) in zip(info["segments"], staged):
+        room._publish_plan(cabinet / ref["trial"], plan, manifests)
+    return stamp
+
+
+def _preflight(gateway, cabinet, stamp, *, for_run=False):
+    if not re.fullmatch("[a-f0-9]{64}", stamp):
+        raise SummaryError("wrong_summary_batch")
+    info = trial._read(cabinet / f"batch-{stamp}.json")
+    if trial.fingerprint(info) != stamp or info["principal"] != gateway.agent_id or not info["segments"]:
+        raise SummaryError("wrong_summary_batch")
+    saved = windows(cabinet, gateway.agent_id)
+    checked, claimed = [], defaultdict(dict)
+    with trial.room_snapshot(gateway) as view:
+        previous = None
+        for ref in info["segments"]:
+            digest = ref["plan"]
+            if not re.fullmatch("[a-f0-9]{64}", digest) or ref["trial"] != "batch-" + digest[:32]:
+                raise SummaryError("wrong_summary_batch")
+            directory = cabinet / ref["trial"]
+            plan = room.load_plan(directory, digest)
+            key = plan["room"]
+            if previous != key:
+                tree = branch._tree(view, key)
+                revision = tree.revision()
+                previous = key
+            start, count = plan["selection"]["start"], plan["records"]
+            rows = tree.paths.get(plan["branch"], [])[start:start+count]
+            if len(rows) != count or not rows or any(private_reference(view, row) for row in rows):
+                raise SummaryError("summary_batch_sources_changed")
+            expected, manifests = segment(view, key, tree, rows, revision)
+            if expected != plan:
+                raise SummaryError("summary_batch_sources_changed")
+            for m in manifests:
+                case = room.window_dir(directory, m["selector"]["start"])
+                path = case / "window.json"
+                if (path.exists() and trial._read(path) != m) or (not path.exists() and not for_run):
+                    raise SummaryError("summary_batch_window_changed")
+                for link in m["links"].values():
+                    rid = link["record_id"]
+                    if rid in claimed[key]:
+                        raise SummaryError("overlapping_summary_batch")
+                    claimed[key][rid] = case
+            checked.append((plan, manifests))
+    if describe(gateway.agent_id, checked) != info:
+        raise SummaryError("wrong_summary_batch")
+    if for_run:
+        for key, claims in claimed.items():
+            for case, ids in saved[key]:
+                if any(claims[rid] != case for rid in claims.keys() & ids) and attempted(case):
+                    raise SummaryError("previous_summary_attempt_in_other_trial")
+        for ref, (plan, manifests) in zip(info["segments"], checked):
+            room._publish_plan(cabinet / ref["trial"], plan, manifests)
+    return info, [p for p, _ in checked]
+
+
+def _screen(gateway, cabinet, stamp, info, plans):
+    results, checks, first, gaps = Counter(), Counter(), Counter(), Counter()
+    details = []
+    for ref, plan in zip(info["segments"], plans):
+        child = cabinet / ref["trial"]
+        try:
+            status = room.report(child, plan)
+            result = sweep.screen(gateway, child, save=True)
+            audit = trial._read(child / ("audit-" + result["audit"] + ".json"))
+            if trial.fingerprint(audit) != result["audit"] or result["plan"] != ref["plan"]:
+                raise SummaryError("summary_batch_review_changed")
+        except (ValueError, KeyError, TypeError, IndexError, OSError, sqlite3.Error):
+            checks["failed_segments"] += 1
+            checks["unchecked_windows"] += len(plan["jobs"])
+            details.append(dict(ref, state="review_unavailable"))
+            continue
+        results.update(status["windows"])
+        checks.update({k: result["totals"][k] for k in ("reviewed", "focus", "sample", "deferred")})
+        first.update(audit["totals"]["windows"])
+        gaps.update(audit["totals"]["still_requires_citation_by_phase"])
+        details.append(dict(ref, sweep=trial.fingerprint(result), audit=result["audit"]))
+    if sum(first.values()) + checks["unchecked_windows"] != info["windows"]:
+        raise SummaryError("summary_batch_review_incomplete")
+    totals = dict(windows=dict(results), screening=dict(checks), first_drafts=dict(first), citation_gaps=dict(gaps))
+    report = dict(schema="echo-summary-batch-check-v1", batch=stamp, segments=details, totals=totals,
+                  semantic_approval_granted=False)
+    path = cabinet / ("batch-check-" + trial.fingerprint(report) + ".json")
+    if not trial._publish(path, report) and trial._read(path) != report:
+        raise SummaryError("summary_batch_report_changed")
+    return totals
+
+
+def check(gateway, cabinet, stamp):
+    return _screen(gateway, cabinet, stamp, *_preflight(gateway, cabinet, stamp))
+
+
+def execute(gateway, cabinet, stamp, *, cumulative_limit, batch_limit, workers=3,
+            writer=room.single.write_model, progress=None):
+    """Only an explicit batch, ceiling and per-batch allowance can reach the writer."""
+    info, plans = _preflight(gateway, cabinet, stamp, for_run=True)
+    if (workers not in range(1, 5) or not all(x.is_finite() for x in (batch_limit, cumulative_limit))
+            or not 0 < Decimal(info["reserved_usd"]) <= batch_limit <= cumulative_limit <= 20):
+        raise SummaryError("summary_batch_outside_limits")
+    parent = cabinet.parent / room.LEDGER_NAME
+    with room.BudgetLedger(parent, maximum_limit=Decimal(20)) as ledger:
+        prior = {r["run_id"] for r in ledger.data["reservations"]}
+        extra = sum(Decimal(p["reserved_usd"]) for ref, p in zip(info["segments"], plans)
+                    if "room-allocation:" + ref["plan"] not in prior)
+        if ledger.limit > cumulative_limit or ledger.total + extra > cumulative_limit:
+            raise SummaryError("parent_budget_cannot_fund_batch")
+    # Reserve all segments before contacting the provider. Existing allocations
+    # are bound to their original plan and path and survive an interrupted run.
+    for ref, plan in zip(info["segments"], plans):
+        room.fund(cabinet / ref["trial"], ref["plan"], parent, cumulative_limit=cumulative_limit,
+                  room_limit=Decimal(plan["reserved_usd"]))
+    results = Counter()
+    for ref in info["segments"]:
+        child = cabinet / ref["trial"]
+        status = room.run(gateway, child, ref["plan"], workers=workers, writer=writer)
+        results.update(status["windows"])
+        if progress:
+            progress(dict(results))
+    return _screen(gateway, cabinet, stamp, info, plans)

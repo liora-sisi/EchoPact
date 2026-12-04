@@ -1,0 +1,249 @@
+"""Small official snapshots and an offline model double. No network or real archive."""
+from datetime import date
+from decimal import Decimal
+import json
+
+import pytest
+
+from backend.memory import summary_window_trial as trial
+from backend.memory.caretaker_summary import SummaryError
+from backend.memory.identity import set_owner
+from backend.memory.records_v1 import import_record_package
+from scripts import summary_backlog as backlog
+from scripts import summary_batch as batch
+from scripts import summary_room_trial as room
+from test_summary_export_delta import official, ROOM, SOURCE
+from test_summary_window_trial import draft
+
+
+LIMITS = dict(cumulative_limit=Decimal("1"), batch_limit=Decimal("0.5"))
+
+
+def second_room(tmp_path, gateway, suffix):
+    package = trial._read(tmp_path / f"{suffix}.json")
+    for i, row in enumerate(package["records"]):
+        row.update(conversation_id=ROOM + "-2", record_id=f"x-{i}", message_id=f"other-{i}",
+                   created_at="2040-05-01T00:00:00Z")
+        row["branch_memberships"][0]["branch_id"] = "chatgpt_official_0current_" + "9" * 24
+    path = tmp_path / "second.json"
+    path.write_text(json.dumps(package), encoding="utf-8")
+    import_record_package(str(path), db_path=gateway.db_path, owner_agent_id="agt-owner", actor="test")
+
+
+def unpack(cabinet, report):
+    info = trial._read(cabinet / ("batch-" + report["batch"] + ".json"))
+    return [(cabinet / part["trial"], room.load_plan(cabinet / part["trial"], part["plan"]))
+            for part in info["segments"]]
+
+
+def test_unchanged_does_not_mean_written_and_new_records_get_first_place(tmp_path):
+    before = official(tmp_path, "a", ["第一句。", "第二句。"])
+    after = official(tmp_path, "b", ["第一句。", "第二句。", "后来改了。"])
+    cabinet = tmp_path / "rooms"
+    same = backlog.prepare(before, cabinet, earlier=before)
+    assert same["totals"]["history"] == {"pending": 2} and not cabinet.exists()
+    preview = backlog.prepare(after, cabinet, earlier=before, limit=2)
+    assert preview["selection"]["records"] == 2 and not cabinet.exists()
+    result = backlog.prepare(after, cabinet, earlier=before, limit=2, save=True)
+    assert result == preview
+    newest, old = unpack(cabinet, result)
+    assert newest[1]["selection"] == dict(start=2, count=1)
+    assert newest[1]["continuation"]["prior_dialogue"] == [0, 1]
+    assert old[1]["selection"] == dict(start=0, count=1)
+    again = backlog.prepare(after, cabinet, earlier=before, limit=10)
+    assert again["totals"]["incoming"] == {"frozen": 1}
+    assert again["totals"]["history"] == {"pending": 1, "frozen": 1}
+    assert again["selection"]["records"] == 1
+    assert not list(tmp_path.rglob("*budget*"))
+    for f in list(cabinet.rglob("*.json")) + list((tmp_path / "real-summary-windows").rglob("*.json")):
+        assert "第一句" not in f.read_text(encoding="utf-8")
+
+
+def test_overlapping_trials_count_once_and_credit_is_not_inherited_on_append(tmp_path):
+    lines = ["看展。", "改画画。"]
+    before = official(tmp_path, "a", lines)
+    cabinet = tmp_path / "rooms"
+    for name in ("one", "two"):
+        room.prepare(before, cabinet / name, SOURCE, ROOM)
+    case = room.window_dir(cabinet / "one", 0)
+    w = trial.current(before, case)
+    receipt = trial.submit(case, w[0], window=trial.fingerprint(w[0]), provider="human", model="test",
+                           answer=draft(None))
+    assert backlog.prepare(before, cabinet)["totals"]["history"] == {"draft": 2}
+    trial.record_review(case, w, answer_hash=receipt["first_answer"], passed=True, note="核过出处。")
+    assert backlog.prepare(before, cabinet, limit=8)["totals"]["history"] == {"reviewed": 2}
+    after = official(tmp_path, "b", [*lines, "还是看展。"])
+    check = backlog.prepare(after, cabinet, earlier=before, limit=10, save=True)
+    assert check["totals"]["history"] == {"recheck": 2}
+    assert check["totals"]["incoming"] == {"pending": 1}
+    assert unpack(cabinet, check)[0][1]["selection"] == {"start": 2, "count": 1}
+    edited = official(tmp_path, "c", ["从没约过。", *lines[1:]])
+    held = backlog.prepare(edited, cabinet, earlier=before, limit=10)
+    assert held["totals"]["held"] == 2 and "batch" not in held
+
+
+def test_split_holds_only_bad_records_preserving_scope_and_shared_ancestors(tmp_path):
+    messages = ["开头。", "好呀。", "https://example.invalid/a", "这一边。", "长" * 8001,
+                "另一边。", "password: fictitious_example", "继续。"]
+    gateway = official(tmp_path, "a", messages, paths=[[0, 1, 2, 3], [0, 1, 4, 5, 6, 7]])
+    cabinet = tmp_path / "rooms"
+    report = backlog.prepare(gateway, cabinet, limit=20, save=True)
+    assert report["selection"]["records"] == 5
+    assert {x["reason"] for x in report["rooms"][0]["exceptions"]} == {
+        "private_reference", "whole_record_exceeds_window_limit", "whole_window_requires_private_inspection"}
+    children = unpack(cabinet, report)
+    assert [p["records"] for _, p in children] == [2, 1, 1, 1]
+    assert len(children[0][1]["continuation"]["branches"]) == 2
+    assert children[-1][1]["continuation"]["on_current"] is False
+    assert children[-1][1]["continuation"]["prior_dialogue"] == []
+    assert "batch" not in backlog.prepare(gateway, cabinet, limit=20)
+    assert batch._preflight(gateway, cabinet, report["batch"])[0]["records"] == 5
+    assert batch.check(gateway, cabinet, report["batch"])["windows"] == {"pending": 4}
+
+
+def test_multi_room_real_writer_path_offline_resume_and_check(tmp_path, monkeypatch):
+    gateway = official(tmp_path, "a", ["约过。", "改了。"])
+    second_room(tmp_path, gateway, "a")
+    cabinet = tmp_path / "rooms"
+    result = backlog.prepare(gateway, cabinet, limit=4, save=True)
+    assert result["selection"]["rooms"] == 2
+    first, second = unpack(cabinet, result)
+    assert first[1]["room"] == ROOM + "-2"
+    parent = tmp_path / room.LEDGER_NAME
+    trial._publish(parent, dict(schema="echo-summary-budget-v1", provider="deepseek", limit_usd="0.05",
+                                prior_reserved_usd="0.04", reservations=[]))
+    calls = []
+
+    class Frozen(date):
+        @classmethod
+        def today(cls):
+            return cls(2026, 12, 4)
+
+    class Offline:
+        def request(self, endpoint, payload=None):
+            if payload is None:
+                return {"data": [{"id": room.MODEL}]}
+            calls.append(endpoint)
+            return {"model": room.MODEL, "choices": [{"finish_reason": "stop", "message": {
+                "content": json.dumps(draft(None))}}]}
+
+    monkeypatch.setattr(room.single, "date", Frozen)
+
+    def writer(*args, **kwargs):
+        return room.single.write_model(*args, **kwargs, client_factory=lambda *_: Offline(),
+                                       key_reader=lambda *a, **k: "fixture")
+
+    def interrupt(_):
+        raise InterruptedError()
+
+    with pytest.raises(InterruptedError):
+        batch.execute(gateway, cabinet, result["batch"], writer=writer, progress=interrupt, **LIMITS)
+    assert len(calls) == 1
+    resumed = batch.execute(gateway, cabinet, result["batch"], writer=writer, **LIMITS)
+    assert resumed["windows"] == {"needs_source_review": 2}
+    assert resumed["screening"]["reviewed"] == 0 and resumed["screening"]["sample"] == 2
+    assert resumed["first_drafts"] == {"ready_for_source_review": 2}
+    assert batch.check(gateway, cabinet, result["batch"]) == resumed
+    assert batch.execute(gateway, cabinet, result["batch"], writer=writer, **LIMITS) == resumed
+    assert len(calls) == len(trial._read(parent)["reservations"]) == 2
+    assert backlog.prepare(gateway, cabinet, limit=100)["totals"]["history"] == {"draft": 4}
+    assert all(list(child.glob("review-sweep-*.json")) for child, _ in (first, second))
+
+
+def test_checks_every_segment_before_funding_and_never_requeues_ambiguous_attempts(tmp_path):
+    gateway = official(tmp_path, "a", ["第一句。", "第二句。"])
+    second_room(tmp_path, gateway, "a")
+    cabinet = tmp_path / "rooms"
+    report = backlog.prepare(gateway, cabinet, limit=10, save=True)
+    first, last = unpack(cabinet, report)
+    with pytest.raises(SummaryError, match="outside_limits"):
+        batch.execute(gateway, cabinet, report["batch"], cumulative_limit=Decimal(1), batch_limit=Decimal("0.001"))
+    trial._publish(room.window_dir(first[0], 0) / "model-attempt.json", {"test": True})
+    assert backlog.prepare(gateway, cabinet)["totals"]["history"] == {"attempt_only": 2, "frozen": 2}
+    set_owner("record-1", "agt-peer", actor="test", db_path=gateway.db_path)
+    with pytest.raises(SummaryError, match="unavailable"):
+        batch.execute(gateway, cabinet, report["batch"], **LIMITS)
+    assert not list(tmp_path.rglob("*budget*"))
+    check = backlog.prepare(gateway, cabinet, limit=20)
+    assert check["totals"]["held"] == 1 and "selection" not in check
+
+
+def test_old_trial_attempt_after_freeze_blocks_second_send(tmp_path):
+    gateway = official(tmp_path, "a", ["测试。", "继续。"])
+    cabinet = tmp_path / "rooms"
+    report = backlog.prepare(gateway, cabinet, limit=2, save=True)
+    separate = cabinet / "separate"
+    room.prepare(gateway, separate, SOURCE, ROOM)
+    trial._publish(room.window_dir(separate, 0) / "model-attempt.json", {"test": True})
+    with pytest.raises(SummaryError, match="previous_summary_attempt"):
+        batch.execute(gateway, cabinet, report["batch"], **LIMITS)
+    assert not list(tmp_path.rglob("*budget*"))
+
+
+def test_report_only_never_claims_work_and_budget_shortfall_is_checked_for_all_rooms(tmp_path):
+    gateway = official(tmp_path, "a", ["甲。", "乙。"])
+    second_room(tmp_path, gateway, "a")
+    cabinet = tmp_path / "rooms"
+    survey = backlog.prepare(gateway, cabinet, limit=100, report_only=True)
+    assert len(list(cabinet.iterdir())) == 1 and not (tmp_path / "real-summary-windows").exists()
+    assert trial._read(next(cabinet.glob("backlog-*.json"))) == survey
+    frozen = backlog.prepare(gateway, cabinet, limit=100, save=True)
+    assert frozen == survey
+    parent = tmp_path / room.LEDGER_NAME
+    amount = Decimal(frozen["selection"]["reserved_usd"])
+    initial = dict(schema="echo-summary-budget-v1", provider="deepseek", limit_usd="1",
+                   prior_reserved_usd=str(Decimal("1.001") - amount), reservations=[])
+    trial._publish(parent, initial)
+    with pytest.raises(SummaryError, match="cannot_fund_batch"):
+        batch.execute(gateway, cabinet, frozen["batch"], **LIMITS)
+    assert trial._read(parent) == initial and not list(cabinet.glob("*/room-budget.json"))
+
+
+def test_tampered_manifest_or_moved_branch_stops_before_any_charge(tmp_path):
+    gateway = official(tmp_path, "a", ["甲。", "乙。"])
+    other = official(tmp_path, "b", ["甲。", "乙。", "丙。"])
+    cabinet = tmp_path / "rooms"
+    result = backlog.prepare(gateway, cabinet, limit=5, save=True)
+    with pytest.raises(SummaryError, match="sources_changed"):
+        batch.execute(other, cabinet, result["batch"], **LIMITS)
+    child, _ = unpack(cabinet, result)[0]
+    path = room.window_dir(child, 0) / "window.json"
+    original = trial._read(path)
+    path.write_text(json.dumps(dict(original, branch_sha256="modified")), encoding="utf-8")
+    with pytest.raises(SummaryError, match="window_changed"):
+        batch.execute(gateway, cabinet, result["batch"], **LIMITS)
+    assert not list(tmp_path.rglob("*budget*"))
+
+
+def test_unattempted_partial_publish_recovers_from_exact_plan(tmp_path):
+    gateway = official(tmp_path, "a", ["甲。", "乙。"])
+    cabinet = tmp_path / "rooms"
+    result = backlog.prepare(gateway, cabinet, limit=5, save=True)
+    path = room.window_dir(unpack(cabinet, result)[0][0], 0) / "window.json"
+    original = path.read_bytes()
+    path.rename(path.with_name("interrupted.tmp"))
+    with pytest.raises(SummaryError, match="window_changed"):
+        batch.check(gateway, cabinet, result["batch"])
+    batch._preflight(gateway, cabinet, result["batch"], for_run=True)
+    assert path.read_bytes() == original
+    assert not list(tmp_path.rglob("*budget*"))
+
+
+def test_checked_segment_failure_does_not_grant_credit_or_hide_other_room(tmp_path, monkeypatch):
+    gateway = official(tmp_path, "a", ["甲。", "乙。"])
+    second_room(tmp_path, gateway, "a")
+    cabinet = tmp_path / "rooms"
+    report = backlog.prepare(gateway, cabinet, limit=4, save=True)
+    first, _ = unpack(cabinet, report)
+    original = batch.sweep.screen
+
+    def broken(g, child, **kwargs):
+        if child == first[0]:
+            raise SummaryError("fixture_failure")
+        return original(g, child, **kwargs)
+
+    monkeypatch.setattr(batch.sweep, "screen", broken)
+    result = batch.check(gateway, cabinet, report["batch"])
+    assert result["screening"]["unchecked_windows"] == result["screening"]["failed_segments"] == 1
+    assert result["screening"]["reviewed"] == 0 and result["windows"] == {"pending": 1}
+    assert not list(tmp_path.rglob("*budget*"))
