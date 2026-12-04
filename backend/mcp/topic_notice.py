@@ -1,4 +1,4 @@
-"""An optional, quiet lookup in already reviewed topics. No model or chat storage."""
+"""A quiet lookup in reviewed topics. Optional local encoder, no chat storage."""
 from __future__ import annotations
 
 from collections import Counter
@@ -117,7 +117,7 @@ def _exchange(hits, rows):
     return [hits[first][1], hits[last][1]]
 
 
-def notice(gateway, text, common):
+def notice(gateway, text, common, *, semantic=None):
     """Find one checked source passage. The caller must also handle cross-event changes."""
     if (_STOP.search(text) or starts_correction(text)
             or resolve_query_calendar_scope(text, None, None)["status"] != "not_requested"):
@@ -125,6 +125,16 @@ def notice(gateway, text, common):
     index = topics.load_index(gateway.reviewed_topic_index, gateway.agent_id, strict_corrections=True)
     match = _single_match(index, text) if index else None
     if not match:
+        if not index or semantic is None:
+            return None
+        # Don't use semantic similarity to overrule a competing or vetoed title.
+        cues = topics._cues(text) - _SOCIAL
+        if any(_distinct(cues & topics._cues(e["topic"])) for w in index["windows"] for e in w["events"]):
+            return None
+        result = semantic.suggest(gateway, index, text)
+        if result:
+            wi, ei, hint = result
+            return index, hint, (wi, ei)
         return None
     window, event, signals = match
     with closing(_connect_readonly(gateway.db_path)) as conn:
@@ -167,4 +177,4 @@ def notice(gateway, text, common):
             return None
         return index, dict(topic=event["topic"], source_kind=window["source"],
                            reason="reviewed_mention", matched_clues=best[0], originals=originals,
-                           use="prior_words_only")
+                           use="prior_words_only"), None

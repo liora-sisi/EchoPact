@@ -71,12 +71,17 @@ def _adjacent(conn, gateway, scope, previous, current):
     return expected == current
 
 
-def replay(gateway, *, maximum=3000):
+def replay(gateway, *, maximum=3000, semantic=None):
     """Exercise every selected branch in order, retaining no text in the result."""
     if type(maximum) is not int or not 1 <= maximum <= 10_000:
         raise ValueError("invalid replay limit")
     path = Path(gateway.db_path).resolve(strict=True)
     stamp = _signature(path)
+    if semantic is not None:
+        catalog = topics.load_index(gateway.reviewed_topic_index, gateway.agent_id, strict_corrections=True)
+        if not semantic.bound(gateway, catalog):
+            raise ValueError("semantic catalog mismatch")
+        attempted, scored = semantic.comparisons()
     with closing(_connect_readonly(str(path))) as conn:
         conn.execute("BEGIN")
         source, cutoff, count = _cutoff(conn, gateway)
@@ -99,21 +104,33 @@ def replay(gateway, *, maximum=3000):
                 if position is None or position in stream:
                     raise ValueError("ambiguous branch order")
                 stream[position] = row
-        hints = set()
+        hints, added = set(), set()
+        baseline_offers = changes = additions = 0
         checked = offers = longest = visits = 0
         for (room, branch), stream in streams.items():
-            chat = BriefDialogue(gateway)
+            chat = BriefDialogue(gateway, semantic=semantic)
+            baseline = BriefDialogue(gateway) if semantic is not None else None
             previous = None
             for turn, position in enumerate(sorted(stream), 1):
                 row = stream[position]
                 visits += 1
-                if not _adjacent(conn, gateway, (branch, room, source), previous, position):
+                blank = not row["body"] or not row["body"].strip()
+                if blank or not _adjacent(conn, gateway, (branch, room, source), previous, position):
                     chat.clear()
+                    if baseline:
+                        baseline.clear()
                 previous = position
-                if not row["body"] or not row["body"].strip():
-                    chat.clear()
+                if blank:
                     continue
                 item = chat.listen(row["body"], room=room, branch=branch, turn=turn)
+                if baseline:
+                    ordinary = baseline.listen(row["body"], room=room, branch=branch, turn=turn)
+                    if ordinary:
+                        baseline_offers += 1
+                        changes += int(item != ordinary)
+                    elif item:
+                        additions += 1
+                        added.add(row["id"])
                 if not item:
                     continue
                 for point in item["originals"]:
@@ -124,21 +141,40 @@ def replay(gateway, *, maximum=3000):
                 hints.add(row["id"])
     if _signature(path) != stamp:
         raise ValueError("source changed during replay")
-    return dict(reviewed_topics=count, messages=min(maximum, len(rows)), truncated=len(rows) > maximum,
-                shared_messages=shared, rooms=len({room for room, _ in streams}), branches=len(streams),
-                branch_visits=visits, branch_notices=offers, messages_with_notice=len(hints),
-                checked_pointers=checked, max_notice_bytes=longest)
+    result = dict(reviewed_topics=count, messages=min(maximum, len(rows)), truncated=len(rows) > maximum,
+                  shared_messages=shared, rooms=len({room for room, _ in streams}), branches=len(streams),
+                  branch_visits=visits, branch_notices=offers, messages_with_notice=len(hints),
+                  checked_pointers=checked, max_notice_bytes=longest)
+    if semantic is not None:
+        attempts, completed = semantic.comparisons()
+        if attempts - attempted != completed - scored or not semantic.bound(gateway, catalog):
+            raise ValueError("incomplete semantic comparison")
+        result.update(semantic_inventory=semantic.counts(), baseline_branch_notices=baseline_offers,
+                      semantic_comparisons=completed - scored,
+                      changed_baseline_notices=changes, added_branch_notices=additions,
+                      messages_with_added_notice=len(added))
+    return result
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--index", type=Path, required=True)
     parser.add_argument("--maximum", type=int, default=3000)
+    parser.add_argument("--model-directory", type=Path, help="compare against the lexical baseline using local BGE")
+    parser.add_argument("--complete-index", type=Path, help="reuse checked vectors from a finished generation")
     args = parser.parse_args(argv)
+    if args.complete_index and not args.model_directory:
+        parser.error("--complete-index requires --model-directory")
     try:
         host = ReadonlyGateway.from_environment()
         gateway = ReadonlyGateway(host.db_path, host.agent_id, reviewed_topic_index=str(_private(args.index)))
-        print(json.dumps(replay(gateway, maximum=args.maximum)))
+        semantic = None
+        if args.model_directory:
+            from backend.mcp.semantic_notice import ReviewedExchanges
+            from backend.memory.semantic_shadow import LocalEncoder
+            donor = _private(args.complete_index) if args.complete_index else None
+            semantic = ReviewedExchanges(gateway, LocalEncoder(args.model_directory), complete_index=donor)
+        print(json.dumps(replay(gateway, maximum=args.maximum, semantic=semantic)))
         return 0
     except Exception as exc:
         print(f"Replay unavailable ({type(exc).__name__}).", file=sys.stderr)

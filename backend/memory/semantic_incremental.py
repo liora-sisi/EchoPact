@@ -114,6 +114,10 @@ def _tag(key, value):
     return hashlib.sha256(key + value).digest()
 
 
+def piece_key(namespace, text):
+    return hashlib.sha256(namespace.encode() + b"\0" + text.encode()).digest()
+
+
 def _ref_hash(hasher, row_id, rid, sha, spans):
     hasher.update(struct.pack(">q", row_id))
     hasher.update(hashlib.sha256(rid.encode()).digest())
@@ -173,9 +177,10 @@ def _cache_keys(conn, keys):
     return dict(conn.execute(f"SELECT key,id FROM vectors WHERE key IN ({params})", list(keys)))
 
 
-def _vectors(conn, previous, texts, encoder, state, hasher):
-    keys = _cache_keys(conn, texts)
-    missing = {k: text for k, text in texts.items() if k not in keys}
+def encode_pieces(missing, encoder, *, previous=None, require_cached=False):
+    """Encode a bounded set of distinct source chunks, or read verified values by key."""
+    if len(missing) > ENCODE_BATCH:
+        raise Error("invalid_piece_batch_size")
     copies = {}
     if missing and previous is not None:
         params = ",".join("?" for _ in missing)
@@ -185,19 +190,28 @@ def _vectors(conn, previous, texts, encoder, state, hasher):
                 raise Error("invalid_previous_vector")
             copies[key] = value
     fresh = [key for key in missing if key not in copies]
+    if fresh and require_cached:
+        raise Error("missing_cached_vector")
     if fresh:
         matrix = core.normalized(encoder.documents([missing[k] for k in fresh]), encoder.dimensions)
         if len(matrix) != len(fresh):
             raise Error("vector_count_mismatch")
         copies.update((k, v.tobytes()) for k, v in zip(fresh, matrix, strict=True))
+    return copies, len(fresh)
+
+
+def _vectors(conn, previous, texts, encoder, state, hasher):
+    keys = _cache_keys(conn, texts)
+    missing = {k: text for k, text in texts.items() if k not in keys}
+    copies, encoded = encode_pieces(missing, encoder, previous=previous)
     for key in missing:
         value = copies[key]
         tag = _tag(key, value)
         keys[key] = conn.execute("INSERT INTO vectors(key,value,checksum) VALUES(?,?,?)",
                                  (key, value, tag)).lastrowid
         hasher.update(tag)
-    state["encoded"] += len(fresh)
-    state["reused"] += len(missing) - len(fresh)
+    state["encoded"] += encoded
+    state["reused"] += len(missing) - encoded
     return keys
 
 
@@ -219,7 +233,7 @@ def _append(conn, previous, rows, encoder, state, refs, vectors):
         spans = []
         for start, end in core.chunks(text, encoder):
             piece = text[start:end]
-            key = hashlib.sha256(namespace.encode() + b"\0" + piece.encode()).digest()
+            key = piece_key(namespace, piece)
             pending[key] = piece
             span = [start, end, key]
             links.append(span)

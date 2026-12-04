@@ -74,6 +74,7 @@ class _Focus(NamedTuple):
     skipped: int = 0
     resumed: bool = False
     noticed: bool = False
+    semantic: bool = False
 
 
 def _request(prior, query):
@@ -185,8 +186,9 @@ def _change_hint(gateway, index, anchor, noun):
 class BriefDialogue:
     """One host-owned dialogue. Supply the actual user-turn number, even after skipped turns."""
 
-    def __init__(self, gateway):
+    def __init__(self, gateway, *, semantic=None):
         self._gateway = gateway
+        self._semantic = semantic
         self._previous = None
         self._common = topic_notice.CommonClues()
 
@@ -227,6 +229,8 @@ class BriefDialogue:
                 index = topics.load_index(gateway.reviewed_topic_index, gateway.agent_id, strict_corrections=True)
                 if not index or not topics._ordinary_plan(text):
                     return None
+                if prior.semantic and not self._semantic.bound(gateway, index):
+                    return None
                 hint = (_resume_hint(gateway, index, prior.anchor) if resume
                         else _change_hint(gateway, index, prior.anchor, noun))
                 if not hint or not topic_notice.qualifies(index, [p["expand"] for p in hint["originals"]]):
@@ -240,11 +244,12 @@ class BriefDialogue:
                 if resume and hint.get("change_available"):
                     self._previous = prior._replace(turn=turn, resumed=True)
                 return hint
-            found = topic_notice.notice(self._gateway, text, self._common)
+            found = topic_notice.notice(self._gateway, text, self._common, semantic=self._semantic)
             if not found:
                 return None
-            index, hint = found
-            anchor = _anchor(index, text, hint)
+            index, hint, paired = found
+            anchor = (_Anchor(*paired, frozenset(), tuple(deepcopy(hint["originals"]))) if paired
+                      else _anchor(index, text, hint))
             if not anchor:
                 return None
             event = index["windows"][anchor.window]["events"][anchor.event]
@@ -256,14 +261,16 @@ class BriefDialogue:
                 hint.update(relation=change["relation"], originals=change["originals"])
                 anchor = anchor._replace(offered=tuple(deepcopy(hint["originals"])))
             # A title is a way in, never an assertion to insert into the chat.
-            del hint["topic"]
+            hint.pop("topic", None)
             if not _fits_brief(hint):
                 return None
-            self._previous = _Focus(scope, turn, anchor, noticed=True)
-            if prior and (prior.anchor.window, prior.anchor.event) == (anchor.window, anchor.event):
+            self._previous = _Focus(scope, turn, anchor, noticed=True, semantic=paired is not None)
+            if (prior and (not prior.semantic or paired is not None)
+                    and (prior.anchor.window, prior.anchor.event) == (anchor.window, anchor.event)):
                 return None
             return hint
-        except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError, OverflowError, sqlite3.Error):
+        except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError, OverflowError, sqlite3.Error,
+                RuntimeError, ImportError):
             return None
 
     def ask(self, query, *, room, branch, turn, limit=5):
@@ -273,6 +280,8 @@ class BriefDialogue:
             return None
         scope, prior = state
         gateway = self._gateway
+        if prior and prior.semantic:
+            prior = None  # An unsolicited similarity is never a premise for an explicit search.
         path = gateway.reviewed_topic_index
         packet = gateway.recall(dict(query=query, detail="brief", limit=limit))
         if not path or len(query) > MAX_CHARS:
