@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import json
 import re
 
 from backend.mcp.readonly_server import ReadonlyGateway
 from backend.memory import reviewed_topics, summary_window_trial as trial
 from backend.memory.caretaker_summary import SummaryError
+from backend.memory.summary_event_booklet import HARD_LINKS
 from backend.memory.summary_reading_card import compact, fingerprint
 from scripts.prepare_summary_comprehensive_comparison import PRIVATE_ROOT
 
@@ -33,7 +35,24 @@ def _followup(facts, positions, records):
     return None
 
 
-def publish(gateway, directories, destination, *, with_followups=False):
+def _link_changes(answer, events, positions):
+    """Expose only a whole, unambiguous pair. Never clip a chain or pick a side of a conflict."""
+    links = [r for r in answer["relations"] if r["kind"] in HARD_LINKS]
+    degree = Counter(r[k] for r in links for k in ("from_event", "to_event"))
+    order = {e["event_id"]: i for i, e in enumerate(answer["events"])}
+    for link in links:
+        old, new = link["to_event"], link["from_event"]
+        if link["kind"] not in ("updates", "corrects") or degree[old] != 1 or degree[new] != 1:
+            continue
+        before, after = events[order[old]], events[order[new]]
+        refs = sorted(positions[sid] for sid in link["evidence_ids"])
+        left = [s for s in refs if s in before["spans"]]
+        right = [s for s in refs if s in after["spans"]]
+        if left and right and left + right == refs and left[-1][0] < right[0][0]:
+            before["change"] = dict(kind=link["kind"], target=order[new], before=left, after=right)
+
+
+def publish(gateway, directories, destination, *, with_followups=False, with_changes=False):
     windows, covered = [], set()
     for directory in directories:
         window = trial.current(gateway, directory)
@@ -52,6 +71,8 @@ def publish(gateway, directories, destination, *, with_followups=False):
             raise SummaryError("overlapping_reviewed_windows")
         covered.update(positions)
         indices = {r["record_id"]: i for i, r in enumerate(records)}
+        positions_by_id = {sid: (indices[s["record_id"]], s["start"], s["end"] - s["start"])
+                           for sid, s in prepared["catalog"].items()}
         events = []
         for event in receipt["answer"]["events"]:
             positions_by_ref = {}
@@ -60,14 +81,15 @@ def publish(gateway, directories, destination, *, with_followups=False):
                 if fact["supersedes"]:
                     refs.extend(fact["supersedes"]["evidence_ids"])
                 for ref in refs:
-                    span = prepared["catalog"][ref]
-                    positions_by_ref[ref] = (indices[span["record_id"]], span["start"], span["end"] - span["start"])
+                    positions_by_ref[ref] = positions_by_id[ref]
             entry = {"topic": event["topic"], "spans": sorted(set(positions_by_ref.values()))}
             if with_followups:
                 followup = _followup(event["facts"], positions_by_ref, records)
                 if followup:
                     entry["followup"] = followup
             events.append(entry)
+        if with_changes:
+            _link_changes(receipt["answer"], events, positions_by_id)
         windows.append({**scope, "members": members, "events": events, "answer": fingerprint(receipt),
                         "branch_sha256": manifest["branch_sha256"]})
     if not windows:
@@ -87,6 +109,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--with-followups", action="store_true",
                         help="Include an optional later citation for a changed plan or unresolved exchange.")
+    parser.add_argument("--with-changes", action="store_true",
+                        help="Keep isolated reviewed update pairs for local dialogue previews.")
     parser.add_argument("trials", nargs="+", help="Names of reviewed windows in the private trial cabinet.")
     args = parser.parse_args()
     root = (PRIVATE_ROOT / "real-summary-windows").resolve()
@@ -99,7 +123,7 @@ def main():
             parser.error("trial outside private cabinet")
         windows.append(directory)
     path = publish(ReadonlyGateway.from_environment(), windows, PRIVATE_ROOT / "real-summary-search" / "indexes",
-                   with_followups=args.with_followups)
+                   with_followups=args.with_followups, with_changes=args.with_changes)
     print(json.dumps({"index": path.name, "windows": len(windows)}, ensure_ascii=False))
 
 

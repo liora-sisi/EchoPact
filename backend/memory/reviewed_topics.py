@@ -136,8 +136,8 @@ def _followup_pointer(event, rows, pointers):
                            offset=offset, length=length)}
 
 
-def _source_pointers(conn, principal, match):
-    window, event, cues = match
+def _checked_window(conn, principal, window):
+    """Recheck the entire reviewed window, including records not selected for display."""
     scope = (window["branch"], window["room"], window["source"])
     if branch_fingerprint(conn, scope) != window["branch_sha256"]:
         return None
@@ -158,6 +158,15 @@ def _source_pointers(conn, principal, match):
             return None
         bodies.append(body)
 
+    return rows, bodies
+
+
+def _source_pointers(conn, principal, match):
+    window, event, cues = match
+    checked = _checked_window(conn, principal, window)
+    if checked is None:
+        return None
+    rows, bodies = checked
     # Rank cited passages only. When both voices match, provide a route to
     # the question and the response; a question alone can repeat all the cues.
     candidates = []
