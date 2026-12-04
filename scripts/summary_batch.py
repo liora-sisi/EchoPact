@@ -219,6 +219,36 @@ def check(gateway, cabinet, stamp):
     return _screen(gateway, cabinet, stamp, *_preflight(gateway, cabinet, stamp))
 
 
+def link_short_process(gateway, cabinet, stamp, *, save=False):
+    """Local appendix only. Leave mixed gaps, long text and all previous decisions alone."""
+    info, plans = _preflight(gateway, cabinet, stamp)
+    counts = Counter()
+    records = 0
+    with trial.room_snapshot(gateway) as view:
+        for ref, plan in zip(info["segments"], plans, strict=True):
+            for job in plan["jobs"]:
+                case, window = room._current_job(gateway, cabinet / ref["trial"], plan, job, snapshot=view)
+                if (not (case / "first-answer.json").is_file() or any((case / name).exists() for name in
+                        ("process-notes.json", "revised-answer.json", "review.json", "revision-review.json"))):
+                    counts["preserved"] += 1
+                    continue
+                try:
+                    first = trial.inspect_answer(case, window)
+                    if first[-1]:
+                        counts["already_ready"] += 1
+                        continue
+                    result = trial.attach_process_notes(case, window, answer_hash=trial.fingerprint(first[0]),
+                                                        notes=None, verbatim=True, save=save)
+                except SummaryError:
+                    counts["needs_other_review"] += 1
+                    continue
+                records += result["records"]
+                counts["linked" if save else "eligible"] += 1
+    if sum(counts.values()) != info["windows"]:
+        raise SummaryError("summary_batch_review_incomplete")
+    return dict(windows=dict(counts), process_records=records, saved=save, semantic_approval_granted=False)
+
+
 def execute(gateway, cabinet, stamp, *, cumulative_limit, batch_limit, workers=3,
             writer=room.single.write_model, progress=None):
     """Only an explicit batch, ceiling and per-batch allowance can reach the writer."""

@@ -191,6 +191,70 @@ def test_process_date_requires_narrative_support_and_only_the_matching_note(pilo
         trial.attach_process_notes(case, w, **args)
 
 
+def test_display_only_windows_retain_their_original_fallback(tmp_path):
+    gateway = official(tmp_path, "a", ["思考了四秒"],
+                       edit=dict(role="assistant", source_ref="fixture://a/0?phase=reasoning_recap"))
+    cabinet = tmp_path / "real-summary-rooms"
+    stamp = backlog.prepare(gateway, cabinet, limit=1, save=True)["batch"]
+    info, (plan,) = batch._preflight(gateway, cabinet, stamp)
+    child = cabinet / info["segments"][0]["trial"]
+    case, window = room._current_job(gateway, child, plan, plan["jobs"][0])
+    answer = dict(draft(None), status="insufficient", events=[], gaps=[dict(record_ids=["m1"], reason="仅有用时")])
+    trial.submit(case, window[0], window=trial.fingerprint(window[0]), provider="human", model="test", answer=answer)
+    result = batch.check(gateway, cabinet, stamp)
+    assert result["current_drafts"] == {"unresolved": 1, "display_only_unresolved": 1}
+    assert result["screening"]["reviewed"] == 0
+    assert trial.read_trial(case, window)["status"] == "use_original_recall"
+    assert not (case / "process-notes.json").exists()
+
+
+def test_short_process_links_keep_no_text_and_reopen_each_whole_original(tmp_path):
+    text = "还在考虑画展，日期待定。" * 12
+    gateway = official(tmp_path, "a", [text, "周末去哪里？", "还没定。"],
+                       edit=dict(role="assistant", source_ref="fixture://a/0?phase=thoughts"))
+    cabinet = tmp_path / "real-summary-rooms"
+    report = backlog.prepare(gateway, cabinet, limit=3, save=True)
+    stamp = report["batch"]
+    info, (plan,) = batch._preflight(gateway, cabinet, stamp)
+    child = cabinet / info["segments"][0]["trial"]
+    case, window = room._current_job(gateway, child, plan, plan["jobs"][0])
+    answer = draft(None)
+    answer["events"][0]["facts"][0]["evidence_ids"] = ["s2", "s3"]
+    trial.submit(case, window[0], window=trial.fingerprint(window[0]), provider="human", model="test", answer=answer)
+    first = (case / "first-answer.json").read_bytes()
+    path = case / "process-notes.json"
+    assert batch.link_short_process(gateway, cabinet, stamp)["windows"] == {"eligible": 1}
+    assert not path.exists()
+    result = batch.link_short_process(gateway, cabinet, stamp, save=True)
+    assert result["windows"] == {"linked": 1} and result["process_records"] == 1
+    assert not result["semantic_approval_granted"] and not list(tmp_path.rglob("*budget*"))
+    assert batch.link_short_process(gateway, cabinet, stamp, save=True)["windows"] == {"preserved": 1}
+    saved = trial._read(path)
+    assert text not in json.dumps(saved, ensure_ascii=False) and "text" not in saved["entries"][0]
+    assert (case / "first-answer.json").read_bytes() == first
+    assert trial.read_trial(case, window)["status"] == "use_original_recall"
+    preview = trial.read_trial(case, window, reviewing=True)
+    assert not preview["reviewed_for_window"] and not any(preview["diagnostics"].values())
+    entry, = preview["process_notes"]
+    assert entry["delivery"] == "verbatim_process" and entry["text"] == text
+    assert entry["sources"][0]["length"] == len(text)
+    assert trial.read_trial(case, window, reviewing=True, first_only=True)["diagnostics"]["uncited_records"] == ["m1"]
+    assert batch.check(gateway, cabinet, stamp)["current_drafts"] == {"ready_for_source_review": 1}
+    trial.record_review(case, window, answer_hash=preview["answer_fingerprint"], passed=True, note="compared")
+    assert "process_notes" not in trial.read_trial(case, window)
+    saved["entries"][0]["sources"][0]["length"] -= 1
+    path.write_bytes(trial.compact(saved))
+    assert trial.read_trial(case, window)["reason"] == "process_notes_changed"
+
+
+@pytest.mark.parametrize("problem", ["long", "dialogue", "bad_date"])
+def test_short_process_links_never_truncate_or_cover_unrelated_defects(pilot, problem):
+    _, _, _, case, window, parent = setup(pilot, dialogue=problem == "dialogue", bad_date=problem == "bad_date")
+    with pytest.raises(SummaryError, match="invalid_process_notes|only_process_gaps"):
+        trial.attach_process_notes(case, window, answer_hash=parent, notes=None, verbatim=True, save=True)
+    assert not (case / "process-notes.json").exists()
+
+
 def test_cli_and_revision_do_not_mix_attachments(pilot, monkeypatch, capsys):
     gateway, directory, _, case, window, parent = setup(pilot)
     monkeypatch.setattr(cli, "PRIVATE_ROOT", directory.parent.parent)

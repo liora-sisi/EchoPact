@@ -101,6 +101,14 @@ def _is_message_clock(body, offset):
     return MESSAGE_CLOCK.fullmatch(line) is not None
 
 
+def _event_uses_clock(body, offset):
+    # Preserve the frozen author's date index. A byline can support prose about
+    # the signature, never the event date of everything described above it.
+    line = body[body.rfind("\n", 0, offset)+1:].split("\n", 1)[0]
+    normalized = re.sub(r"\s*[｜|]\s*((?:成都|北京|上海)(?:时间)?)", r"（\1）", line)
+    return MESSAGE_CLOCK.fullmatch(normalized) is not None
+
+
 _COVERAGE_LABEL = re.compile(r"(?:已核验的?)?(?:记忆|记录|资料|数据)覆盖截止时间[：:]?")
 _COVERAGE_STAMP = re.compile(r"\d{4}-\d{2}-\d{2} (?:[01]\d|2[0-3]):[0-5]\d（成都）")
 
@@ -545,7 +553,7 @@ def _assess(window, receipt):
         if not entry["date_roles"]:
             continue
         body = bodies[entry["record_id"]]
-        if _is_message_clock(body, entry["date_start"]):
+        if _event_uses_clock(body, entry["date_start"]):
             diagnostics["date"].append({"code": "message_clock_used_as_event_date",
                                         "item_id": entry["item_id"], "date_ref": entry["date_ref"]})
     eligible = projected["status"] == "ok" and not any(diagnostics.values())
@@ -646,7 +654,7 @@ def _process_attachment(window, assessment, notes):
             if hashlib.sha256(row["content"].encode()).hexdigest() != link["sha256"]:
                 raise SummaryError("original_fingerprint_mismatch")
             dates.update(d["date"] for d in prepared["date_catalog"].values()
-                         if d["record_id"] == rid and not _is_message_clock(row["content"], d["date_start"]))
+                         if d["record_id"] == rid and not _event_uses_clock(row["content"], d["date_start"]))
             covered.append(rid)
             sources.append(dict(id=rid, phase=row["phase"], position=link["position"],
                                 record_id=link["record_id"], expected_content_sha256=link["sha256"],
@@ -660,19 +668,37 @@ def _process_attachment(window, assessment, notes):
                 answer=fingerprint(receipt), entries=entries)
 
 
-def attach_process_notes(directory, window, *, answer_hash, notes, save=False):
+def _short_process_quotes(window, assessment):
+    """Show each short original in full during review. Persist only its authenticated pointer."""
+    by_id = {row["record_id"]: row for row in window[1]}
+    notes = [dict(text=by_id[rid]["content"], records=[rid]) for rid in assessment[3]["uncited_records"]]
+    # Reuse the same phase, length, date, order and completeness gates as authored notes.
+    result = _process_attachment(window, assessment, notes)
+    result["schema"] = "echo-process-quotes-v1"
+    for entry in result["entries"]:
+        entry["delivery"] = "verbatim_process"
+    pointers = dict(result, entries=[dict(sources=e["sources"]) for e in result["entries"]])
+    return pointers, result
+
+
+def attach_process_notes(directory, window, *, answer_hash, notes, save=False, verbatim=False):
     """Prepare or publish one immutable appendix. This never writes a review."""
     assessment = inspect_answer(directory, window)
     if fingerprint(assessment[0]) != answer_hash:
         raise SummaryError("wrong_process_note_parent")
     if any((directory / name).exists() for name in ("revised-answer.json", "review.json")):
         raise SummaryError("existing_review_or_revision_preserved")
-    attachment = _process_attachment(window, assessment, notes)
+    if verbatim:
+        if notes is not None:
+            raise SummaryError("cannot_mix_notes_and_originals")
+        attachment, _ = _short_process_quotes(window, assessment)
+    else:
+        attachment = _process_attachment(window, assessment, notes)
     path = directory / "process-notes.json"
     if save and not _publish(path, attachment) and _read(path) != attachment:
         raise SummaryError("existing_process_notes_preserved")
     return dict(attachment=fingerprint(attachment), records=len(assessment[3]["uncited_records"]),
-                notes=len(notes), saved=save, semantic_approval_granted=False)
+                notes=len(attachment["entries"]), saved=save, semantic_approval_granted=False)
 
 
 def with_process_notes(directory, window, assessment):
@@ -683,8 +709,13 @@ def with_process_notes(directory, window, assessment):
     receipt, audit, booklet, diagnostics, _ = assessment
     try:
         saved = _read(path)
-        notes = [dict(text=e["text"], records=[s["id"] for s in e["sources"]]) for e in saved["entries"]]
-        expected = _process_attachment(window, assessment, notes)
+        if not isinstance(saved, dict):
+            raise SummaryError("process_notes_changed")
+        if saved.get("schema") == "echo-process-quotes-v1":
+            expected, rendered = _short_process_quotes(window, assessment)
+        else:
+            notes = [dict(text=e["text"], records=[s["id"] for s in e["sources"]]) for e in saved["entries"]]
+            expected = rendered = _process_attachment(window, assessment, notes)
         if fingerprint(saved) != fingerprint(expected):
             raise SummaryError("process_notes_changed")
     except (KeyError, TypeError, ValueError, OSError) as exc:
@@ -692,7 +723,7 @@ def with_process_notes(directory, window, assessment):
     # All and only the missing process records are present, and no other
     # diagnostic can be cleared by this path. The original audit is available
     # via inspect --first. Ordinary use still needs a separate source review.
-    checked = dict(receipt, process_notes=expected)
+    checked = dict(receipt, process_notes=rendered)
     return checked, audit, booklet, dict(diagnostics, uncited_records=[]), True
 
 

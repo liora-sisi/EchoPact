@@ -754,6 +754,21 @@ def test_source_checks_never_promote_clock_only_warnings_to_event_dates():
     assert checks._clock_kind({"2040-04-07"}, {"2040-04-07"}, [row], set()) == "message_dates_only"
 
 
+def test_signature_can_be_quoted_but_cannot_date_the_story(pilot):
+    gateway, directory, scope = pilot
+    stamp = "2040-04-08 20:10｜成都"
+    add_row(directory.parent / "source #.sqlite3", 5, "我们以前约了看展。\n**" + stamp + "**")
+    w = trial.load_window(gateway, dict(scope, start=5, count=1))
+    answer = draft("t1")
+    fact = answer["events"][0]["facts"][0]
+    fact.update(text="以前约了看展。", evidence_ids=["s1"])
+    receipt = dict(answer=answer, provider="human", model="fixture")
+    result = trial._assess(w, receipt)
+    assert not result[-1] and result[3]["date"][0]["code"] == "message_clock_used_as_event_date"
+    fact.update(text="文末落款为" + stamp, event=dict(status="not_applicable"), time_evidence=["t1"])
+    assert trial._assess(w, receipt)[-1]
+
+
 def test_verified_rollover_requires_the_same_cited_leading_minute_and_explicit_zone():
     from backend.memory import summary_review_assist as checks
 

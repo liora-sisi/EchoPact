@@ -594,6 +594,11 @@ def _inspect_room(gateway, directory, plan, *, observe=None, snapshot=None, assi
             else:
                 row['revision'] = trial.fingerprint(current[0])
                 ready = current[-1]
+        # A window isolated between held originals can contain nothing but app
+        # activity. Keep the failed draft and original fallback, not an invented event.
+        if not ready and all(trial.process_record_kind(r) in {'elapsed_time', 'activity_label'} for r in window[1]):
+            row['display_only'] = True
+            latest['display_only_unresolved'] += 1
         latest['ready_for_source_review' if ready else 'unresolved'] += 1
         if revised:
             latest['revisions'] += 1

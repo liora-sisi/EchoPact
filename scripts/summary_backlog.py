@@ -227,6 +227,9 @@ def main(argv=None):
     save.add_argument("--report-only", action="store_true", help="Keep the report without claiming any records.")
     inspect = actions.add_parser("check", help="Screen a frozen batch offline, without charging or sending.")
     inspect.add_argument("--batch", required=True)
+    links = actions.add_parser("link-process", help="Preview short process originals for the local review appendix.")
+    links.add_argument("--batch", required=True)
+    links.add_argument("--save", action="store_true", help="Save pointers only, without granting review credit.")
     run = actions.add_parser("run", help="Explicitly fund and run a previously frozen batch.")
     run.add_argument("--batch", required=True)
     run.add_argument("--cumulative-limit", required=True, type=Decimal)
@@ -244,6 +247,8 @@ def main(argv=None):
                       report=trial.fingerprint(report))
     elif args.action == "check":
         result = batch.check(gateway, cabinet, args.batch)
+    elif args.action == "link-process":
+        result = batch.link_short_process(gateway, cabinet, args.batch, save=args.save)
     else:
         result = batch.execute(gateway, cabinet, args.batch, cumulative_limit=args.cumulative_limit,
                                batch_limit=args.batch_limit)
