@@ -227,6 +227,15 @@ def load_for_brief(path, principal, packet):
             or any(packet.get(key) for key in ("query_clarification", "event_collection", "named_collection"))
             or packet.get("record_time_filter", {}).get("applied") or packet.get("metadata_incomplete")):
         return None
+    index = load_index(path, principal)
+    if index and corrections_only:
+        # A focused match permits qualifying visible words, never a new topic.
+        return {**index, "windows": []} if index.get("corrections") else None
+    return index
+
+
+def load_index(path, principal, *, strict_corrections=False):
+    """Check immutable catalog identity. Every use of a passage still requires live ACLs."""
     try:
         path = Path(path)
         with path.open("rb") as stream:
@@ -240,10 +249,9 @@ def load_for_brief(path, principal, packet):
             review = index["corrections"]
             if not matches_review_scope(index, review) or not isinstance(review.get("pairs"), list):
                 # A bad supplement cannot switch rooms or suppress otherwise valid topics.
+                if strict_corrections:
+                    return None
                 del index["corrections"]
-        if corrections_only:
-            # A focused match permits qualifying visible words, never a new topic.
-            return {**index, "windows": []} if index.get("corrections") else None
         return index
     except (OSError, ValueError, TypeError, KeyError):
         return None

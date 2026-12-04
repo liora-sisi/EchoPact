@@ -92,6 +92,9 @@ Elion 亲自选事件、读原句并保留每一步。三个局部问题比同�
   records-v1 生产链的能力。另有新的[本地片段向量试验](docs/SEMANTIC_RECALL_SHADOW.md)，
   已支持在本机分批保存进度、换包复用相同原文片段的向量、从新包重新定位出处。
   摘要改写不需要重算原文向量。当前生产召回不会调用 embedding 模型或 API。
+- [聊天里自然提到旧事](docs/EXTERNAL_BRAIN_CONTINUITY_REVIEW.md#聊天里自然提到旧事)已可在本机试用。
+  聊天程序逐句传入本轮发言，Echo 只在已核主题与同一处原话都支持时递回少量出处。
+  普通检索保持原样。还没有接入日常聊天端，也不依赖全库向量完成。
 
 当前入口：[`文档导航`](docs/README.md)、
 [`小管家路线图与状态`](docs/CARETAKER_ROADMAP.md)、

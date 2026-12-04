@@ -7,6 +7,7 @@ import re
 import sqlite3
 from typing import NamedTuple
 
+from backend.mcp import topic_notice
 from backend.mcp.recall_packets import _fits_brief
 from backend.memory import reviewed_topics as topics
 from backend.memory.recent_handoff import ACK, NO_LOOKUP
@@ -72,6 +73,22 @@ class _Focus(NamedTuple):
     anchor: _Anchor
     skipped: int = 0
     resumed: bool = False
+    noticed: bool = False
+
+
+def _request(prior, query):
+    if not prior:
+        return None
+    text = _followup_text(query)
+    follow = _NEXT.fullmatch(text)
+    back = _BACK.fullmatch(_PAUSES.sub("", text))
+    if not (follow or back):
+        return None
+    resume = back is not None and not back["later"]
+    noun = (follow["noun"] or "") if follow else ""
+    if (resume and prior.resumed) or (noun and prior.anchor.nouns != {noun}):
+        return None
+    return resume, noun
 
 
 def _anchor(index, query, hint):
@@ -171,13 +188,14 @@ class BriefDialogue:
     def __init__(self, gateway):
         self._gateway = gateway
         self._previous = None
+        self._common = topic_notice.CommonClues()
 
     def clear(self):
         """The host can end a topic, including when its own reply changes the subject."""
         self._previous = None
+        self._common = topic_notice.CommonClues()
 
-    def ask(self, query, *, room, branch, turn, limit=5):
-        """Return an ordinary brief with optional pointers. Opt-outs and social asides do no search."""
+    def _begin(self, query, room, branch, turn):
         prior, self._previous = self._previous, None
         if (not all(isinstance(x, str) and x.strip() for x in (room, branch, query))
                 or type(turn) is not int or turn < 0):
@@ -193,26 +211,81 @@ class BriefDialogue:
             if prior and prior.skipped < MAX_ASIDES:
                 self._previous = prior._replace(turn=turn, skipped=prior.skipped + 1)
             return None
+        return scope, prior
+
+    def listen(self, text, *, room, branch, turn):
+        """Optional conversational turn. Return pointers only. Use ask for deliberate searches."""
+        state = self._begin(text, room, branch, turn)
+        if not state or not self._gateway.reviewed_topic_index or len(text) > MAX_CHARS:
+            return None
+        scope, prior = state
+        try:
+            request = _request(prior, text) if prior and prior.noticed else None
+            if request:
+                resume, noun = request
+                gateway = self._gateway
+                index = topics.load_index(gateway.reviewed_topic_index, gateway.agent_id, strict_corrections=True)
+                if not index or not topics._ordinary_plan(text):
+                    return None
+                hint = (_resume_hint(gateway, index, prior.anchor) if resume
+                        else _change_hint(gateway, index, prior.anchor, noun))
+                if not hint or not topic_notice.qualifies(index, [p["expand"] for p in hint["originals"]]):
+                    return None
+                del hint["topic"]
+                hint["use"] = "prior_words_only"
+                if prior.skipped:
+                    hint["intervening_asides"] = prior.skipped
+                if not _fits_brief(hint):
+                    return None
+                if resume and hint.get("change_available"):
+                    self._previous = prior._replace(turn=turn, resumed=True)
+                return hint
+            found = topic_notice.notice(self._gateway, text, self._common)
+            if not found:
+                return None
+            index, hint = found
+            anchor = _anchor(index, text, hint)
+            if not anchor:
+                return None
+            event = index["windows"][anchor.window]["events"][anchor.event]
+            anchor = anchor._replace(nouns=frozenset(n for n in anchor.nouns if n in event["topic"]))
+            if "change" in event:
+                change = _change_hint(self._gateway, index, anchor, "")
+                if not change or not topic_notice.qualifies(index, [p["expand"] for p in change["originals"]]):
+                    return None
+                hint.update(relation=change["relation"], originals=change["originals"])
+                anchor = anchor._replace(offered=tuple(deepcopy(hint["originals"])))
+            # A title is a way in, never an assertion to insert into the chat.
+            del hint["topic"]
+            if not _fits_brief(hint):
+                return None
+            self._previous = _Focus(scope, turn, anchor, noticed=True)
+            if prior and (prior.anchor.window, prior.anchor.event) == (anchor.window, anchor.event):
+                return None
+            return hint
+        except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError, OverflowError, sqlite3.Error):
+            return None
+
+    def ask(self, query, *, room, branch, turn, limit=5):
+        """Return an ordinary brief with optional pointers. Opt-outs and social asides do no search."""
+        state = self._begin(query, room, branch, turn)
+        if not state:
+            return None
+        scope, prior = state
+        gateway = self._gateway
+        path = gateway.reviewed_topic_index
         packet = gateway.recall(dict(query=query, detail="brief", limit=limit))
         if not path or len(query) > MAX_CHARS:
             return packet
         direct = packet.get("reviewed_topic")
         eligibility = packet
         if not direct:
-            if not prior:
+            request = _request(prior, query)
+            if not request:
                 return packet
-            text = _followup_text(query)
-            follow = _NEXT.fullmatch(text)
-            back = _BACK.fullmatch(_PAUSES.sub("", text))
-            if not (follow or back):
-                return packet
-            resume = back is not None and not back["later"]
-            if resume and prior.resumed:
-                return packet
-            anchor, noun = prior.anchor, (follow["noun"] or "") if follow else ""
+            resume, noun = request
+            anchor = prior.anchor
             if noun:
-                if anchor.nouns != {noun}:
-                    return packet
                 # The inventory route also fires on demonstratives such as 那几本.
                 # The whole question asks what happened next to this same object.
                 # Keep its independent inventory intact, alongside the pair.
