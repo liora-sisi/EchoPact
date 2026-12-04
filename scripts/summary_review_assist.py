@@ -39,6 +39,17 @@ def _card_points(snapshot, plan, hit):
             for p in checks.card_positions(hit)]
 
 
+def seed_context(snapshot, plan, assistant):
+    """Verify any continuation pointers before letting them supply review context."""
+    tail = plan.get("continuation", {}).get("prior_dialogue", [])
+    if (len(tail) > checks.LOOKBACK or any(type(p) is not int for p in tail)
+            or tail != sorted(set(tail)) or any(p >= plan["jobs"][0]["start"] for p in tail)):
+        raise SummaryError("review_assist_scope_changed")
+    for pos in tail:
+        _point(snapshot, plan, pos)
+        assistant.recent.append(pos)
+
+
 def scan(gateway, directory, *, card=None):
     """No answer key, joined drafts, revision text or reviewed index are used as candidate signals."""
     plan = trial._read(directory / "room-plan.json")
@@ -47,13 +58,7 @@ def scan(gateway, directory, *, card=None):
     assistant = checks.SourceChecks()
     points = []
     with trial.room_snapshot(gateway) as snapshot:
-        tail = plan.get("continuation", {}).get("prior_dialogue", [])
-        if (len(tail) > checks.LOOKBACK or any(type(p) is not int for p in tail)
-                or tail != sorted(set(tail)) or any(p >= plan["jobs"][0]["start"] for p in tail)):
-            raise SummaryError("review_assist_scope_changed")
-        for pos in tail:
-            _point(snapshot, plan, pos)
-            assistant.recent.append(pos)
+        seed_context(snapshot, plan, assistant)
         audit = room._inspect_room(gateway, directory, plan, snapshot=snapshot, assistant=assistant)
         report = assistant.report(audit)
         if card is not None:

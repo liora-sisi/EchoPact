@@ -597,17 +597,19 @@ def audit_room(gateway, directory, plan):
 def triage_room(gateway, directory, plan, *, joined=()):
     """Count each source position once, even when a reviewed edition spans multiple drafts."""
     with trial.room_snapshot(gateway) as snapshot:
-        return _triage(snapshot, directory, plan, joined)
+        queue, _ = collect_reviews(snapshot, directory, plan, joined)
+        return queue
 
 
-def _triage(snapshot, directory, plan, joined):
+def collect_reviews(snapshot, directory, plan, joined, *, assistant=None):
+    """Build the queue and its exact underlying audit in one pass over the same originals."""
     gateway = snapshot.gateway
     batches = []
 
     def observe(case_dir, window, row, corrections):
         batches.append(review_queue.observe(case_dir, window, row, corrections))
 
-    audit = _inspect_room(gateway, directory, plan, observe=observe, snapshot=snapshot)
+    audit = _inspect_room(gateway, directory, plan, observe=observe, snapshot=snapshot, assistant=assistant)
     supplements = []
     for other in joined:
         alternate = trial._read(other / 'room-plan.json')
@@ -616,7 +618,7 @@ def _triage(snapshot, directory, plan, joined):
             raise SummaryError('joined_review_scope_mismatch')
         case_dir, window = _current_job(gateway, other, alternate, alternate['jobs'][0], snapshot=snapshot)
         supplements.append(review_queue.joined_credit(case_dir, window))
-    return review_queue.build(audit, batches, supplements)
+    return review_queue.build(audit, batches, supplements), audit
 
 
 def reviewed_directory(gateway, directory, plan, *, after=-1, limit=8):

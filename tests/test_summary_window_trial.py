@@ -621,6 +621,86 @@ def test_source_checks_do_not_use_the_review_key_or_grant_credit(correction_tria
         assist.scan(gateway, directory)
 
 
+def test_sweep_reports_partial_sources_and_a_shared_followup_across_batches(pilot):
+    from scripts import summary_review_sweep as sweep, summary_room_trial as room
+
+    gateway, pilot_dir, scope = pilot
+    db = pilot_dir.parent / "source #.sqlite3"
+    add_row(db, 5, "蓝" * 240 + "后来换成了紫色。", role="user")
+    add_row(db, 6, "我还以为是铅笔，结果是画笔。", role="user")
+    for pos in range(7, 11):
+        add_row(db, pos, "这里挂一幅画。")
+    add_row(db, 11, "整理展览照片", phase="thoughts")
+    add_row(db, 12, "上传资料", phase="thoughts")
+    add_row(db, 13, "照片其实没传上去。")
+    root = pilot_dir.parent / "rooms" / "more"
+    room.prepare(gateway, root, scope["source"], scope["room"], start=5, count=9)
+    case = room.window_dir(root, 5)
+    w = trial.current(gateway, case)
+    answer = draft(None)
+    facts = answer["events"][0]["facts"]
+    facts[0].update(text="提到颜色和画笔。", evidence_ids=["s1", "s3", "s4", "s5", "s6"])
+    for ref in ("s7", "s8", "s9"):
+        facts.append({**facts[0], "text": "布展完成。", "evidence_ids": [ref],
+                      "event": {"status": "happened", "occurred_at_ref": None}})
+    trial.submit(case, w[0], window=trial.fingerprint(w[0]), provider="human", model="fixture", answer=answer)
+    assert trial.inspect_answer(case, w)[4]
+    result = sweep.screen(gateway, root, at=5)
+    assert result["totals"]["focus"] == 2  # the last window lacks a draft
+    selection = result.pop("selected")
+    assert set(selection["group"]["reasons"]) == {"check_correction", "partial_dialogue", "process_only_outcome"}
+    assert selection["cards"][0]["position"] == 6
+    points = selection["points"]
+    assert [p["position"] for p in points if p["kind"] == "process_only_outcome"] == [11, 12]
+    exact, = [p for p in points if p["kind"] == "partial_dialogue"]
+    assert gateway.expand(exact["expand"])["content"] == "后来换成了紫色。"
+    follow, = [p for p in points if p["kind"] == "next_dialogue"]
+    assert follow["position"] == 13 and len(follow["items"]) == 2
+    assert gateway.expand(follow["expand"])["content"] == "照片其实没传上去。"
+    assert "画笔" not in json.dumps([selection, result], ensure_ascii=False)
+    assert trial.read_trial(case, w)["status"] == "use_original_recall"
+    assert result == sweep.screen(gateway, root)
+    set_owner("fiction-13", "agt-peer", actor="test", db_path=gateway.db_path)
+    with pytest.raises(SummaryError, match="unavailable"):
+        sweep.screen(gateway, root, at=5)
+
+
+def test_sweep_cli_keeps_rooms_separate_preserves_results_and_records_failed_room(correction_trial, monkeypatch, capsys):
+    from scripts import summary_review_sweep as sweep, summary_room_trial as room
+
+    gateway, directory, queue, _, _ = correction_trial
+    root = directory.parent.parent
+    monkeypatch.setattr(cli, "PRIVATE_ROOT", root)
+    monkeypatch.setattr(cli.transport.exam, "PRIVATE_ROOT", root)
+    monkeypatch.setenv("ECHO_PACT_MCP_DB_PATH", gateway.db_path)
+    monkeypatch.setenv("ECHO_PACT_MCP_AGENT_ID", gateway.agent_id)
+    monkeypatch.setattr(cli, "write_model", lambda *a, **kw: pytest.fail("offline review called a model"))
+    args = ["--trial", directory.name, "--show", "2"]
+    assert sweep.main(["--trial", "absent", *args]) == 1
+    bad, good = map(json.loads, capsys.readouterr().out.splitlines())
+    assert bad["error"] and "windows" not in bad
+    assert good["focus"] == 1 and not good["semantic_approval_granted"]
+    assert not list(directory.glob("review-sweep-*.json"))
+    assert sweep.main([*args, "--at", "5", "--save"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["fingerprint"] == good["fingerprint"]
+    assert data["selected"]["cards"][0]["position"] == 6
+    path, = directory.glob("review-sweep-*.json")
+    saved = trial._read(path)
+    assert saved["queue"] == trial.fingerprint(queue) and "selected" not in saved
+    assert "台灯" not in path.read_text(encoding="utf-8")
+    assert trial.fingerprint(saved) == data["fingerprint"]
+    assert not (room.window_dir(directory, 5) / "review.json").exists()
+    assert sweep.main([*args, "--save"]) == 0
+    capsys.readouterr()
+    path.write_bytes(b"preserve fixture")
+    assert sweep.main([*args, "--save"]) == 1
+    assert path.read_bytes() == b"preserve fixture"
+    for extra in (["--trial", directory.name], ["--joined", "no-parent", "other"], ["--rotation", "-1"]):
+        with pytest.raises(SystemExit):
+            sweep.main([*args, *extra])
+
+
 def test_source_checks_distinguish_an_actual_pair_from_neighbours_and_self_reports():
     from backend.memory import summary_review_assist as checks
 
@@ -843,6 +923,10 @@ def test_triage_credits_reviewed_join_only_for_exact_current_windows(pilot):
     assert [w["start"] for w in queue["reviewed"]] == [3, 11]
     assert queue["groups"][0]["reviewed_context"] == [11]
     assert [w["start"] for w in queue["groups"][0]["windows"]] == [19]
+    from scripts import summary_review_sweep as sweep
+    order = sweep.screen(gateway, root, joined=[joined])
+    assert order["totals"]["reviewed"] == 2 and order["totals"]["pending"] == 1
+    assert order["focus"][0]["reviewed_context"] == [11]
     with pytest.raises(SummaryError, match="joined_review_scope_mismatch"):
         room.triage_room(gateway, root, plan, joined=[joined, joined])
     sub = root.with_name("sub")
