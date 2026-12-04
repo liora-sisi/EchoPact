@@ -58,6 +58,17 @@ def branch_fingerprint(conn, scope, *, before=None):
     return revision.hexdigest()
 
 
+def ends_turn(conn, principal, scope, position):
+    """Only the end of a branch or a unique, readable next user closes a reply."""
+    following = conn.execute("SELECT b.position,r.id,r.role " + BRANCH_ROWS
+                             + " AND b.position>? ORDER BY b.position LIMIT 2", (*scope, position)).fetchall()
+    if not following:
+        return True
+    pos, row_id, role = following[0]
+    return (pos == position + 1 and (len(following) == 1 or following[1][0] != pos)
+            and can_read_record(conn, principal, row_id) and role == "user")
+
+
 def _cues(value):
     result = set()
     for word in WORDS.findall(unicodedata.normalize("NFKC", value).casefold()):

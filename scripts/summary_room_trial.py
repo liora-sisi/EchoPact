@@ -15,7 +15,7 @@ import threading
 from backend.mcp.readonly_server import ReadonlyGateway
 from backend.memory import summary_window_trial as trial
 from backend.memory import summary_review_queue as review_queue
-from backend.memory.reviewed_topics import branch_fingerprint
+from backend.memory.reviewed_topics import branch_fingerprint, ends_turn
 from backend.memory.summary_review_assist import LOOKBACK
 from backend.memory.caretaker_summary import SummaryError
 from backend.memory.identity import can_read_record, visible_record_rowids_query
@@ -82,7 +82,7 @@ def _publish_plan(directory, plan, manifests):
 
 def _ordered_room(snapshot, source, room):
     rows = snapshot.conn.execute('''SELECT b.branch_id,b.position,r.id,length(r.content) AS chars,
-            r.verified,r.authority,r.conflict_group_id
+            r.verified,r.authority,r.conflict_group_id,r.role,r.source_ref
         FROM records_v1 r LEFT JOIN records_v1_branch_memberships b ON b.record_rowid=r.id
         WHERE r.conversation_id=? AND r.source_kind=? ORDER BY b.position,r.id''', (room, source)).fetchall()
     if not rows or rows[0]['position'] is None or len({r['branch_id'] for r in rows}) != 1:
@@ -119,19 +119,57 @@ def _prepare(snapshot, directory, source, room, rows, start, count, *, continuat
     return _publish_plan(directory, plan, manifests)
 
 
+def _window_counts(rows, source, edition, *, closed_end):
+    """Plan within this disjoint range. Already frozen editions retain their exact cuts."""
+    turns = edition == trial.EDITION and source == 'chatgpt-official-export-v1'
+    regular = trial.MAX_WINDOW_RECORDS
+    maximum = trial.MAX_TURN_RECORDS if turns else regular
+    n = len(rows)
+    protected = set()
+    if turns:
+        # Even a range ending at a withheld record can keep its visible prefix
+        # together. Only a confirmed end of turn can earn the extra slots.
+        for start, row in enumerate(rows):
+            if row['role'] != 'user':
+                continue
+            end = start + 1
+            while end < n and rows[end]['role'] == 'assistant':
+                end += 1
+            if end - start > maximum or sum(r['chars'] for r in rows[start:end]) > trial.MAX_SOURCE_CHARS:
+                continue
+            closed = closed_end if end == n else rows[end]['role'] == 'user'
+            if end - start <= regular or (closed and trial.closes_reply(rows[start:end], source)):
+                protected.update(range(start + 1, end))
+
+    offset = 0
+    while offset < n:
+        chars = count = 0
+        for end in range(offset + 1, min(n, offset + maximum) + 1):
+            chars += rows[end - 1]['chars']
+            if chars > trial.MAX_SOURCE_CHARS:
+                break
+            if end in protected:
+                continue
+            if end - offset > regular:
+                if not (closed_end if end == n else rows[end]['role'] == 'user'):
+                    continue
+                if not trial.closes_reply(rows[offset:end], source):
+                    continue
+            count = end - offset
+        if not count:
+            raise SummaryError('whole_record_exceeds_window_limit')
+        yield count
+        offset += count
+
+
 def _stage(snapshot, source, room, rows, selection, *, edition=trial.EDITION, continuation=None):
     """Check a consecutive range before publishing. Keep hashes and links, never bodies."""
     branch, first = rows[0]['branch_id'], rows[0]['position']
     jobs, manifests, offset = [], [], 0
-    while offset < len(rows):
-        window_count = chars = 0
-        for row in rows[offset:offset+trial.MAX_WINDOW_RECORDS]:
-            if chars + row['chars'] > trial.MAX_SOURCE_CHARS:
-                break
-            window_count += 1
-            chars += row['chars']
-        if not window_count:
-            raise SummaryError('whole_record_exceeds_window_limit')
+    closed_end = (len(rows) > trial.MAX_WINDOW_RECORDS and edition == trial.EDITION
+                  and source == 'chatgpt-official-export-v1'
+                  and ends_turn(snapshot.conn, snapshot.gateway.agent_id, (branch, room, source), rows[-1]['position']))
+    for window_count in _window_counts(rows, source, edition, closed_end=closed_end):
         window_start = first + offset
         selector = dict(source=source, room=room, branch=branch, start=window_start, count=window_count)
         manifest, _, prepared = trial.load_window(snapshot.gateway, selector, edition=edition, snapshot=snapshot)

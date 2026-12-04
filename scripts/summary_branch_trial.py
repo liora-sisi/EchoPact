@@ -36,7 +36,7 @@ def _tree(view, key):
     paths, members = defaultdict(list), defaultdict(list)
     identities, parents = {}, {}
     rows = view.conn.execute("""SELECT b.branch_id,b.position,r.id,r.record_id,length(r.content) AS chars,
-            r.verified,r.authority,r.conflict_group_id
+            r.verified,r.authority,r.conflict_group_id,r.role,r.source_ref
         FROM records_v1 r LEFT JOIN records_v1_branch_memberships b ON b.record_rowid=r.id
         WHERE r.conversation_id=? AND r.source_kind=? ORDER BY b.branch_id,b.position,r.id""", (key, SOURCE))
     for row in rows:
@@ -87,11 +87,35 @@ def _segments(tree, added):
                 yield scope, list(rows)
 
 
+def _writer_edition(directory):
+    path = directory / "branch-plan.json"
+    if not path.is_file():
+        return trial.EDITION
+    saved = trial._read(path)
+    if "writer_edition" in saved:
+        if saved["writer_edition"] != trial.EDITION:
+            raise SummaryError("unknown_branch_writer_edition")
+        return trial.EDITION
+    # v4-v6 shared one unversioned branch plan format. Recover the actual
+    # writer from the first frozen child instead of guessing the newest one.
+    first = saved["segments"][0]
+    if not re.fullmatch(r"fork-[a-f0-9]{32}", first["trial"]):
+        raise SummaryError("unknown_branch_writer_edition")
+    child = directory.parent / first["trial"]
+    job = room.load_plan(child, first["plan"])["jobs"][0]
+    manifest = trial._read(room.window_dir(child, job["start"]) / "window.json")
+    if (trial.fingerprint(manifest) != job["window"]
+            or manifest["edition"] not in (trial.DISPLAY_EDITION, trial.NOTES_EDITION, trial.CUTOFF_EDITION)):
+        raise SummaryError("unknown_branch_writer_edition")
+    return manifest["edition"]
+
+
 def prepare(earlier, gateway, directory, key, *, save=False):
     """Validate both trees and every new window before publishing the first child."""
     if earlier.agent_id != gateway.agent_id or not key.startswith("chatgpt-official:"):
         raise SummaryError("official_history_required")
     staged, segments, seen = [], [], set()
+    edition = _writer_edition(directory)
     with trial.room_snapshot(earlier) as past, trial.room_snapshot(gateway) as current:
         old, now = _tree(past, key), _tree(current, key)
         if len(now.paths) < 2:
@@ -106,7 +130,7 @@ def prepare(earlier, gateway, directory, key, *, save=False):
             selection = dict(start=start, count=len(rows))
             context = dict(prior_dialogue=_prior_dialogue(now, scope[0], start), branches=scope,
                            previous_tree=previous, current_tree=revision, on_current=now.current in scope)
-            plan, manifests = room._stage(current, SOURCE, key, rows, selection, continuation=context)
+            plan, manifests = room._stage(current, SOURCE, key, rows, selection, continuation=context, edition=edition)
             links = [link["record_id"] for m in manifests for link in m["links"].values()]
             if links != [r["record_id"] for r in rows] or seen.intersection(links):
                 raise SummaryError("branch_window_mismatch")
@@ -125,6 +149,8 @@ def prepare(earlier, gateway, directory, key, *, save=False):
                 side_only=sum(now.current not in now.members[rid] for rid in added),
                 windows=sum(s["windows"] for s in segments), segments=segments,
                 reserved_usd=str(sum(Decimal(p["reserved_usd"]) for _, p, _ in staged)))
+    if edition == trial.EDITION:
+        info["writer_edition"] = edition
     if save and staged:
         path = directory / "branch-plan.json"
         if path.exists() and trial._read(path) != info:

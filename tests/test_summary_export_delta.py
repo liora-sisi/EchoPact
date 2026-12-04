@@ -175,6 +175,18 @@ def test_new_branches_keep_every_position_and_split_at_each_fork(tmp_path):
         room.prepare(after, tmp_path / "whole", SOURCE, ROOM)
 
 
+@pytest.mark.parametrize("edition", [trial.DISPLAY_EDITION, trial.NOTES_EDITION, trial.CUTOFF_EDITION])
+def test_unmarked_fork_plans_recover_original_writer_from_immutable_child(tmp_path, monkeypatch, edition):
+    old = official(tmp_path, "a", ["看展。"])
+    new = official(tmp_path, "b", ["看展。", "看油画。", "看雕塑。"], paths=[[0, 1], [0, 2]])
+    directory = tmp_path / "rooms" / "forked"
+    with monkeypatch.context() as patch:
+        patch.setattr(forks, "_writer_edition", lambda path: edition)
+        original = forks.prepare(old, new, directory, ROOM, save=True)
+    assert "writer_edition" not in original
+    assert forks.prepare(old, new, directory, ROOM, save=True) == original
+
+
 def test_branch_identity_can_rotate_but_the_earlier_tree_must_survive(tmp_path):
     old = ["借书。", "周五去。", "周六去。"]
     before = official(tmp_path, "a", old, paths=[[0, 1], [0, 2]])

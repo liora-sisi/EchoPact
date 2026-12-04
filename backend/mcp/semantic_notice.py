@@ -9,7 +9,6 @@ import re
 from backend.memory import reviewed_topics as topics
 from backend.memory import semantic_incremental as vectors
 from backend.memory import semantic_shadow as core
-from backend.memory.identity import can_read_record
 from backend.memory.query_caretaker import assess_question
 from backend.memory.quote_window import starts_correction
 from backend.memory.recent_handoff import NO_LOOKUP
@@ -60,16 +59,8 @@ def _groups(conn, agent, window, rows):
         # A window may end at a preliminary reply. Check the boundary, never
         # read or embed the next turn's content to complete a partial answer.
         scope = window["branch"], window["room"], window["source"]
-        following = conn.execute("SELECT b.position,r.id,r.role " + topics.BRANCH_ROWS
-                                 + " AND b.position>? ORDER BY b.position LIMIT 2",
-                                 (*scope, rows[-1]["position"])).fetchall()
-        if not following:
+        if topics.ends_turn(conn, agent, scope, rows[-1]["position"]):
             yield tuple(current)
-        else:
-            position, row_id, role = following[0]
-            if (position == rows[-1]["position"] + 1 and (len(following) == 1 or following[1][0] != position)
-                    and can_read_record(conn, agent, row_id) and role == "user"):
-                yield tuple(current)
 
 
 def _inventory(conn, agent, index):

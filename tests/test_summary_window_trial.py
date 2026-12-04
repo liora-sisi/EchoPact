@@ -634,7 +634,15 @@ def test_sweep_reports_partial_sources_and_a_shared_followup_across_batches(pilo
     add_row(db, 12, "上传资料", phase="thoughts")
     add_row(db, 13, "照片其实没传上去。")
     root = pilot_dir.parent / "rooms" / "more"
-    room.prepare(gateway, root, scope["source"], scope["room"], start=5, count=9)
+    # The new planner keeps this reply intact. Replay an already frozen eight-row
+    # cut to keep exercising cross-window follow-ups in the existing cabinet.
+    with trial.room_snapshot(gateway) as view:
+        rows = room._ordered_room(view, scope["source"], scope["room"])[2:]
+        old, manifests = room._stage(view, scope["source"], scope["room"], rows,
+                                     {"start": 5, "count": 9}, edition=trial.CUTOFF_EDITION)
+    assert [job["count"] for job in old["jobs"]] == [8, 1]
+    room._publish_plan(root, old, manifests)
+    assert room.prepare(gateway, root, scope["source"], scope["room"], start=5, count=9) == old
     case = room.window_dir(root, 5)
     w = trial.current(gateway, case)
     answer = draft(None)
