@@ -485,6 +485,7 @@ def _inspect_room(gateway, directory, plan, *, observe=None, snapshot=None, assi
     groups, missing_phases, issues = Counter(), Counter(), Counter()
     required_phases = Counter()
     activity_originals = 0
+    annotated = Counter()
     correction_target_count = 0
     source_reviews = Counter()
     details, cited_spans, source_records, source_chars = [], 0, 0, 0
@@ -506,7 +507,8 @@ def _inspect_room(gateway, directory, plan, *, observe=None, snapshot=None, assi
                 row['reason'] = result.get('reason', result['state'])
         else:
             try:
-                receipt, audit, _, diagnostics, eligible = trial.inspect_answer(case_dir, window)
+                first = trial.inspect_answer(case_dir, window)
+                receipt, audit, _, diagnostics, eligible = first
             except SummaryError as exc:
                 row.update(state='invalid_draft', reason=str(exc))
                 issues[str(exc)] += 1
@@ -521,7 +523,15 @@ def _inspect_room(gateway, directory, plan, *, observe=None, snapshot=None, assi
                         cited_spans += 1
                 missing = diagnostics['uncited_records']
                 phases = [sources[rid]['phase'] or sources[rid]['role'] for rid in missing]
-                required_phases.update(phases)
+                effective = first
+                if not (case_dir / 'revised-answer.json').is_file():
+                    effective = trial.with_process_notes(case_dir, window, first)
+                attached = effective[0].get('process_notes')
+                if attached:
+                    row['process_appendix'] = trial.fingerprint(attached)
+                    annotated.update(windows=1, records=len(missing), notes=len(attached['entries']))
+                else:
+                    required_phases.update(phases)
                 original_only = []
                 for rid in audit['review']['uncited_records']:
                     kind = trial.process_record_kind(sources[rid])
@@ -531,6 +541,8 @@ def _inspect_room(gateway, directory, plan, *, observe=None, snapshot=None, assi
                     if kind == 'activity_label':
                         pointer = {**pointer, 'delivery': 'original_activity', 'id': rid}
                         activity_originals += 1
+                    elif attached and rid in missing:
+                        pointer = {**pointer, 'delivery': 'process_note', 'id': rid}
                     missing_phases[pointer['phase'] or pointer['role']] += 1
                     original_only.append(pointer)
                 codes = [item.get('code', name) if isinstance(item, dict) else name
@@ -562,7 +574,7 @@ def _inspect_room(gateway, directory, plan, *, observe=None, snapshot=None, assi
                 review = case_dir / 'review.json'
                 if review.is_file():
                     verdict = trial._read(review)
-                    if verdict['answer'] == row['first_answer']:
+                    if verdict['answer'] == trial.fingerprint(effective[0]):
                         source_reviews['first_pass' if verdict['passed'] else 'first_fail'] += 1
         if (case_dir / 'revision-review.json').is_file():
             if trial.read_trial(case_dir, window).get('reviewed_for_window'):
@@ -582,6 +594,8 @@ def _inspect_room(gateway, directory, plan, *, observe=None, snapshot=None, assi
                   still_requires_citation_by_phase=dict(required_phases),
                   diagnostic_counts=dict(issues), exact_cited_spans=cited_spans, source_reviews=dict(source_reviews),
                   adjacent_correction_pairs=len(adjacent_corrections), correction_targets_to_review=correction_target_count)
+    if annotated:
+        totals['process_appendix'] = dict(annotated)
     return dict(schema='echo-room-summary-source-audit-v4', plan=trial.fingerprint(plan), totals=totals,
                 first_drafts=details, adjacent_correction_reviews=adjacent_corrections, semantic_approval_granted=False)
 
@@ -642,8 +656,9 @@ def reviewed_directory(gateway, directory, plan, *, after=-1, limit=8):
             if len(pages) == limit:
                 return {'windows': pages, 'next_after': pages[-1]['start'], 'original_recall_available': True}
             entry = {'start': job['start'], 'trial': case_dir.name, 'edition': card['edition'], 'events': card['events']}
-            if 'process_record_count' in card:
-                entry['process_record_count'] = card['process_record_count']
+            for key in ('process_record_count', 'process_note_count'):
+                if key in card:
+                    entry[key] = card[key]
             pages.append(entry)
     return {'windows': pages, 'next_after': None, 'original_recall_available': True}
 

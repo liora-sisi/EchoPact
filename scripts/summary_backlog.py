@@ -38,7 +38,7 @@ def _state(view, case):
     if (case / ("revision-review.json" if revised else "review.json")).exists():
         return "repair"
     try:
-        eligible = trial.inspect_answer(case, window, revised=revised)[-1]
+        eligible = trial.checked_answer(case, window, revised=revised)[-1]
     except SummaryError:
         return "repair"
     return "draft" if eligible else "repair"

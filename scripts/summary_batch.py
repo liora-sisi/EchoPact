@@ -56,7 +56,9 @@ def attempted(case):
                or p.name == "room-result.json" for p in case.iterdir())
 
 
-def segment(view, key, tree, rows, revision):
+def segment(view, key, tree, rows, revision, *, edition=trial.EDITION):
+    if edition not in {trial.DISPLAY_EDITION, trial.EDITION}:
+        raise SummaryError("unknown_batch_writer_edition")
     scope = tree.members[rows[0]["record_id"]]
     start = rows[0]["position"]
     if any(row["branch_id"] != scope[0] or tree.members[row["record_id"]] != scope for row in rows):
@@ -75,8 +77,10 @@ def segment(view, key, tree, rows, revision):
         prior.append(pos)
     context = dict(prior_dialogue=prior[::-1], branches=scope,
                    current_tree=revision, on_current=tree.current in scope)
+    if edition != trial.DISPLAY_EDITION:
+        context["writer_edition"] = edition
     plan, manifests = room._stage(view, branch.SOURCE, key, rows, dict(start=start, count=len(rows)),
-                                  continuation=context)
+                                  edition=edition, continuation=context)
     if ([link["record_id"] for m in manifests for link in m["links"].values()]
             != [row["record_id"] for row in rows]):
         raise SummaryError("branch_window_mismatch")
@@ -143,7 +147,8 @@ def _preflight(gateway, cabinet, stamp, *, for_run=False):
             rows = tree.paths.get(plan["branch"], [])[start:start+count]
             if len(rows) != count or not rows or any(private_reference(view, row) for row in rows):
                 raise SummaryError("summary_batch_sources_changed")
-            expected, manifests = segment(view, key, tree, rows, revision)
+            edition = plan["continuation"].get("writer_edition", trial.DISPLAY_EDITION)
+            expected, manifests = segment(view, key, tree, rows, revision, edition=edition)
             if expected != plan:
                 raise SummaryError("summary_batch_sources_changed")
             for m in manifests:
@@ -171,6 +176,7 @@ def _preflight(gateway, cabinet, stamp, *, for_run=False):
 
 def _screen(gateway, cabinet, stamp, info, plans):
     results, checks, first, gaps = Counter(), Counter(), Counter(), Counter()
+    appendix = Counter()
     details = []
     for ref, plan in zip(info["segments"], plans):
         child = cabinet / ref["trial"]
@@ -189,10 +195,14 @@ def _screen(gateway, cabinet, stamp, info, plans):
         checks.update({k: result["totals"][k] for k in ("reviewed", "focus", "sample", "deferred")})
         first.update(audit["totals"]["windows"])
         gaps.update(audit["totals"]["still_requires_citation_by_phase"])
+        appendix.update(audit["totals"].get("process_appendix", {}))
         details.append(dict(ref, sweep=trial.fingerprint(result), audit=result["audit"]))
     if sum(first.values()) + checks["unchecked_windows"] != info["windows"]:
         raise SummaryError("summary_batch_review_incomplete")
     totals = dict(windows=dict(results), screening=dict(checks), first_drafts=dict(first), citation_gaps=dict(gaps))
+    if appendix:
+        totals["process_appendix"] = dict(appendix)
+        totals["ready_with_appendix"] = first["ready_for_source_review"] + appendix["windows"]
     report = dict(schema="echo-summary-batch-check-v1", batch=stamp, segments=details, totals=totals,
                   semantic_approval_granted=False)
     path = cabinet / ("batch-check-" + trial.fingerprint(report) + ".json")

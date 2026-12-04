@@ -169,6 +169,9 @@ def main(argv=None):
         choice.add_argument("--event")
         choice.add_argument("--item")
         command.add_argument("--first", action="store_true", help="Read the preserved first response.")
+    annotate = commands.add_parser("process-notes", help="Read concise notes and their process IDs from stdin.")
+    annotate.add_argument("--answer", required=True, help="Fingerprint from inspect --first.")
+    annotate.add_argument("--save", action="store_true", help="Publish notes separately. Never approve.")
     process = commands.add_parser("process", help="List archived process rows, or read one original page.")
     process.add_argument("--record", help="A row ID returned by this window's process directory.")
     process.add_argument("--offset", type=int, default=0)
@@ -209,8 +212,18 @@ def main(argv=None):
             elif args.command == "review":
                 result = trial.record_review(directory, window, answer_hash=args.answer,
                                              passed=args.verdict == "pass", note=args.note, revised=args.revision)
+            elif args.command == "process-notes":
+                raw = sys.stdin.buffer.read(trial.book.MAX_DRAFT_BYTES+1)
+                if len(raw) > trial.book.MAX_DRAFT_BYTES:
+                    raise SummaryError("oversize_process_notes")
+                result = trial.attach_process_notes(directory, window, answer_hash=args.answer,
+                                                    notes=json.loads(raw.decode("utf-8-sig")), save=args.save)
             elif args.command == "process":
                 result = trial.process_originals(window, record=args.record, offset=args.offset)
+                if args.record is None and (directory / "process-notes.json").is_file():
+                    view = trial.read_trial(directory, window, reviewing=True)
+                    if view.get("reviewed_for_window") and "process_notes" in view:
+                        result["process_notes"] = view["process_notes"]
             else:
                 result = trial.read_trial(directory, window, event=args.event, item=args.item,
                                           reviewing=args.command == "inspect", first_only=args.first)

@@ -19,6 +19,7 @@ from . import summary_event_author_v4 as date_author
 from . import summary_event_author_v5 as author
 from . import summary_event_booklet as book
 from .caretaker_summary import SummaryError
+from .caretaker_summary_v2 import _explicit_dates
 from .identity import IdentityError, can_read_record
 from .quote_window import MESSAGE_CLOCK
 from .records_v1 import _connect_readonly, _content_phase
@@ -28,7 +29,8 @@ from .summary_reading_card import compact, fingerprint
 FIRST_EDITION = "private-contiguous-event-trial-v1"
 BODY_DATES_EDITION = "private-contiguous-event-trial-v2"
 CLOCKS_EDITION = "private-contiguous-event-trial-v3"
-EDITION = "private-contiguous-event-trial-v4"
+DISPLAY_EDITION = "private-contiguous-event-trial-v4"
+EDITION = "private-contiguous-event-trial-v5"
 FIRST_JOINED_EDITION = "private-contiguous-event-trial-joined-v1"
 JOINED_EDITION = "private-contiguous-event-trial-joined-v2"
 JOINED_EDITIONS = {FIRST_JOINED_EDITION, JOINED_EDITION}
@@ -48,6 +50,13 @@ CLOCK_LOOKUP = re.compile(
     r"(?:获取|查询|检查)(?:(?:上海|北京|成都|本地)?当前|当前(?:上海|北京|成都|本地))"
     r"(?:时间(?:信息)?|日期[与和]?时间)")
 TOOL_ACTIVITY = re.compile(r"(?:ran (?:[0-9]{1,3} )?commands?|searched the web)", re.I | re.ASCII)
+_CN_NUMBER = r"(?:[一二两三四五六七八九]|[一二三四五六七八九]?十[一二三四五六七八九]?)"
+_CN_DURATION = re.compile(rf"已?思考了?\s*{_CN_NUMBER}\s*(?:分钟(?:\s*{_CN_NUMBER}\s*秒钟?)?|秒钟?)[。.]?")
+_CLOCK_BADGE = re.compile(
+    r"(?:核对|查询|获取|检查)了?(?:(?:上海|北京|成都|本地)?当前|当前(?:上海|北京|成都|本地))"
+    r"(?:时间(?:戳|信息)?|日期[与和]?时间)")
+_APP = r"(?:Echo Pact(?: Private MCP)?|Personal Context|GitHub|Library|Notion)"
+_APP_BADGE = re.compile(rf"used {_APP}(?:[、和](?:used )?{_APP}){{0,5}}(?:[、和]searched the web)?", re.I | re.ASCII)
 SECRET_MARKER = re.compile(
     r"sk-[A-Za-z0-9_-]{12,}|VENICE_INFERENCE_KEY_\w+|Bearer\s+[\w./+=-]{8,}|"
     r"-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----|gh[pousr]_[\w]{20,}|github_pat_\w+|"
@@ -109,16 +118,20 @@ def _label_leading_clock(spans, record):
             break
 
 
-def process_record_kind(row):
+def process_record_kind(row, *, legacy=False):
     if row["role"] != "assistant" or row["phase"] not in PROCESS_PHASES:
         return None
     text = row["content"].strip()
-    if row["phase"] == "reasoning_recap" and DURATION_BADGE.fullmatch(text):
+    official = row["source_kind"] == "chatgpt-official-export-v1"
+    if row["phase"] == "reasoning_recap" and (DURATION_BADGE.fullmatch(text)
+            or (official and not legacy and _CN_DURATION.fullmatch(text))):
         return "elapsed_time"
-    if row["source_kind"] == "chatgpt-official-export-v1" and row["phase"] == "thoughts":
+    if official and row["phase"] == "thoughts":
         # The export sometimes isolates its English UI tokens for bidirectional display.
         label = text.replace("\u2068", "").replace("\u2069", "")
         if CLOCK_LOOKUP.fullmatch(label) or TOOL_ACTIVITY.fullmatch(label):
+            return "activity_label"
+        if not legacy and (_CLOCK_BADGE.fullmatch(label) or _APP_BADGE.fullmatch(label)):
             return "activity_label"
     return "process_text"
 
@@ -174,7 +187,7 @@ def room_snapshot(gateway):
 
 
 def load_window(gateway, selector, *, edition=EDITION, snapshot=None):
-    if edition not in {FIRST_EDITION, BODY_DATES_EDITION, CLOCKS_EDITION, EDITION, *JOINED_EDITIONS}:
+    if edition not in {FIRST_EDITION, BODY_DATES_EDITION, CLOCKS_EDITION, DISPLAY_EDITION, EDITION, *JOINED_EDITIONS}:
         raise SummaryError("unknown_private_trial_edition")
     if set(selector) != {"source", "room", "branch", "start", "count"}:
         raise SummaryError("invalid_window_selector")
@@ -229,14 +242,19 @@ def load_window(gateway, selector, *, edition=EDITION, snapshot=None):
         prepared["messages"][0]["content"] += (
             "\n单独成行的消息落款只表示发言时间。原文说“你说过”时，保留谁在转述谁；"
             "区分问候语和人的名字。角色清楚时写出发言者或被指的人，不猜姓名。")
-    split_clocks = edition in {CLOCKS_EDITION, EDITION, *JOINED_EDITIONS}
-    label_process = edition in {EDITION, *JOINED_EDITIONS}
+    split_clocks = edition in {CLOCKS_EDITION, DISPLAY_EDITION, EDITION, *JOINED_EDITIONS}
+    label_process = edition in {DISPLAY_EDITION, EDITION, *JOINED_EDITIONS}
     if split_clocks:
         prepared["messages"][0]["content"] += (
             "\nleading_clock 单列了发言开头的钟点，recorded_at 是消息记录时间。写事情发生在哪天，"
             "看 text 里怎样交代。只有留言时间时，事件日期留空，事实句直接写谁做了什么。同一天在正文另有明确依据时，"
             "照常引用正文。")
-    if label_process:
+    if edition == EDITION:
+        prepared["messages"][0]["content"] += (
+            "\nactivity_label、elapsed_time 留在原文附页。逐条核对 process_text 的 s 编号，"
+            "保留原意和出处，同一意图可合引，不硬凑。设想、拟稿、工具标题不能证明已完成，"
+            "结果另引正文。标题核对主语，转述标明归属，问句保留未定。")
+    elif label_process:
         prepared["messages"][0]["content"] += (
             "\n标记为 activity_label 或 elapsed_time 的显示记录可以从原文附页查看，可略写。"
             "工具标题只能说明界面显示了这条活动。其余有字的过程记录仍须读到、保留重要内容及出处。"
@@ -268,7 +286,8 @@ def load_window(gateway, selector, *, edition=EDITION, snapshot=None):
     for row, original in zip(payload["records"], records, strict=True):
         if split_clocks:
             _label_leading_clock(row["spans"], original)
-        if label_process and (kind := process_record_kind(original)) is not None:
+        # Previously funded requests and joined windows must replay byte for byte.
+        if label_process and (kind := process_record_kind(original, legacy=edition != EDITION)) is not None:
             row["process_kind"] = kind
         del row["source_kind"]
         if row["phase"]:
@@ -524,8 +543,96 @@ def repair_preview(directory, window, *, include_draft=False):
     return result
 
 
+def _process_attachment(window, assessment, notes):
+    """Attach separately authored reading notes to complete process originals only.
+
+    The event claims and their evidence are immutable. A note is a reading aid
+    for the process appendix, never proof of an event, its date or its outcome.
+    """
+    manifest, records, prepared = window
+    receipt, audit, _, diagnostics, _ = assessment
+    missing = diagnostics["uncited_records"]
+    by_id = {r["record_id"]: r for r in records}
+    if (not missing or audit["draft"]["status"] != "ok"
+            or any(v for k, v in diagnostics.items() if k != "uncited_records")
+            or any(process_record_kind(by_id[rid]) != "process_text" for rid in missing)):
+        raise SummaryError("only_process_gaps_can_be_annotated")
+    if not isinstance(notes, list) or not 1 <= len(notes) <= len(missing):
+        raise SummaryError("invalid_process_notes")
+    covered, entries = [], []
+    for note in notes:
+        if (not isinstance(note, dict) or set(note) != {"text", "records"}
+                or not isinstance(note["text"], str) or not 1 <= len(note["text"].strip()) <= 160
+                or len(note["text"]) > 160 or SECRET_MARKER.search(note["text"])
+                or not isinstance(note["records"], list) or not note["records"]):
+            raise SummaryError("invalid_process_notes")
+        sources, dates = [], set()
+        for rid in note["records"]:
+            if not isinstance(rid, str) or rid not in missing:
+                raise SummaryError("invalid_process_source")
+            row = by_id[rid]
+            link = manifest["links"][rid]
+            if hashlib.sha256(row["content"].encode()).hexdigest() != link["sha256"]:
+                raise SummaryError("original_fingerprint_mismatch")
+            dates.update(d["date"] for d in prepared["date_catalog"].values()
+                         if d["record_id"] == rid and not _is_message_clock(row["content"], d["date_start"]))
+            covered.append(rid)
+            sources.append(dict(id=rid, phase=row["phase"], position=link["position"],
+                                record_id=link["record_id"], expected_content_sha256=link["sha256"],
+                                offset=0, length=len(row["content"])))
+        if not _explicit_dates(note["text"]) <= dates:
+            raise SummaryError("unsupported_process_note_date")
+        entries.append(dict(text=note["text"], sources=sources))
+    if covered != missing:
+        raise SummaryError("process_notes_require_all_sources_in_order")
+    return dict(schema="echo-process-notes-v1", window=fingerprint(manifest),
+                answer=fingerprint(receipt), entries=entries)
+
+
+def attach_process_notes(directory, window, *, answer_hash, notes, save=False):
+    """Prepare or publish one immutable appendix. This never writes a review."""
+    assessment = inspect_answer(directory, window)
+    if fingerprint(assessment[0]) != answer_hash:
+        raise SummaryError("wrong_process_note_parent")
+    if any((directory / name).exists() for name in ("revised-answer.json", "review.json")):
+        raise SummaryError("existing_review_or_revision_preserved")
+    attachment = _process_attachment(window, assessment, notes)
+    path = directory / "process-notes.json"
+    if save and not _publish(path, attachment) and _read(path) != attachment:
+        raise SummaryError("existing_process_notes_preserved")
+    return dict(attachment=fingerprint(attachment), records=len(assessment[3]["uncited_records"]),
+                notes=len(notes), saved=save, semantic_approval_granted=False)
+
+
+def with_process_notes(directory, window, assessment):
+    """Bind the review to the answer and every exact note. Keep the raw audit intact."""
+    path = directory / "process-notes.json"
+    if not path.is_file():
+        return assessment
+    receipt, audit, booklet, diagnostics, _ = assessment
+    try:
+        saved = _read(path)
+        notes = [dict(text=e["text"], records=[s["id"] for s in e["sources"]]) for e in saved["entries"]]
+        expected = _process_attachment(window, assessment, notes)
+        if fingerprint(saved) != fingerprint(expected):
+            raise SummaryError("process_notes_changed")
+    except (KeyError, TypeError, ValueError, OSError) as exc:
+        raise SummaryError("process_notes_changed") from exc
+    # All and only the missing process records are present, and no other
+    # diagnostic can be cleared by this path. The original audit is available
+    # via inspect --first. Ordinary use still needs a separate source review.
+    checked = dict(receipt, process_notes=expected)
+    return checked, audit, booklet, dict(diagnostics, uncited_records=[]), True
+
+
+def checked_answer(directory, window, *, revised=False):
+    assessment = inspect_answer(directory, window, revised=revised)
+    # A later revision must be checked on its own, even if the original had notes.
+    return assessment if revised else with_process_notes(directory, window, assessment)
+
+
 def record_review(directory, window, *, answer_hash, passed, note, revised=False):
-    receipt, _, _, _, eligible = inspect_answer(directory, window, revised=revised)
+    receipt, _, _, _, eligible = checked_answer(directory, window, revised=revised)
     if (fingerprint(receipt) != answer_hash or not isinstance(passed, bool) or not isinstance(note, str)
             or not 1 <= len(note.strip()) <= 1200 or SECRET_MARKER.search(note)):
         raise SummaryError("invalid_review")
@@ -546,7 +653,8 @@ def read_trial(directory, window, *, event=None, item=None, reviewing=False, fir
     if not revised and not (directory / "first-answer.json").is_file():
         return {"status": "use_original_recall", "reason": "no_summary", **supplement}
     try:
-        receipt, audit, booklet, diagnostics, eligible = inspect_answer(directory, window, revised=revised)
+        inspect = inspect_answer if first_only else checked_answer
+        receipt, audit, booklet, diagnostics, eligible = inspect(directory, window, revised=revised)
     except SummaryError as exc:
         return {"status": "use_original_recall", "reason": str(exc), **supplement}
     review_path = directory / ("revision-review.json" if revised else "review.json")
@@ -589,6 +697,10 @@ def read_trial(directory, window, *, event=None, item=None, reviewing=False, fir
         for key in ("relations", "global_uncertainties", "declared_gaps", "structural_errors", "history_refs"):
             if not packet.get(key):
                 packet.pop(key, None)
+    if "process_notes" in receipt and not (event or item):
+        packet["process_note_count"] = len(receipt["process_notes"]["entries"])
+        if reviewing:
+            packet["process_notes"] = receipt["process_notes"]["entries"]
     packet["edition"] = "reviewer_revision" if revised else "first_answer"
     packet.setdefault("status", "trial_directory")
     if accepted and packet["status"] == "unapproved_preview":

@@ -11,7 +11,7 @@ from .quote_window import starts_correction
 # One work item may have several reasons. Preserve them even when an earlier
 # reason decides the reading order.
 PRIORITY = ("recover_originals", "dialogue_gap", "correction", "fact_or_structure",
-            "process_gap", "ordinary_review")
+            "process_gap", "check_process_notes", "ordinary_review")
 
 
 def _members(window):
@@ -43,7 +43,9 @@ def observe(directory, window, row, corrections):
     if missing is not None:
         reasons.add("recover_originals")
     else:
-        missing = [p for p in row["uncited_originals"] if p.get("delivery") != "original_activity"]
+        missing = [p for p in row["uncited_originals"] if p.get("delivery") not in {"original_activity", "process_note"}]
+        if row.get("process_appendix"):
+            reasons.add("check_process_notes")
         for p in missing:
             process = p["role"] == "assistant" and p["phase"] in trial.PROCESS_PHASES
             reasons.add("process_gap" if process else "dialogue_gap")
