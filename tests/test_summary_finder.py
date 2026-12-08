@@ -11,7 +11,8 @@ from test_summary_window_trial import draft, pilot, add_row
 
 def example(pilot, *, name="one", start=5, text="小鹿给雨伞画上星河，作品名是《银河雨伞》。"):
     gateway, root, scope = pilot
-    add_row(Path(gateway.db_path), start, text)
+    if text is not None:
+        add_row(Path(gateway.db_path), start, text)
     case = root.parent / name
     trial.freeze(gateway, case, dict(scope, start=start, count=1))
     w = trial.current(gateway, case)
@@ -55,3 +56,22 @@ def test_experiment_preserves_existing_request_and_sources(pilot):
     assert old["links"] == new["links"] and old["wire_sha256"] != new["wire_sha256"]
     assert before["messages"][1] == after["messages"][1]
     assert "全窗正文预算" in cli._request(after, "deepseek", "test")["messages"][0]["content"]
+
+
+def test_disputed_original_blocks_a_different_object_with_shared_words(pilot):
+    gateway = pilot[0]
+    original = "不对，小鹿把雨伞留在蓝莓花店，并没有拿走。"
+    add_row(Path(gateway.db_path), 5, "小鹿给雨伞画了星河，画展已经结束。")
+    add_row(Path(gateway.db_path), 6, original)
+    other = example(pilot, text=None)
+    changed = example(pilot, name="two", start=6, text=None)
+    with trial.room_snapshot(gateway) as view:
+        queries = ["小鹿雨伞留在蓝莓花店吗", "小鹿雨伞留在蓝莓花店99", "小鹿雨伞还是蓝莓花店"]
+        assert finder.compare(view, [other], queries)["suggestions"][0]
+        result = finder.compare(view, [other, changed], queries)
+    assert result["suggestions"] == [None] * 3
+    point, number, choice = result["context_pointers"]
+    assert number is choice is None
+    assert point["record_id"] == "fiction-6" and "quote" not in point
+    assert original[point["offset"]:point["offset"] + point["length"]] in queries[0]
+    assert result["original_recall_required"] and not result["semantic_approval_granted"]

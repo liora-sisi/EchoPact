@@ -31,6 +31,7 @@ def main():
     result = inspect(gateway, cabinet, args.batch, questions)
     if not args.show_originals:
         result["suggestions"] = [bool(item) for item in result["suggestions"]]
+        result["context_pointers"] = [bool(item) for item in result["context_pointers"]]
     print(json.dumps(result, ensure_ascii=False))
 
 

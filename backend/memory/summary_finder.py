@@ -15,6 +15,38 @@ def _distinct(terms):
     return any(set(a).isdisjoint(b) for a in terms for b in terms)
 
 
+def _phrase_index(inventory, queries, cues):
+    """Collect exact original anchors before excluding disputed summary events."""
+    wanted = {}
+    for i, (query, terms) in enumerate(zip(queries, cues)):
+        if any(t.isdigit() for t in terms):
+            continue  # Preserve strict number constraints on the existing path.
+        for phrase in re.findall(r"(?=([\u3400-\u9fff]{4}))", query):
+            if all(phrase[k:k + 2] in terms for k in range(3)):
+                wanted.setdefault(phrase, set()).add(i)
+    matches = [{} for _ in queries]
+    if not wanted:
+        return matches
+    for window, _ in inventory:
+        for row in window[1]:
+            if trial.process_record_kind(row) is not None:
+                continue
+            link = window[0]["links"][row["record_id"]]
+            text = row["content"]
+            # Index only question fragments. Do not retain the record or its prose.
+            for start in range(len(text) - 3):
+                phrase = text[start:start + 4]
+                for i in wanted.get(phrase, ()):
+                    found = matches[i].setdefault(phrase, {})
+                    if len(found) < 2 and link["record_id"] not in found:
+                        nearby = text[max(0, start - 58):start + 62]
+                        support = len(cues[i] & _cues(nearby))
+                        pointer = dict(record_id=link["record_id"], expected_content_sha256=link["sha256"],
+                                       offset=start, length=4)
+                        found[link["record_id"]] = (support, pointer)
+    return matches
+
+
 def _rank(window, answer, cues, frequency, count, required, clauses):
     records = {r["record_id"]: r for r in window[1]}
     catalog = window[2]["catalog"]
@@ -122,12 +154,23 @@ def compare(snapshot, cases, queries):
                 key = (receipt["window"], point["record_id"], point["offset"])
                 if key not in hits or hits[key][0] < rank:
                     hits[key] = (rank, dict(point, window=receipt["window"]))
-    results = []
-    for hits in matches:
+    results, context = [], []
+    for hits, fragments in zip(matches, _phrase_index(inventory, queries, cues)):
+        # Do not promote a weaker match when a correction or update hid the
+        # only occurrence of a distinctive phrase. Return a location, not a verdict.
+        unique = {term: next(iter(refs.values())) for term, refs in fragments.items() if len(refs) == 1}
+        strongest = max((score for score, _ in unique.values()), default=0)
+        anchors = {term: p for term, (score, p) in unique.items() if score == strongest}
+        if unique:
+            hits = {key: item for key, item in hits.items()
+                    if any(term in item[1]["quote"] for term in anchors)}
         order = sorted(hits.values(), key=lambda x: x[0], reverse=True)
         if not order or (len(order) > 1 and order[0][0] == order[1][0]):
             results.append(None)
+            by_record = {p["record_id"]: p for p in anchors.values()}
+            context.append(next(iter(by_record.values())) if len(by_record) == 1 else None)
         else:
             results.append(order[0][1])
-    return dict(checked=checked, skipped=skipped, suggestions=results,
+            context.append(None)
+    return dict(checked=checked, skipped=skipped, suggestions=results, context_pointers=context,
                 original_recall_required=True, semantic_approval_granted=False)
