@@ -127,12 +127,17 @@ def _ref_hash(hasher, row_id, rid, sha, spans):
 
 
 def _scan_vectors(conn, state, hasher, query=None):
-    """Read at most one matrix block at a time. Keep one float per unique vector."""
+    """Verify each block once, keeping one float per unique vector and query."""
     import numpy as np
     count = state["encoded"] + state["reused"]
     if conn.execute("SELECT count(*) FROM vectors").fetchone()[0] != count or count > state["chunks"]:
         raise Error("invalid_vector_count")
-    scores = np.empty(count + 1, dtype="<f4") if query is not None else None
+    scores = None
+    if query is not None:
+        if query.ndim not in (1, 2) or (query.ndim == 2 and not 1 <= len(query) <= 3):
+            raise Error("invalid_vector_query_count")
+        queries = np.atleast_2d(query)
+        scores = np.zeros((len(queries), count + 1), dtype="<f4")
     cursor = conn.execute("SELECT id,key,value,checksum FROM vectors ORDER BY id")
     pos = 1
     while rows := cursor.fetchmany(SCAN_BATCH):
@@ -143,10 +148,11 @@ def _scan_vectors(conn, state, hasher, query=None):
             pos += 1
         if scores is not None:
             matrix = np.frombuffer(b"".join(r[2] for r in rows), dtype="<f4").reshape(len(rows), -1)
-            scores[pos-len(rows):pos] = np.einsum("ij,j->i", matrix, query)
-    if hasher.hexdigest() != state["vectors"] or (scores is not None and not np.isfinite(scores[1:]).all()):
+            for dest, vector in zip(scores, queries):
+                dest[pos-len(rows):pos] = np.einsum("ij,j->i", matrix, vector)
+    if hasher.hexdigest() != state["vectors"] or (scores is not None and not np.isfinite(scores).all()):
         raise Error("invalid_vector_digest")
-    return scores
+    return scores[0] if scores is not None and query.ndim == 1 else scores
 
 
 def _occurrences(conn, state, visible, hasher):

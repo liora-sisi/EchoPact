@@ -10,7 +10,8 @@ import re
 from . import semantic_incremental as inc
 from . import semantic_shadow as core
 from .identity import can_read_record, visible_record_rowids_query
-from .query_caretaker import assess_question
+from .query_caretaker import PlannerError, assess_question
+from .semantic_topic_clues import compare_titles
 from .records_v1 import _connect_readonly, _content_phase
 
 MAX_BODIES = 8
@@ -177,6 +178,39 @@ def _rank(db, agent, table, layout, scores, chars, limit):
     return result
 
 
+def _refocus(original, point):
+    for i, group in enumerate(original):
+        for j, current in enumerate(group["pointers"]):
+            if point["record_id"] != current["record_id"]:
+                continue
+            if current["expected_content_sha256"] != point["expected_content_sha256"]:
+                raise inc.Error("invalid_chunk_reference")
+            if (group["anchor"] == j and current["offset"] <= point["offset"]
+                    and point["offset"] + point["length"] <= current["offset"] + current["length"]):
+                return None
+            return dict(group=i, member=j, pointer=point)
+    return None
+
+
+def _interleave(lanes, limit, *, exclude=()):
+    """One shared reading budget. Overlapping source passages never get two slots."""
+    selected, taken, routes = [], set(exclude), []
+    for rank in range(max(map(len, lanes), default=0)):
+        for lane, groups in enumerate(lanes):
+            if rank >= len(groups):
+                continue
+            group = groups[rank]
+            keys = {p["record_id"] for p in group["pointers"]}
+            if not taken.isdisjoint(keys):
+                continue
+            selected.append(group)
+            routes.append((lane, rank + 1))
+            taken.update(keys)
+            if len(selected) == limit:
+                return selected, routes
+    return selected, routes
+
+
 class PassageSearch:
     """Single-owner offline experiment. Reopen on any change of source or generation."""
 
@@ -191,13 +225,33 @@ class PassageSearch:
         self._saved = None
 
     def compare(self, query, limit=10):
+        result = self.compare_many(query, (), limit)
+        return {k: result[k] for k in ("constraints", "passages", "production_accepted")}
+
+    def compare_many(self, query, variants, limit=10, *, reviewed_index=None):
+        """Caller-supplied search hints only. Never return reformulations as evidence."""
         if type(limit) is not int or not 1 <= limit <= 10:
             raise ValueError("invalid_passage_limit")
+        if not isinstance(variants, (tuple, list)) or len(variants) > 2:
+            raise ValueError("invalid_passage_variants")
         reasons = assess_question(query, None)["reasons"]
-        result = dict(constraints=reasons, passages=[], production_accepted=False)
+        result = dict(constraints=reasons, passages=[], production_accepted=False,
+                      original=[], routes=[], lanes=0, extra=[], extra_routes=[], topics="off", focus=None)
         chars = {ord(ch) for ch in query if "\u4e00" <= ch <= "\u9fff"}
         if len(chars) < 8 or set(reasons) - _CHECK or _STOP.search(query):
             return result
+        questions, terms = [query], [chars]
+        for text in variants:
+            try:
+                constraints = assess_question(text, None)["reasons"]
+            except PlannerError:
+                continue
+            codes = {ord(ch) for ch in text if "\u4e00" <= ch <= "\u9fff"}
+            if (len(codes) < 8 or set(constraints) != set(reasons) or _STOP.search(text)
+                    or text.strip() in (s.strip() for s in questions)):
+                continue
+            questions.append(text)
+            terms.append(codes)
         signature = inc._signature(self._source)
         with closing(inc._open(self._index)) as index, closing(_connect_readonly(str(self._source))) as db:
             index.execute("BEGIN")
@@ -206,7 +260,7 @@ class PassageSearch:
             inc._compatible(state, dict(inc._recipe(self._agent, self._encoder), source_sha256=signature[1]))
             if not state["complete"]:
                 raise inc.Error("incomplete_vector_index")
-            q = core.normalized([self._encoder.query(query)], self._encoder.dimensions)[0]
+            q = core.normalized([self._encoder.query(t) for t in questions], self._encoder.dimensions)
             scores = inc._scan_vectors(index, state, hashlib.sha256(), q)
             # Saved positions came from a verified generation, never from an
             # unverified replacement. Recheck source, agent and recipe per call.
@@ -219,7 +273,39 @@ class PassageSearch:
                 layout = _layout(db, self._agent, table, self._ranking)
                 self._saved = ((signature, state), table, layout)
             _, table, layout = self._saved
-            result["passages"] = _rank(db, self._agent, table, layout, scores, chars, limit)
+            lanes = [_rank(db, self._agent, table, layout, row, codes, limit)
+                     for row, codes in zip(scores, terms, strict=True)]
+            result["original"] = lanes[0]
+            result["lanes"] = len(lanes)
+            result["passages"], result["routes"] = _interleave(lanes, limit)
+            # Round-robin is a control, not a safe replacement: it can displace
+            # low-ranked originals. Keep a separate fallback with no overlap,
+            # even with unopened neighbours of the original entries.
+            covered = {p["record_id"] for group in lanes[0] for p in group["pointers"]}
+            # Do not fill empty backup slots by digging down a weak alternate list.
+            backups = [lane[:2] for lane in lanes[1:]]
+            if reviewed_index is not None:
+                try:
+                    suggestions = compare_titles(db, self._agent, reviewed_index, self._encoder,
+                                                 q, query, covered=set())
+                except (ValueError, KeyError, IndexError, TypeError, OSError):
+                    result["topics"] = "unavailable"
+                else:
+                    result["topics"] = "checked"
+                    if suggestions:
+                        point = suggestions[0]["pointers"][0]
+                        if point["record_id"] in covered:
+                            # A title can locate a different line of an existing group.
+                            # Keep the original anchor and never allocate a duplicate slot.
+                            result["focus"] = _refocus(lanes[0], point)
+                            suggestions = []
+                    backups = [suggestions, *backups]
+            slots = min(2, limit) - int(result["focus"] is not None)
+            extra, routes = _interleave(backups, slots, exclude=covered) if slots else ([], [])
+            result["extra"] = extra
+            # Zero denotes the separate title lane, never a rewrite of the question.
+            base = 0 if result["topics"] == "checked" else 1
+            result["extra_routes"] = [(i + base, rank) for i, rank in routes]
         if inc._signature(self._source) != signature:
             self._saved = None
             raise inc.Error("source_changed_during_query")

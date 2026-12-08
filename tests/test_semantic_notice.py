@@ -13,6 +13,8 @@ from backend.mcp.semantic_notice import ReviewedExchanges
 from backend.memory import reviewed_topics as topics
 from backend.memory import semantic_incremental as vectors
 from backend.memory import semantic_shadow
+from backend.memory.semantic_passages import PassageSearch
+from backend.memory.semantic_topic_clues import _pick, compare_titles
 from backend.memory.identity import register_agent, set_owner
 from backend.memory.records_v1 import _connect_readonly, import_record_package
 from scripts import topic_notice_replay as replay
@@ -72,6 +74,54 @@ def shelf(tmp_path):
 
 def listen(chat, text=MEMORY, turn=1, room="room", branch="branch"):
     return chat.listen(text, room=room, branch=branch, turn=turn)
+
+
+def test_shadow_titles_require_cited_original_and_current_permissions(shelf):
+    import numpy as np
+    encoder = FakeEncoder()
+    query = "那次湖畔摄影集的照片到底放到了哪里呀"
+    q = np.asarray([encoder.query(query)])
+    path = shelf.reviewed_topic_index
+    with closing(_connect_readonly(shelf.db_path)) as conn:
+        def find(text, covered):
+            return compare_titles(conn, shelf.agent_id, path, encoder, q, text, covered)
+
+        found, = find(query, set())
+        point, = found["pointers"]
+        assert NAME in shelf.expand(point)["content"]
+        assert NAME not in str(found) and query not in str(found)
+        assert not find(query, {point["record_id"]})
+        assert not find("我喜欢吃烤肉火锅", set())
+        assert not find("折叠内容是什么东西", set())
+    set_owner("fiction-5", "agt-peer", actor="test", db_path=shelf.db_path)
+    with closing(_connect_readonly(shelf.db_path)) as conn:
+        with pytest.raises(ValueError, match="unavailable"):
+            find(query, set())
+
+
+def test_offline_title_failure_keeps_the_original_search(shelf, tmp_path):
+    encoder, path = FakeEncoder(), tmp_path / "vectors"
+    vectors.build(shelf.db_path, shelf.agent_id, path, encoder)
+    runner = PassageSearch(shelf.db_path, shelf.agent_id, path, encoder)
+    question = "咱们那回在湖畔拍的照片后来放到哪儿了呀"
+    old = runner.compare(question)
+    result = runner.compare_many(question, [], reviewed_index=tmp_path / "absent")
+    assert result["topics"] == "unavailable" and result["original"] == old["passages"]
+    assert result["original"] and not result["extra"]
+    direct = runner.compare_many(question, [], reviewed_index=shelf.reviewed_topic_index)
+    assert direct["topics"] == "checked" and direct["original"] == result["original"]
+    assert not direct["extra"]
+
+
+def test_disjunction_prefers_the_cited_comparison_not_the_nearby_echo(monkeypatch):
+    texts = ["去海边拍婚礼照片那天我们穿的是白色礼服。", "白色是样衣，拿走的是蓝色。"]
+    monkeypatch.setattr(topics, "_checked_passage",
+                        lambda conn, agent, scope, p: (texts[p[0]], "user"))
+    window = dict(branch="a", room="r", source="s", start=0, members=[("x", "a"), ("y", "b")])
+    event = dict(spans=[[i, 0, len(s)] for i, s in enumerate(texts)])
+    q = "去海边拍婚礼照片那天我们穿的是白色还是蓝色呀"
+    assert _pick(None, "owner", window, event, q, set())["record_id"] == "y"
+    assert _pick(None, "owner", window, event, q, {"y"})["record_id"] == "x"
 
 
 def test_both_voices_full_reply_no_duplicate_title_or_fold(shelf):

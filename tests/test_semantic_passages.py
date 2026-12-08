@@ -83,6 +83,78 @@ def test_unknown_ranking_rejected_before_read():
         passages.PassageSearch("absent", "owner", "absent", None, ranking="typo")
 
 
+def test_three_phrasings_share_one_verified_scan_and_keep_original(tmp_path, monkeypatch):
+    db, enc, index = corpus(tmp_path), FakeEncoder(), tmp_path / "index"
+    inc.build(db, "owner", index, enc)
+    search = passages.PassageSearch(db, "owner", index, enc)
+    question = "以前咱俩去烧烤店吃的是什么呀"
+    hints = ["还记得那回晚上出去吃串串吗", "咱们去阳台种的香草叫什么呀"]
+    baseline = search.compare(question)
+    scans = []
+    scan = inc._scan_vectors
+
+    def track(conn, state, hasher, query):
+        scans.append(query.shape)
+        return scan(conn, state, hasher, query)
+
+    monkeypatch.setattr(inc, "_scan_vectors", track)
+    got = search.compare_many(question, hints)
+    assert scans == [(3, 2)] and got["lanes"] == 3
+    assert got["original"] == baseline["passages"] and got["original"]
+    assert not got["extra"] and not got["extra_routes"]
+    assert got["passages"][0] == got["original"][0] and got["routes"][0] == (0, 1)
+    assert not got["production_accepted"]
+    assert all(s not in json.dumps(got, ensure_ascii=False) for s in [question, *hints])
+    with sqlite3.connect(index) as conn:
+        conn.execute("UPDATE vectors SET checksum=zeroblob(32) WHERE id=1")
+    with pytest.raises(inc.Error, match="invalid_vector_checkpoint"):
+        search.compare_many(question, hints)
+
+
+def test_interleave_deduplicates_neighbouring_records_and_bounds_reading():
+    def group(*ids):
+        return dict(pointers=[dict(record_id=i) for i in ids])
+
+    original = [group(1, 2), group(3), group(4)]
+    lanes = [original, [group(2, 5), group(6)], [group(7), group(7, 8)]]
+    mixed, routes = passages._interleave(lanes, 4)
+    assert mixed == [original[0], group(7), original[1], group(6)]
+    assert routes == [(0, 1), (2, 1), (0, 2), (1, 2)]
+    assert passages._interleave(lanes, 1) == ([original[0]], [(0, 1)])
+    extra, _ = passages._interleave(lanes[1:], 2, exclude={1, 2, 3, 4})
+    assert extra == [group(7), group(6)]
+
+
+def test_refocus_identifies_a_neighbour_or_tail_without_changing_the_anchor():
+    def point(key, start, size):
+        return dict(record_id=key, expected_content_sha256="sha", offset=start, length=size)
+
+    original = [dict(anchor=1, pointers=[point("older", 0, 10), point("newer", 0, 200)])]
+    assert passages._refocus(original, point("newer", 20, 180)) is None
+    for key, offset, member in [("older", 0, 0), ("newer", 180, 1)]:
+        clue = point(key, offset, 30)
+        assert passages._refocus(original, clue) == dict(group=0, member=member, pointer=clue)
+    assert original[0]["anchor"] == 1
+    with pytest.raises(inc.Error, match="invalid_chunk_reference"):
+        passages._refocus(original, dict(point("older", 0, 4), expected_content_sha256="changed"))
+
+
+def test_rephrasing_cannot_unlock_a_blocked_question_or_relax_constraints(tmp_path):
+    db, enc, index = corpus(tmp_path), FakeEncoder(), tmp_path / "index"
+    inc.build(db, "owner", index, enc)
+    search = passages.PassageSearch(db, "owner", index, enc)
+    q = "咱们以前去烧烤店到底有没有点烤串"
+    other = "咱们以前去烧烤店点了哪些东西"
+    blocked = "别去搜以前在烧烤店里点的东西"
+    assert search.compare_many(blocked, [other])["lanes"] == 0
+    assert search.compare_many("昨天咱俩在烧烤店里吃的是什么", [other])["lanes"] == 0
+    assert search.compare_many(q, [other, blocked])["lanes"] == 1
+    assert search.compare_many(q, [q, q])["lanes"] == 1
+    assert search.compare_many(q, [None, ""])["original"] == search.compare(q)["passages"]
+    with pytest.raises(ValueError, match="invalid_passage_variants"):
+        search.compare_many(q, [q] * 3)
+
+
 def test_no_partial_generation_or_changed_source(tmp_path):
     db, enc, index = corpus(tmp_path), FakeEncoder(), tmp_path / "index"
     q = "咱俩以前讨论过的烤串是什么口味"
