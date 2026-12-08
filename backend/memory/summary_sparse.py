@@ -12,9 +12,10 @@ from .quote_window import starts_correction
 
 FIRST_SPARSE = "private-contiguous-event-trial-v9"
 EXPERIMENT = "private-contiguous-event-trial-v10"
+LAYERED = "private-contiguous-event-trial-v11"
 # The matched trial grew longer. Keep v9 as the default for fresh plans.
 EDITION = FIRST_SPARSE
-EDITIONS = (FIRST_SPARSE, EXPERIMENT)
+EDITIONS = (FIRST_SPARSE, EXPERIMENT, LAYERED)
 LINK = "echo-first-from-response-v1"
 PREVIEW_CHARS = 120
 SHORT = {
@@ -53,6 +54,16 @@ def configure(prepared, chars, *, edition=EDITION):
 
     visit(schema)
     prepared["sparse_schema"] = schema
+    if edition == LAYERED:
+        budget = ("短原文只留必要的一句，不扩写。" if chars <= PREVIEW_CHARS else
+                  f"全窗所有事实正文合计目标约{chars // 5}字，尽量不超过{chars * 3 // 10}字，不凑下限。")
+        prepared["messages"][0]["content"] += (
+            "\n" + budget + "同一件事只写一次，合引相同意思的出处。短标题只放检索词。"
+            "事实写谁对谁、发生了什么、重要感受和最后状态。保留专名、否定、计划与已做的区别，"
+            "改口保留前后及各自出处。删重复铺垫，不删证据、独有细节或末尾变化。"
+            "影响事实真假的限定词留在正文。待核问题只进疑点栏，出处编号只进引用字段，"
+            "不写为避免遗漏、需要进一步确认之类的审阅套话。")
+        return
     if edition == EXPERIMENT:
         # Preserve the source message byte-for-byte. Only change the writer instructions.
         prompt = prepared["messages"][0]["content"].replace(
@@ -164,13 +175,49 @@ def linked_receipt(directory, link):
         raise SummaryError("saved_summary_response_changed") from None
 
 
+def reading_layers(a):
+    """Text-only projection of an inspected answer. IDs and links stay in the receipt."""
+    events = a["events"]
+    facts = [f for e in events for f in e["facts"]]
+    return dict(body=[f["text"] for f in facts], title=[e["topic"] for e in events],
+                history=[f["supersedes"]["text"] for f in facts if f["supersedes"]],
+                doubt=[u["text"] for group in [a, *events] for u in group["uncertainties"]])
+
+
+def body_percent(sizes):
+    chars = sizes["source_chars"]
+    return round(100 * sizes["body_chars"] / chars, 2) if chars else None
+
+
+def body_check(sizes):
+    """Compare exact counts before rounding. Never truncate or authorize a model call."""
+    chars, body = sizes["source_chars"], sizes["body_chars"]
+    if chars <= PREVIEW_CHARS:
+        band = "short_original"
+    elif body >= chars:
+        band = "no_saving"
+    elif body * 10 > chars * 4:
+        band = "over_40"
+    elif body * 10 > chars * 3:
+        band = "watch"
+    elif body * 100 >= chars * 15:
+        band = "target"
+    else:
+        band = "below_15"
+    return dict(band=band, body_percent=body_percent(sizes),
+                rewrite=band not in {"short_original", "no_saving"}
+                and (band == "over_40" or bool(sizes["review_phrases"])))
+
+
 def measure(a, chars, wire_chars, *, dialogue=()):
     """Compare the reading text and the complete model reply separately, in characters."""
     events = a["events"]
     facts = [f for e in events for f in e["facts"]]
-    reading = (sum(len(e["topic"]) for e in events)
-               + sum(len(f["text"]) + len((f["supersedes"] or {}).get("text", "")) for f in facts)
-               + sum(len(u["text"]) for group in [a, *events] for u in group["uncertainties"]))
+    layers = reading_layers(a)
+    counts = {name + "_chars": sum(map(len, values)) for name, values in layers.items()}
+    reading = sum(counts.values())
+    phrases = sum(bool(re.search("为避免遗漏|需要进一步确认", text))
+                  for name in ("title", "body") for text in layers[name])
     protected = (any(starts_correction(text) for text in dialogue)
                  or any(f["statement_role"] == "correction" or f["supersedes"]
                      or f["event"].get("plan_scope") == "historical" for f in facts)
@@ -179,9 +226,9 @@ def measure(a, chars, wire_chars, *, dialogue=()):
         route = "compare_originals"
     elif chars <= PREVIEW_CHARS or reading >= chars:
         route = "prefer_original"
-    elif reading > target(chars) or wire_chars > chars:
+    elif phrases or reading > target(chars) or wire_chars > chars:
         route = "shorten"
     else:
         route = "sample"
     return dict(source_chars=chars, reading_chars=reading, response_chars=wire_chars,
-                reading_target=target(chars), route=route)
+                reading_target=target(chars), route=route, review_phrases=phrases, **counts)

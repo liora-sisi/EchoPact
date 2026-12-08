@@ -188,6 +188,10 @@ def expansion_check(totals, *, records_chars, windows):
         reasons.append("reading_over_30_percent")
     if sizes.get("response_chars", 0) > records_chars:
         reasons.append("reply_larger_than_original")
+    if totals.get("rewrite_count"):
+        reasons.append("individual_rewrites_pending")
+    if totals.get("body_bands", {}).get("no_saving"):
+        reasons.append("body_not_shorter_than_original")
     if totals["first_drafts"].get("uncited_dialogue"):
         reasons.append("missing_dialogue")
     if totals["current_drafts"].get("unresolved"):
@@ -198,6 +202,7 @@ def expansion_check(totals, *, records_chars, windows):
 def _screen(gateway, cabinet, stamp, info, plans):
     results, checks, first, gaps = Counter(), Counter(), Counter(), Counter()
     routes, sizes = Counter(), Counter()
+    bands, rewrites = Counter(), 0
     appendix, current = Counter(), Counter()
     details = []
     for ref, plan in zip(info["segments"], plans):
@@ -219,6 +224,8 @@ def _screen(gateway, cabinet, stamp, info, plans):
         current.update(audit["totals"]["current_drafts"])
         routes.update(audit["totals"].get("first_routes", {}))
         sizes.update(audit["totals"].get("measured_drafts", {}))
+        bands.update(audit["totals"].get("body_bands", {}))
+        rewrites += audit["totals"].get("rewrite_count", 0)
         gaps.update(audit["totals"]["still_requires_citation_by_phase"])
         appendix.update(audit["totals"].get("process_appendix", {}))
         details.append(dict(ref, sweep=trial.fingerprint(result), audit=result["audit"]))
@@ -229,7 +236,8 @@ def _screen(gateway, cabinet, stamp, info, plans):
     totals = dict(windows=dict(results), screening=dict(checks), first_drafts=dict(first),
                   current_drafts=dict(current), citation_gaps=dict(gaps))
     if routes:
-        totals.update(first_routes=dict(routes), measured_drafts=dict(sizes))
+        totals.update(first_routes=dict(routes), measured_drafts=dict(sizes), body_bands=dict(bands),
+                      rewrite_count=rewrites, body_percent=trial.sparse.body_percent(sizes))
         totals["expansion"] = expansion_check(totals, records_chars=info["chars"], windows=info["windows"])
     if appendix:
         totals["process_appendix"] = dict(appendix)

@@ -524,6 +524,8 @@ def _inspect_room(gateway, directory, plan, *, observe=None, snapshot=None, assi
     required_phases = Counter()
     activity_originals = 0
     compression = Counter()
+    bands = Counter()
+    rewrite_queue = []
     routes = Counter()
     annotated = Counter()
     latest = Counter()
@@ -648,6 +650,13 @@ def _inspect_room(gateway, directory, plan, *, observe=None, snapshot=None, assi
                 if eligible and not row.get('correction_targets_to_review'):
                     route = size_route
                 row['first_size'] = sizes
+                check = sparse.body_check(sizes)
+                row['body_check'] = check
+                bands[check['band']] += 1
+                if check['rewrite']:
+                    # Keep only a pointer, including any higher priority source check.
+                    rewrite_queue.append(dict(start=job['start'], window=job['window'],
+                                              first_answer=row['first_answer'], route=route))
                 compression.update(sizes)
             row['first_route'] = route
             routes[route] += 1
@@ -675,10 +684,16 @@ def _inspect_room(gateway, directory, plan, *, observe=None, snapshot=None, assi
     if routes:
         totals['first_routes'] = dict(routes)
         totals['measured_drafts'] = dict(compression)
+        totals['body_bands'] = dict(bands)
+        totals['rewrite_count'] = len(rewrite_queue)
+        totals['body_percent'] = sparse.body_percent(compression)
     if annotated:
         totals['process_appendix'] = dict(annotated)
-    return dict(schema='echo-room-summary-source-audit-v4', plan=trial.fingerprint(plan), totals=totals,
-                first_drafts=details, adjacent_correction_reviews=adjacent_corrections, semantic_approval_granted=False)
+    report = dict(schema='echo-room-summary-source-audit-v4', plan=trial.fingerprint(plan), totals=totals,
+                  first_drafts=details, adjacent_correction_reviews=adjacent_corrections, semantic_approval_granted=False)
+    if routes:
+        report['rewrite_queue'] = rewrite_queue
+    return report
 
 
 def audit_room(gateway, directory, plan):

@@ -73,6 +73,8 @@ def test_compact_saved_reply_readback_and_tamper_fallback(pilot, monkeypatch):
     for i in (1, 0):
         result = cli.write_model(directory, window, stamp, "deepseek", **options)
         assert result["model_calls_this_run"] == i
+        assert result["first_size"]["source_chars"] == window[0]["source_chars"]
+        assert result["body_check"] == sparse.body_check(result["first_size"])
     assert len(calls) == 1
     first = directory / "first-answer.json"
     assert "answer" not in json.loads(first.read_bytes())
@@ -97,6 +99,46 @@ def test_size_routes_never_hide_a_correction():
     assert sparse.measure(a, 80, 240, dialogue=["不对，是周六。"])["route"] == "compare_originals"
     a["events"][0]["facts"][0]["text"] = "长" * 110
     assert sparse.measure(a, 400, 240)["route"] == "shorten"
+
+
+@pytest.mark.parametrize("length,band", [
+    (149, "below_15"), (150, "target"), (300, "target"), (301, "watch"),
+    (400, "watch"), (401, "over_40"), (999, "over_40"), (1000, "no_saving"), (1001, "no_saving"),
+])
+def test_body_checks_use_unrounded_counts_independent_of_wire(length, band):
+    a = draft(None)
+    a["events"][0]["facts"][0]["text"] = "画" * length
+    sizes = sparse.measure(a, 1000, 2500)
+    assert sparse.body_check(sizes) == dict(band=band, body_percent=length / 10, rewrite=band == "over_40")
+    assert sparse.body_check(sparse.measure(a, 120, 2500))["band"] == "short_original"
+
+
+def test_layered_reading_does_not_copy_notes_or_change_correction():
+    a = draft(None)
+    a["uncertainties"] = [{"text": "需要进一步确认", "evidence_ids": ["s2"]}]
+    f = a["events"][0]["facts"][0]
+    f.update(statement_role="correction", supersedes=dict(text="原说看展", evidence_ids=["s1"]))
+    before = trial.fingerprint(a)
+    assert sparse.reading_layers(a) == dict(body=[f["text"]], title=["画画的安排"],
+                                            history=["原说看展"], doubt=["需要进一步确认"])
+    sizes = sparse.measure(a, 400, 900)
+    assert sizes["reading_chars"] == sum(sizes[k + "_chars"] for k in sparse.reading_layers(a))
+    assert not sparse.body_check(sizes)["rewrite"]
+    assert trial.fingerprint(a) == before
+    f["text"] += "为避免遗漏"
+    sizes = sparse.measure(a, 400, 900)
+    assert sizes["route"] == "compare_originals" and sparse.body_check(sizes)["rewrite"]
+
+
+def test_layered_prompt_does_not_rebind_existing_plans(pilot):
+    gateway, directory, selector = pilot
+    original, _, old = trial.current(gateway, directory)
+    manifest, _, new = trial.load_window(gateway, selector, edition=sparse.LAYERED)
+    assert original["edition"] == sparse.FIRST_SPARSE
+    assert new["messages"][1] == old["messages"][1]
+    assert manifest["wire_sha256"] != original["wire_sha256"]
+    assert "待核问题只进疑点栏" in new["messages"][0]["content"]
+    assert trial.current(gateway, directory)[0] == original
 
 
 def test_skip_whole_short_segment_only(tmp_path):

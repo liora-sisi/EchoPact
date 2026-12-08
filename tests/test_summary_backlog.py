@@ -130,8 +130,10 @@ def test_split_holds_only_bad_records_preserving_scope_and_shared_ancestors(tmp_
     assert batch.check(gateway, cabinet, report["batch"])["windows"] == {"pending": 4}
 
 
-def test_multi_room_real_writer_path_offline_resume_and_check(tmp_path, monkeypatch):
-    gateway = official(tmp_path, "a", ["约过。", "改了。"])
+@pytest.mark.parametrize("long_case", [False, True])
+def test_multi_room_real_writer_path_offline_resume_and_check(tmp_path, monkeypatch, long_case):
+    messages = ["约好看展。" * 14, "改成画画。" * 14] if long_case else ["约过。", "改了。"]
+    gateway = official(tmp_path, "a", messages)
     second_room(tmp_path, gateway, "a")
     cabinet = tmp_path / "rooms"
     result = backlog.prepare(gateway, cabinet, limit=4, save=True)
@@ -153,8 +155,11 @@ def test_multi_room_real_writer_path_offline_resume_and_check(tmp_path, monkeypa
             if payload is None:
                 return {"data": [{"id": room.MODEL}]}
             calls.append(endpoint)
+            answer = draft(None)
+            if long_case:
+                answer["events"][0]["facts"][0]["text"] = "约好看展，改成画画。" * 7
             return {"model": room.MODEL, "choices": [{"finish_reason": "stop", "message": {
-                "content": json.dumps(draft(None))}}]}
+                "content": json.dumps(answer)}}]}
 
     monkeypatch.setattr(room.single, "date", Frozen)
 
@@ -172,7 +177,20 @@ def test_multi_room_real_writer_path_offline_resume_and_check(tmp_path, monkeypa
     assert resumed["windows"] == {"needs_source_review": 2}
     assert resumed["screening"]["reviewed"] == 0 and resumed["screening"]["sample"] == 2
     assert resumed["first_drafts"] == {"ready_for_source_review": 2}
-    assert resumed["first_routes"] == {"prefer_original": 2}
+    if long_case:
+        assert resumed["body_bands"] == {"over_40": 2}
+        assert resumed["rewrite_count"] == 2
+        assert "individual_rewrites_pending" in resumed["expansion"]["blockers"]
+        folder, plan = second
+        audit = trial._read(next(folder.glob("audit-*.json")))
+        item, = audit["rewrite_queue"]
+        assert item["window"] == plan["jobs"][0]["window"]
+        assert item["first_answer"] == audit["first_drafts"][0]["first_answer"]
+        assert "画画" not in json.dumps(audit, ensure_ascii=False)
+    else:
+        assert resumed["first_routes"] == {"prefer_original": 2}
+        assert resumed["body_bands"] == {"short_original": 2}
+        assert resumed["rewrite_count"] == 0
     assert resumed["measured_drafts"]["response_chars"] > resumed["measured_drafts"]["reading_chars"]
     assert "reading_over_30_percent" in resumed["expansion"]["blockers"]
     with pytest.raises(SummaryError, match="summary_pilot_not_ready"):
@@ -191,6 +209,9 @@ def test_expansion_requires_full_coverage_and_separate_size_budgets():
     def check():
         return batch.expansion_check(report, records_chars=1000, windows=2)
     assert check() == dict(blockers=[], semantic_approval_granted=False)
+    report.update(rewrite_count=1, body_bands={"no_saving": 1})
+    assert check()["blockers"] == ["individual_rewrites_pending", "body_not_shorter_than_original"]
+    report.update(rewrite_count=0, body_bands={"target": 2})
     report["measured_drafts"].update(source_chars=990, reading_chars=301, response_chars=1001)
     report["first_drafts"]["uncited_dialogue"] = 1
     report["current_drafts"]["unresolved"] = 1

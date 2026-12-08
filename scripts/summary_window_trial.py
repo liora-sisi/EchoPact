@@ -142,6 +142,11 @@ def write_model(directory, window, authorized_window, provider, *, client_factor
     receipt = trial.submit(directory, manifest, window=stamp, provider=provider, model=model, answer=answer,
                            link_response=use_sparse)
     view = trial.read_trial(directory, window, reviewing=True, first_only=True)
+    if use_sparse and not view.get("reason"):
+        sizes = sparse.measure(answer, manifest["source_chars"], len(final["final_content"]),
+                               dialogue=(r["content"] for r in window[1] if trial.process_record_kind(r) is None))
+        receipt["first_size"] = sizes
+        receipt["body_check"] = sparse.body_check(sizes)
     return {**receipt, "model_calls_this_run": int(not reused), "usage": final["usage"],
             "first_call_seconds": elapsed, "first_answer_check": view.get("reason") or
             ("needs_source_review" if not any(view["diagnostics"].values()) else "requires_repair")}
