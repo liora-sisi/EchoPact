@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from decimal import Decimal
+import hashlib
 import re
 import sqlite3
 
@@ -20,6 +21,64 @@ LOCAL_ONLY = re.compile(r"https?://|www\.|libfile_|file-[a-z0-9]{10,}|[\w.%+-]{1
 def private_reference(view, row):
     body = view.conn.execute("SELECT content FROM records_v1 WHERE id=?", (row["id"],)).fetchone()[0]
     return bool(LOCAL_ONLY.search(body))
+
+
+# Local inspection only. Never substitute this projection into a frozen writer request.
+_LINK = re.compile(r"\[([^\[\]\r\n]+)\]\((https://(?:github\.com|app\.notion\.com|chatgpt\.com)/"
+                   r"[^\s()<>\\\x00-\x1f]+)\)", re.ASCII)
+
+
+def local_link_preview(body, expected_hash):
+    """Return retained spans in original coordinates. Never stitch across hidden destinations."""
+    if hashlib.sha256(body.encode()).hexdigest() != expected_hash:
+        raise SummaryError("original_fingerprint_mismatch")
+    if trial.SECRET_MARKER.search(body):
+        return None
+    spans, cursor, links = [], 0, 0
+    for match in _LINK.finditer(body):
+        start, end = match.span(2)
+        spans.append((cursor, start))
+        cursor = end
+        links += 1
+    if not links:
+        return None
+    spans.append((cursor, len(body)))
+    pieces = [dict(start=start, end=end, text=body[start:end]) for start, end in spans]
+    if any(LOCAL_ONLY.search(piece["text"]) or re.search(r"(?:\w+://|sandbox:|mailto:)", piece["text"], re.I)
+           for piece in pieces):
+        return None
+    return dict(links=links, pieces=pieces)
+
+
+def inspect_held_links(gateway, cabinet, stamp):
+    """Measure skipped references in a single room. Output counts only, with no upload path."""
+    info, plans = _preflight(gateway, cabinet, stamp)
+    keys = {p["room"] for p in plans}
+    if len(keys) != 1:
+        raise SummaryError("single_room_required")
+    included = set()
+    counts = Counter()
+    with trial.room_snapshot(gateway) as view:
+        tree = branch._tree(view, next(iter(keys)))
+        for ref, plan in zip(info["segments"], plans, strict=True):
+            for job in plan["jobs"]:
+                _, window = room._current_job(gateway, cabinet / ref["trial"], plan, job, snapshot=view)
+                included.update(link["record_id"] for link in window[0]["links"].values())
+        if len(included) != info["records"] or not included <= tree.identities.keys():
+            raise SummaryError("summary_inventory_mismatch")
+        for _, rows in branch._segments(tree, tree.identities.keys() - included):
+            for row in rows:
+                body = view.conn.execute("SELECT content FROM records_v1 WHERE id=?", (row["id"],)).fetchone()[0]
+                if not LOCAL_ONLY.search(body):
+                    counts["other_outside_batch"] += 1
+                    continue
+                preview = local_link_preview(body, tree.identities[row["record_id"]][2])
+                if preview is None:
+                    counts["still_held"] += 1
+                    continue
+                counts.update(previewed=1, links=preview["links"], source_chars=len(body),
+                              retained_chars=sum(len(piece["text"]) for piece in preview["pieces"]))
+    return dict(counts=dict(counts), local_only=True)
 
 
 def windows(cabinet, principal):

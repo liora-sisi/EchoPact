@@ -1,5 +1,6 @@
 """Small official snapshots and an offline model double. No network or real archive."""
 from datetime import date
+import hashlib
 from decimal import Decimal
 import json
 
@@ -17,6 +18,35 @@ from test_summary_window_trial import draft
 
 
 LIMITS = dict(cumulative_limit=Decimal("1"), batch_limit=Decimal("0.5"))
+
+
+def test_link_inspection_keeps_original_offsets_without_enabling_writer(tmp_path):
+    text = "🌙[扉页](https://github.com/example/a)已归档，[手账](https://chatgpt.com/library/libfile_abc)也是。"
+    digest = hashlib.sha256(text.encode()).hexdigest()
+    preview = batch.local_link_preview(text, digest)
+    assert preview["links"] == 2
+    pieces = preview["pieces"]
+    assert [p["text"] for p in pieces] == ["🌙[扉页](", ")已归档，[手账](", ")也是。"]
+    assert all(p["text"] == text[p["start"]:p["end"]] for p in pieces)
+    with pytest.raises(SummaryError, match="fingerprint"):
+        batch.local_link_preview(text + "变了", digest)
+    gateway = official(tmp_path, "a", ["看展。" * 50, text, "https://example.org/a", "画画。" * 50])
+    cabinet = tmp_path / "rooms"
+    stamp = backlog.prepare(gateway, cabinet, limit=4, save=True)["batch"]
+    before = set(tmp_path.rglob("*"))
+    result = batch.inspect_held_links(gateway, cabinet, stamp)
+    assert result["local_only"] and result["counts"] == dict(previewed=1, links=2, source_chars=len(text),
+            retained_chars=sum(len(p["text"]) for p in pieces), still_held=1)
+    assert set(tmp_path.rglob("*")) == before
+    assert batch._preflight(gateway, cabinet, stamp)[0]["records"] == 2
+
+
+@pytest.mark.parametrize("other", ["名字@example.net", "https://example.org/x", "libfile_abc", "13800000000",
+                                   "[其他](https://github.com.fake.example/link)", "password: fictitious_example",
+                                   "sandbox:/files/x", "[不完整](https://app.notion.com/b"])
+def test_other_references_keep_whole_record_local(other):
+    text = "[日记](https://app.notion.com/test)" + other
+    assert batch.local_link_preview(text, hashlib.sha256(text.encode()).hexdigest()) is None
 
 
 def test_deepseek_parent_raise_preserves_old_reservations_and_child_ceiling(tmp_path):
