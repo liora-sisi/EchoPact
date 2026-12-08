@@ -249,7 +249,7 @@ def link_short_process(gateway, cabinet, stamp, *, save=False):
     return dict(windows=dict(counts), process_records=records, saved=save, semantic_approval_granted=False)
 
 
-def repair_references(gateway, cabinet, stamp, *, save=False):
+def repair_references(gateway, cabinet, stamp, *, save=False, dates=False):
     """Reopen the exact batch before preparing any local revisions."""
     info, plans = _preflight(gateway, cabinet, stamp)
     counts, records = Counter(), Counter()
@@ -257,7 +257,7 @@ def repair_references(gateway, cabinet, stamp, *, save=False):
         for ref, plan in zip(info["segments"], plans, strict=True):
             for job in plan["jobs"]:
                 case, window = room._current_job(gateway, cabinet / ref["trial"], plan, job, snapshot=view)
-                state = trial.repair_references(case, window, save=save)
+                state = trial.repair_references(case, window, save=save, dates=dates)
                 counts[state] += 1
                 records[state] += job["count"]
     if sum(counts.values()) != info["windows"] or sum(records.values()) != info["records"]:

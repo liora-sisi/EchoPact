@@ -121,7 +121,7 @@ def _prepare(snapshot, directory, source, room, rows, start, count, *, continuat
 
 def _window_counts(rows, source, edition, *, closed_end):
     """Plan within this disjoint range. Already frozen editions retain their exact cuts."""
-    turns = edition == trial.EDITION and source == 'chatgpt-official-export-v1'
+    turns = edition in trial.TURN_EDITIONS and source == 'chatgpt-official-export-v1'
     regular = trial.MAX_WINDOW_RECORDS
     maximum = trial.MAX_TURN_RECORDS if turns else regular
     n = len(rows)
@@ -166,7 +166,7 @@ def _stage(snapshot, source, room, rows, selection, *, edition=trial.EDITION, co
     """Check a consecutive range before publishing. Keep hashes and links, never bodies."""
     branch, first = rows[0]['branch_id'], rows[0]['position']
     jobs, manifests, offset = [], [], 0
-    closed_end = (len(rows) > trial.MAX_WINDOW_RECORDS and edition == trial.EDITION
+    closed_end = (len(rows) > trial.MAX_WINDOW_RECORDS and edition in trial.TURN_EDITIONS
                   and source == 'chatgpt-official-export-v1'
                   and ends_turn(snapshot.conn, snapshot.gateway.agent_id, (branch, room, source), rows[-1]['position']))
     for window_count in _window_counts(rows, source, edition, closed_end=closed_end):

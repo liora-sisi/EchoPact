@@ -93,9 +93,9 @@ def _writer_edition(directory):
         return trial.EDITION
     saved = trial._read(path)
     if "writer_edition" in saved:
-        if saved["writer_edition"] != trial.EDITION:
+        if saved["writer_edition"] not in trial.TURN_EDITIONS:
             raise SummaryError("unknown_branch_writer_edition")
-        return trial.EDITION
+        return saved["writer_edition"]
     # v4-v6 shared one unversioned branch plan format. Recover the actual
     # writer from the first frozen child instead of guessing the newest one.
     first = saved["segments"][0]
@@ -149,7 +149,7 @@ def prepare(earlier, gateway, directory, key, *, save=False):
                 side_only=sum(now.current not in now.members[rid] for rid in added),
                 windows=sum(s["windows"] for s in segments), segments=segments,
                 reserved_usd=str(sum(Decimal(p["reserved_usd"]) for _, p, _ in staged)))
-    if edition == trial.EDITION:
+    if edition in trial.TURN_EDITIONS:
         info["writer_edition"] = edition
     if save and staged:
         path = directory / "branch-plan.json"

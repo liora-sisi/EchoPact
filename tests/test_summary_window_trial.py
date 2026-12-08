@@ -1,5 +1,6 @@
 """A fictional room exercises the same read-only entry point as the private trial."""
 from datetime import date
+from pathlib import Path
 import json
 
 import pytest
@@ -182,6 +183,69 @@ def test_repair_combines_only_explicit_earlier_citations(pilot, reversed_order):
         "unresolved" if reversed_order else "references_only")
     assert (directory / "revised-answer.json").exists() == (not reversed_order)
     assert trial.read_trial(directory, window)["status"] == "use_original_recall"
+
+
+@pytest.mark.parametrize("prefix,allowed", [
+    ("消息记录时间为2040-04-07", True),
+    ("消息记录时间为 2040年4月7日晚间", True),
+    ("消息记录时间为2040-04-06", False),
+    ("消息记录时间为2040-04-07，约定已经取消", False),
+    ("实际发生时间为2040-04-07", False),
+])
+def test_local_date_repair_keeps_caveat_and_does_not_change_facts(pilot, prefix, allowed):
+    gateway, case, _ = pilot
+    window = trial.current(gateway, case)
+    answer = draft(None)
+    caveat = "正文未说明看展的具体日期。"
+    answer["uncertainties"] = [dict(text=prefix + "，但" + caveat, evidence_ids=["s2"])]
+    trial.submit(case, window[0], window=trial.fingerprint(window[0]), provider="deepseek", model="fixture", answer=answer)
+    initial = (case / "first-answer.json").read_bytes()
+    result = trial.repair_references(case, window, dates=True)
+    assert not (case / "revised-answer.json").exists()
+    assert result == trial.repair_references(case, window, dates=True, save=True)
+    assert initial == (case / "first-answer.json").read_bytes()
+    assert trial.read_trial(case, window)["status"] == "use_original_recall"
+    if not allowed:
+        assert result == "unresolved" and not (case / "revised-answer.json").exists()
+        return
+    fixed = trial.checked_answer(case, window, revised=True)[0]["answer"]
+    assert fixed == dict(answer, uncertainties=[dict(text=caveat, evidence_ids=["s2"])])
+    assert trial.repair_references(case, window, dates=True, save=True) == "preserved"
+
+
+@pytest.mark.parametrize("cross_record", [True, False])
+def test_missing_time_lists_do_not_license_another_messages_date(pilot, cross_record):
+    gateway, case, _ = pilot
+    window = trial.current(gateway, case)
+    answer = draft()
+    fact = answer["events"][0]["facts"][0]
+    if cross_record:
+        fact["evidence_ids"] = ["s1"]
+    del fact["time_evidence"], fact["history_time_evidence"]
+    trial.submit(case, window[0], window=trial.fingerprint(window[0]), provider="deepseek", model="fixture", answer=answer)
+    state = trial.repair_references(case, window, dates=True, save=True)
+    if cross_record:
+        assert state == "unresolved" and not (case / "revised-answer.json").exists()
+    else:
+        assert trial.checked_answer(case, window, revised=True)[0]["answer"] == draft()
+
+
+def test_date_repair_follows_named_span_of_same_message_only(pilot):
+    gateway, case, scope = pilot
+    add_row(Path(gateway.db_path), 5, "这次约好一起去画画。" + "先准备材料。" * 40 + "定在2040年4月9日。")
+    case = case.parent / "long"
+    trial.freeze(gateway, case, dict(scope, start=5, count=1))
+    window = trial.current(gateway, case)
+    tid, = window[2]["date_catalog"]
+    refs = window[2]["date_catalog"][tid]["evidence_ids"]
+    assert "s1" not in refs
+    answer = draft(tid)
+    answer["events"][0]["facts"][0]["evidence_ids"] = ["s1"]
+    trial.submit(case, window[0], window=trial.fingerprint(window[0]), provider="deepseek", model="fixture", answer=answer)
+    assert trial.repair_references(case, window, dates=True, save=True) == "date_only"
+    fixed = trial.checked_answer(case, window, revised=True)[0]["answer"]
+    assert fixed["events"][0]["facts"][0]["evidence_ids"] == ["s1", *refs]
+    assert trial.read_trial(case, window)["status"] == "use_original_recall"
 
 
 def test_later_row_invalidates_even_when_selected_bodies_did_not_change(pilot):

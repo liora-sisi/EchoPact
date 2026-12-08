@@ -76,10 +76,13 @@ def test_frozen_jobs_reopen_in_their_own_edition_and_no_original_is_duplicated(t
         tree = branch._tree(view, ROOM)
         args = view, ROOM, tree, tree.paths[BRANCH], tree.revision()
         old = batch.segment(*args, edition=trial.CUTOFF_EDITION)
+        prior = batch.segment(*args, edition=trial.TURN_EDITION)
         new = batch.segment(*args)
     assert [job["count"] for job in old[0]["jobs"]] == [8, 7]
     assert [job["count"] for job in new[0]["jobs"]] == [10, 5]
-    for name, stage in (("old", old), ("new", new)):
+    assert [job["count"] for job in prior[0]["jobs"]] == [10, 5]
+    assert prior[1][0]["input_sha256"] != new[1][0]["input_sha256"]
+    for name, stage in (("old", old), ("prior", prior), ("new", new)):
         base = tmp_path / name / "rooms"
         stamp = batch.freeze(base, gateway.agent_id, [stage])
         info, plans = batch._preflight(gateway, base, stamp)
@@ -93,6 +96,7 @@ def test_frozen_jobs_reopen_in_their_own_edition_and_no_original_is_duplicated(t
     case = room.window_dir(cabinet / info["segments"][0]["trial"], 0)
     manifest, originals, request = trial.current(gateway, case)
     assert manifest["edition"] == trial.EDITION and len(originals) == 10
+    assert "不要把它们的日期抄到" in request["messages"][0]["content"]
     assert originals[-1]["record_id"] == "m10" and originals[-1]["content"] == "展厅试用内容第9段。"
     assert room._job(manifest, request) == new[0]["jobs"][0]
     assert "展厅试用内容" not in json.dumps(plans, ensure_ascii=False)

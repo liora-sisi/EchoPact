@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from contextlib import closing, contextmanager, nullcontext
 from copy import deepcopy
+from datetime import datetime
 import hashlib
 import json
 import os
@@ -32,8 +33,10 @@ CLOCKS_EDITION = "private-contiguous-event-trial-v3"
 DISPLAY_EDITION = "private-contiguous-event-trial-v4"
 NOTES_EDITION = "private-contiguous-event-trial-v5"
 CUTOFF_EDITION = "private-contiguous-event-trial-v6"
-EDITION = "private-contiguous-event-trial-v7"
-NOTES_EDITIONS = {NOTES_EDITION, CUTOFF_EDITION, EDITION}
+TURN_EDITION = "private-contiguous-event-trial-v7"
+EDITION = "private-contiguous-event-trial-v8"
+TURN_EDITIONS = (TURN_EDITION, EDITION)
+NOTES_EDITIONS = {NOTES_EDITION, CUTOFF_EDITION, *TURN_EDITIONS}
 FIRST_JOINED_EDITION = "private-contiguous-event-trial-joined-v1"
 JOINED_EDITION = "private-contiguous-event-trial-joined-v2"
 JOINED_EDITIONS = {FIRST_JOINED_EDITION, JOINED_EDITION}
@@ -265,7 +268,7 @@ def load_window(gateway, selector, *, edition=EDITION, snapshot=None):
         raise SummaryError("invalid_window_selector")
     source, room, branch, start, count = (selector[k] for k in ("source", "room", "branch", "start", "count"))
     max_count = MAX_WINDOW_RECORDS * MAX_JOINED_WINDOWS if edition in JOINED_EDITIONS else MAX_WINDOW_RECORDS
-    if edition == EDITION:
+    if edition in TURN_EDITIONS:
         max_count = MAX_TURN_RECORDS
     if (source not in SOURCE_KINDS or any(not isinstance(x, str) or not 1 <= len(x) <= 300 for x in (room, branch))
             or type(count) is not int or not 1 <= count <= max_count
@@ -283,7 +286,7 @@ def load_window(gateway, selector, *, edition=EDITION, snapshot=None):
             if ([r["position"] for r in rows] != list(range(start, start+count))
                     or not all(can_read_record(conn, gateway.agent_id, r["id"]) for r in rows)):
                 raise SummaryError("original_window_unavailable")
-            if edition == EDITION and count > MAX_WINDOW_RECORDS and (
+            if edition in TURN_EDITIONS and count > MAX_WINDOW_RECORDS and (
                     not closes_reply(rows, source)
                     or not ends_turn(conn, gateway.agent_id, (branch, room, source), start + count - 1)):
                 raise SummaryError("extended_window_must_finish_reply")
@@ -310,7 +313,7 @@ def load_window(gateway, selector, *, edition=EDITION, snapshot=None):
     prepared = book._encode_window(records)
     evidence_author.bind_evidence(prepared, records)
     dates = date_author.date_catalog(records, prepared["catalog"])
-    cutoffs = _coverage_dates(records, prepared["catalog"], dates) if edition in {CUTOFF_EDITION, EDITION} else {}
+    cutoffs = _coverage_dates(records, prepared["catalog"], dates) if edition in {CUTOFF_EDITION, *TURN_EDITIONS} else {}
     if edition != FIRST_EDITION:
         bodies = {row["record_id"]: row["content"] for row in records}
         dates = {tid: entry for tid, entry in dates.items()
@@ -318,23 +321,30 @@ def load_window(gateway, selector, *, edition=EDITION, snapshot=None):
     date_author.bind_dates(prepared, dates)
     author.bind_timeline(prepared)
     prepared = _with_cutoffs(prepared, cutoffs)
-    if edition != FIRST_EDITION:
+    if edition == EDITION:
+        prepared["messages"][0]["content"] += (
+            "\nrecorded_at、leading_clock 和落款另存，不要把它们的日期抄到事实或 uncertainties。"
+            "事件日期只看正文，未说明就留空。每项必填 time_evidence 和 history_time_evidence，无则各填 []。"
+            "疑点分开写，各引1至5个 s。insufficient 时 gaps=[]。"
+            "标题核主语，写明谁转述谁，问候非姓名，问句未定。"
+            "activity_label、elapsed_time 另存，逐条引 process_text，设想和工具标题不证明完成，结果引正文。")
+    elif edition != FIRST_EDITION:
         prepared["messages"][0]["content"] += (
             "\n单独成行的消息落款只表示发言时间。原文说“你说过”时，保留谁在转述谁；"
             "区分问候语和人的名字。角色清楚时写出发言者或被指的人，不猜姓名。")
     split_clocks = edition in {CLOCKS_EDITION, DISPLAY_EDITION, *NOTES_EDITIONS, *JOINED_EDITIONS}
     label_process = edition in {DISPLAY_EDITION, *NOTES_EDITIONS, *JOINED_EDITIONS}
-    if split_clocks:
+    if split_clocks and edition != EDITION:
         prepared["messages"][0]["content"] += (
             "\nleading_clock 单列了发言开头的钟点，recorded_at 是消息记录时间。写事情发生在哪天，"
             "看 text 里怎样交代。只有留言时间时，事件日期留空，事实句直接写谁做了什么。同一天在正文另有明确依据时，"
             "照常引用正文。")
-    if edition in NOTES_EDITIONS:
+    if edition in NOTES_EDITIONS and edition != EDITION:
         prepared["messages"][0]["content"] += (
             "\nactivity_label、elapsed_time 留在原文附页。逐条核对 process_text 的 s 编号，"
             "保留原意和出处，同一意图可合引，不硬凑。设想、拟稿、工具标题不能证明已完成，"
             "结果另引正文。标题核对主语，转述标明归属，问句保留未定。")
-    elif label_process:
+    elif label_process and edition != EDITION:
         prepared["messages"][0]["content"] += (
             "\n标记为 activity_label 或 elapsed_time 的显示记录可以从原文附页查看，可略写。"
             "工具标题只能说明界面显示了这条活动。其余有字的过程记录仍须读到、保留重要内容及出处。"
@@ -766,8 +776,63 @@ def checked_answer(directory, window, *, revised=False):
     return dict(receipt, process_notes=rendered), audit, booklet, dict(diagnostics, uncited_records=[]), True
 
 
-def repair_references(directory, window, *, save=False):
-    """Apply only deterministic citation fixes. Never synthesize prose or grant review."""
+_RECORD_DATE_PREFIX = re.compile(
+    r"消息记录时间为\s*(\d{4}(?:-\d{2}-\d{2}|年\d{1,2}月\d{1,2}日))"
+    r"\s*(?:凌晨|晚间|晚|深夜|夜间|UTC)?，但(正文[^\n。！？]+。?)")
+
+
+def _date_revision(window, first):
+    """Keep date roles unchanged. Only remove redundant recording labels from caveats."""
+    _, records, prepared = window
+    catalog, dates = prepared["catalog"], prepared["date_catalog"]
+    rows = {r["record_id"]: r for r in records}
+    draft = deepcopy(first["answer"])
+    # Reject unrelated schema errors before walking the submitted structure.
+    from jsonschema import Draft202012Validator
+    for error in Draft202012Validator(prepared["response_schema"]).iter_errors(draft):
+        if (error.validator != "required" or not isinstance(error.instance, dict)
+                or set(error.validator_value) - error.instance.keys() - {"time_evidence", "history_time_evidence"}):
+            raise SummaryError("unresolved_date_shape")
+    for block in [draft, *draft["events"]]:
+        for note in block["uncertainties"]:
+            match = _RECORD_DATE_PREFIX.fullmatch(note["text"])
+            if not match or _explicit_dates(match[2]) or not re.search(r"未|没有|只以|只出现", match[2]):
+                continue
+            days = _explicit_dates(match[1])
+            if len(days) != 1:
+                continue
+            for sid in note["evidence_ids"]:
+                row = rows[catalog[sid]["record_id"]]
+                try:
+                    instant = datetime.fromisoformat(row["recorded_at"].replace("Z", "+00:00"))
+                except (ValueError, AttributeError):
+                    break
+                if instant.tzinfo is None or instant.date().isoformat() not in days:
+                    break
+            else:
+                note["text"] = match[2]
+        for fact in block.get("facts", []):
+            for key in ("time_evidence", "history_time_evidence"):
+                fact.setdefault(key, [])
+            # Follow only the author's exact date ID within an already cited message.
+            # Do not pick another occurrence of the same day or infer any dates.
+            refs = fact["evidence_ids"]
+            cited = {catalog[s]["record_id"] for s in refs}
+            selected = [tid for key, tid in fact["event"].items() if key.endswith("_ref") and tid]
+            for tid in [*selected, *fact["time_evidence"]]:
+                source = dates[tid]
+                rid = source["record_id"]
+                if (rid in cited and source.get("kind") != "coverage_cutoff"
+                        and not _event_uses_clock(rows[rid]["content"], source["date_start"])):
+                    refs.extend(s for s in source["evidence_ids"] if s not in refs)
+    if draft == first["answer"]:
+        raise SummaryError("no_local_date_fix")
+    return dict(window=first["window"], revision_of=fingerprint(first), provider="local",
+                model="date-repair-v1", answer=draft)
+
+
+def repair_references(directory, window, *, save=False, dates=False):
+    """Apply deterministic fixes to a separate draft. Never grant review."""
     path = directory / "revised-answer.json"
     protected = ("process-notes.json", "review.json", "revision-review.json", path.name)
     if not (directory / "first-answer.json").is_file() or any((directory / name).exists() for name in protected):
@@ -776,14 +841,21 @@ def repair_references(directory, window, *, save=False):
         if inspect_answer(directory, window)[-1]:
             return "already_ready"
     except SummaryError as exc:
-        if str(exc) not in {"event_booklet_invalid_status", "event_booklet_invalid_relation"}:
+        allowed = {"timeline_invalid_shape"} if dates else {"event_booklet_invalid_status", "event_booklet_invalid_relation"}
+        if str(exc) not in allowed:
             return "unresolved"
     try:
-        preview = repair_preview(directory, window, include_draft=True)
-        if preview["marked_partial"] or preview["unresolved_history"]:
-            return "unresolved"
-        receipt = dict(window=preview["window"], revision_of=preview["revision_of"],
-                       provider="local", model="citation-repair-v1", answer=preview["draft"])
+        if dates:
+            first = _read(directory / "first-answer.json")
+            if first["window"] != fingerprint(window[0]):
+                raise SummaryError("wrong_author_window")
+            receipt = _date_revision(window, first)
+        else:
+            preview = repair_preview(directory, window, include_draft=True)
+            if preview["marked_partial"] or preview["unresolved_history"]:
+                return "unresolved"
+            receipt = dict(window=preview["window"], revision_of=preview["revision_of"],
+                           provider="local", model="citation-repair-v1", answer=preview["draft"])
         body = compact(receipt["answer"])
         if len(body) > book.MAX_DRAFT_BYTES or SECRET_MARKER.search(body.decode()):
             raise SummaryError("unsafe_or_oversize_answer")
@@ -800,7 +872,9 @@ def repair_references(directory, window, *, save=False):
             raise SummaryError("recorded_answer_preserved")
         if not checked_answer(directory, window, revised=True)[-1]:
             raise SummaryError("revision_verification_failed")
-    return "with_quotes" if "revision_quotes" in receipt else "references_only"
+    if "revision_quotes" in receipt:
+        return "with_quotes"
+    return "date_only" if dates else "references_only"
 
 
 def record_review(directory, window, *, answer_hash, passed, note, revised=False):

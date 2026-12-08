@@ -232,6 +232,7 @@ def main(argv=None):
     links.add_argument("--save", action="store_true", help="Save pointers only, without granting review credit.")
     repairs = actions.add_parser("repair-references", help="Preview local citation fixes without sending anything.")
     repairs.add_argument("--batch", required=True)
+    repairs.add_argument("--dates", action="store_true", help="Only repair date metadata and explicit date pointers.")
     repairs.add_argument("--save", action="store_true", help="Keep separate unapproved revisions.")
     run = actions.add_parser("run", help="Explicitly fund and run a previously frozen batch.")
     run.add_argument("--batch", required=True)
@@ -253,7 +254,7 @@ def main(argv=None):
     elif args.action == "link-process":
         result = batch.link_short_process(gateway, cabinet, args.batch, save=args.save)
     elif args.action == "repair-references":
-        result = batch.repair_references(gateway, cabinet, args.batch, save=args.save)
+        result = batch.repair_references(gateway, cabinet, args.batch, save=args.save, dates=args.dates)
     else:
         result = batch.execute(gateway, cabinet, args.batch, cumulative_limit=args.cumulative_limit,
                                batch_limit=args.batch_limit)
