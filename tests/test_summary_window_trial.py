@@ -49,6 +49,41 @@ def draft(date_ref="t2"):
                                    "plan_scope": "current", "replaced_by": None, "planned_for_ref": date_ref}}]}]}
 
 
+@pytest.mark.parametrize("scope_key,item", [("global", "u1"), ("event", "e1.u1")])
+def test_replay_long_uncertainty_keeps_every_source_without_relaxing_facts(pilot, scope_key, item):
+    gateway, directory, scope = pilot
+    for index in range(5, 9):
+        add_row(Path(gateway.db_path), index, "展览的开放时间还不确定。")
+    directory = directory.parent / "six-references"
+    trial.freeze(gateway, directory, dict(scope, count=6))
+    window = trial.current(gateway, directory)
+    answer = draft(None)
+    refs = [f"s{i}" for i in range(1, 7)]
+    block = answer if scope_key == "global" else answer["events"][0]
+    block["uncertainties"] = [dict(text="还不确定开馆时间。", evidence_ids=refs)]
+    trial.submit(directory, window[0], window=trial.fingerprint(window[0]),
+                 provider="deepseek", model="fixture", answer=answer)
+    original = (directory / "first-answer.json").read_bytes()
+    assert trial.repair_references(directory, window, save=True) == "extended_note_sources"
+    assert (directory / "first-answer.json").read_bytes() == original
+    assert trial.read_trial(directory, window, first_only=True)["reason"] == "timeline_invalid_shape"
+    assert trial.read_trial(directory, window)["status"] == "use_original_recall"
+    expanded = trial.read_trial(directory, window, reviewing=True, item=item)
+    assert set(expanded["evidence"]) == set(refs)
+    assert not expanded["reviewed_for_window"]
+    assert trial.repair_references(directory, window, save=True) == "preserved"
+    path = directory / "revised-answer.json"
+    modified = trial._read(path)
+    modified["answer"]["events"][0]["topic"] = "偷换标题"
+    path.write_bytes(trial.compact(modified))
+    assert trial.read_trial(directory, window, reviewing=True)["reason"] == "extended_note_parent_changed"
+    schema = trial.book.extended_note_schema(trial.book.TIMELINE_SCHEMA)
+    props = schema["properties"]["events"]["items"]["properties"]
+    assert props["facts"]["items"]["properties"]["evidence_ids"]["maxItems"] == 5
+    assert props["uncertainties"]["items"]["properties"]["evidence_ids"]["maxItems"] == 8
+    assert trial.book.REFS["maxItems"] == 5
+
+
 def test_first_date_error_kept_revision_expands_and_acl_is_rechecked(pilot):
     gateway, directory, scope = pilot
     # Replay the first writer's frozen contract as well as accepting new windows.

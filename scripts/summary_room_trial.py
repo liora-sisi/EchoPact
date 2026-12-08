@@ -20,7 +20,7 @@ from backend.memory.summary_review_assist import LOOKBACK
 from backend.memory.caretaker_summary import SummaryError
 from backend.memory.identity import can_read_record, visible_record_rowids_query
 from backend.memory.records_v1 import _content_phase
-from backend.memory.summary_trial_budget import BudgetLedger
+from backend.memory.summary_trial_budget import BudgetLedger, DeepSeekRoomLedger
 from scripts import summary_window_trial as single
 
 
@@ -442,16 +442,15 @@ def allocation_binding(directory, approved):
 def fund(directory, approved, parent_path, *, cumulative_limit, room_limit):
     plan = load_plan(directory, approved)
     amount = Decimal(plan['reserved_usd'])
-    if not (Decimal(0) < amount <= room_limit <= cumulative_limit <= Decimal(20)):
+    if not (Decimal(0) < amount <= room_limit <= min(cumulative_limit, Decimal(20))
+            and cumulative_limit <= DeepSeekRoomLedger.ceiling):
         raise SummaryError('room_exceeds_authorized_limit')
     child = directory / 'room-budget.json'
     allocation = 'room-allocation:' + approved
     binding_path, binding = allocation_binding(directory, approved)
     cabinet_id = binding['cabinet']
     requests = {j['window']: j['request'] for j in plan['jobs']}
-    with BudgetLedger(parent_path, maximum_limit=Decimal(20)) as parent:
-        if parent.data.get('provider') != PROVIDER:
-            raise SummaryError('wrong_parent_budget_provider')
+    with DeepSeekRoomLedger(parent_path) as parent:
         if binding_path.exists() and trial._read(binding_path) != binding:
             raise SummaryError('room_allocation_belongs_to_another_cabinet')
         prior = [r for r in parent.data['reservations'] if r['run_id'] == allocation]

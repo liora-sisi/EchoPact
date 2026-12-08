@@ -19,6 +19,35 @@ from test_summary_window_trial import draft
 LIMITS = dict(cumulative_limit=Decimal("1"), batch_limit=Decimal("0.5"))
 
 
+def test_deepseek_parent_raise_preserves_old_reservations_and_child_ceiling(tmp_path):
+    gateway = official(tmp_path, "a", ["天气晴朗。", "出门散步。"])
+    cabinet = tmp_path / "rooms"
+    report = backlog.prepare(gateway, cabinet, limit=2, save=True)
+    (folder, plan), = unpack(cabinet, report)
+    path = tmp_path / room.LEDGER_NAME
+    old = dict(schema="echo-summary-budget-v1", provider="deepseek", limit_usd="20",
+               prior_reserved_usd="19", reservations=[dict(run_id="before", reserved_usd="1")])
+    trial._publish(path, old)
+    digest = trial.fingerprint(plan)
+    for cap, amount in (("35.01", "1"), ("35", "20.01")):
+        with pytest.raises(SummaryError, match="room_exceeds"):
+            room.fund(folder, digest, path, cumulative_limit=Decimal(cap), room_limit=Decimal(amount))
+    assert trial._read(path) == old
+    for _ in range(2):
+        room.fund(folder, digest, path, cumulative_limit=Decimal(35), room_limit=Decimal(1))
+    with room.DeepSeekRoomLedger(path) as ledger:
+        assert ledger.limit == 35 and ledger.total == 20 + Decimal(plan["reserved_usd"])
+        assert ledger.data["reservations"][:-1] == old["reservations"]
+    other = tmp_path / "other.json"
+    trial._publish(other, {**old, "provider": "openai"})
+    with pytest.raises(SummaryError, match="wrong_parent_budget_provider"):
+        with room.DeepSeekRoomLedger(other):
+            pytest.fail("wrong provider")
+    assert not (tmp_path / "other.json.lock").exists()
+    with pytest.raises(SummaryError, match="invalid_trial_budget_ceiling"):
+        room.BudgetLedger(other, maximum_limit=Decimal(35))
+
+
 def second_room(tmp_path, gateway, suffix):
     package = trial._read(tmp_path / f"{suffix}.json")
     for i, row in enumerate(package["records"]):

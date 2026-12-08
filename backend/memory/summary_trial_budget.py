@@ -19,9 +19,11 @@ class BudgetLedger:
     An interrupted process may leave the lock behind; reconciliation is manual.
     """
 
+    ceiling = Decimal("20.00")
+
     def __init__(self, path: Path, *, maximum_limit=MAX_SUPPORTED_BUDGET_USD):
         if (not isinstance(maximum_limit, Decimal) or not maximum_limit.is_finite()
-                or not 0 < maximum_limit <= Decimal("20.00")):
+                or not 0 < maximum_limit <= self.ceiling):
             raise SummaryError("invalid_trial_budget_ceiling")
         self.maximum_limit = maximum_limit
         self.path = path
@@ -91,3 +93,18 @@ class BudgetLedger:
             os.close(self.lock_fd)
             self.lock_fd = None
             self.lock_path.unlink()
+
+
+class DeepSeekRoomLedger(BudgetLedger):
+    """Only the cumulative parent account for approved room allocations."""
+    ceiling = Decimal("35.00")
+
+    def __init__(self, path: Path):
+        super().__init__(path, maximum_limit=self.ceiling)
+
+    def __enter__(self):
+        super().__enter__()
+        if self.data.get("provider") != "deepseek":
+            self.__exit__(None, None, None)
+            raise SummaryError("wrong_parent_budget_provider")
+        return self

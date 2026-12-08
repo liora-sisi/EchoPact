@@ -270,10 +270,11 @@ def execute(gateway, cabinet, stamp, *, cumulative_limit, batch_limit, workers=3
     """Only an explicit batch, ceiling and per-batch allowance can reach the writer."""
     info, plans = _preflight(gateway, cabinet, stamp, for_run=True)
     if (workers not in range(1, 5) or not all(x.is_finite() for x in (batch_limit, cumulative_limit))
-            or not 0 < Decimal(info["reserved_usd"]) <= batch_limit <= cumulative_limit <= 20):
+            or not 0 < Decimal(info["reserved_usd"]) <= batch_limit <= min(cumulative_limit, Decimal(20))
+            or cumulative_limit > room.DeepSeekRoomLedger.ceiling):
         raise SummaryError("summary_batch_outside_limits")
     parent = cabinet.parent / room.LEDGER_NAME
-    with room.BudgetLedger(parent, maximum_limit=Decimal(20)) as ledger:
+    with room.DeepSeekRoomLedger(parent) as ledger:
         prior = {r["run_id"] for r in ledger.data["reservations"]}
         extra = sum(Decimal(p["reserved_usd"]) for ref, p in zip(info["segments"], plans)
                     if "room-allocation:" + ref["plan"] not in prior)

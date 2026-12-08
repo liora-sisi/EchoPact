@@ -523,11 +523,19 @@ def inspect_answer(directory, window, *, revised=False):
             parent = fingerprint(first)
         if receipt.get("revision_of") != parent:
             raise SummaryError("wrong_revision_parent")
+        if receipt.get("model") == book.EXTENDED_NOTES:
+            if (receipt.get("provider") != "local" or receipt.get("parent_kind")
+                    or fingerprint(receipt["answer"]) != fingerprint(first["answer"])):
+                raise SummaryError("extended_note_parent_changed")
     return _assess(window, receipt)
 
 
 def _assess(window, receipt):
     manifest, records, prepared = window
+    extended = (receipt.get("model") == book.EXTENDED_NOTES and receipt.get("provider") == "local"
+                and bool(receipt.get("revision_of")))
+    if extended:
+        prepared = dict(prepared, response_schema=book.extended_note_schema(prepared["response_schema"]))
     if (manifest["edition"] in {BODY_DATES_EDITION, CLOCKS_EDITION, DISPLAY_EDITION, NOTES_EDITION}
             and receipt.get("revision_of") and receipt["provider"] in {"codex-session", "human"}):
         # Never mutate the funded request, or retroactively change a first answer's schema.
@@ -551,7 +559,8 @@ def _assess(window, receipt):
     identity = {"source_namespace": manifest["selector"]["source"], "room_id": manifest["selector"]["room"],
                 "branch_id": manifest["selector"]["branch"]}
     audit = book._audit_draft(projected, records=records, catalog=prepared["catalog"], identity=identity,
-                              author={"provider": receipt["provider"], "model": receipt["model"], "recipe": author.RECIPE,
+                      author={"provider": receipt["provider"], "model": receipt["model"],
+                              "recipe": book.EXTENDED_NOTES if extended else author.RECIPE,
                                       "prompt_sha256": hashlib.sha256(prepared["messages"][0]["content"].encode()).hexdigest()})
     if manifest["edition"] == JOINED_EDITION:
         joined_errors.extend(correction_target_findings(projected, prepared["catalog"]))
@@ -837,15 +846,23 @@ def repair_references(directory, window, *, save=False, dates=False):
     protected = ("process-notes.json", "review.json", "revision-review.json", path.name)
     if not (directory / "first-answer.json").is_file() or any((directory / name).exists() for name in protected):
         return "preserved"
+    extended = False
     try:
         if inspect_answer(directory, window)[-1]:
             return "already_ready"
     except SummaryError as exc:
-        allowed = {"timeline_invalid_shape"} if dates else {"event_booklet_invalid_status", "event_booklet_invalid_relation"}
+        extended = not dates and str(exc) == "timeline_invalid_shape"
+        allowed = {"timeline_invalid_shape"} if dates or extended else {"event_booklet_invalid_status", "event_booklet_invalid_relation"}
         if str(exc) not in allowed:
             return "unresolved"
     try:
-        if dates:
+        if extended:
+            # Replay unchanged. Only the note reference bound differs from the
+            # original schema. Every other check, including coverage, must pass.
+            first = _read(directory / "first-answer.json")
+            receipt = dict(window=fingerprint(window[0]), revision_of=fingerprint(first),
+                           provider="local", model=book.EXTENDED_NOTES, answer=first["answer"])
+        elif dates:
             first = _read(directory / "first-answer.json")
             if first["window"] != fingerprint(window[0]):
                 raise SummaryError("wrong_author_window")
@@ -874,6 +891,8 @@ def repair_references(directory, window, *, save=False, dates=False):
             raise SummaryError("revision_verification_failed")
     if "revision_quotes" in receipt:
         return "with_quotes"
+    if extended:
+        return "extended_note_sources"
     return "date_only" if dates else "references_only"
 
 
