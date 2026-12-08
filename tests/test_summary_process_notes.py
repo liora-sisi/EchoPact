@@ -209,6 +209,39 @@ def test_display_only_windows_retain_their_original_fallback(tmp_path):
 
 
 @pytest.mark.parametrize("phase", ["thoughts", "final_answer"])
+def test_local_triage_waits_for_results_and_never_treats_dialogue_as_process(tmp_path, phase):
+    text = "这句话很重要。"
+    gateway = official(tmp_path, "a", [text, "周末去哪里？", "还没定。"],
+                       edit=dict(role="assistant", source_ref=f"fixture://a/0?phase={phase}"))
+    cabinet = tmp_path / "real-summary-rooms"
+    stamp = backlog.prepare(gateway, cabinet, limit=3, save=True)["batch"]
+    info, (plan,) = batch._preflight(gateway, cabinet, stamp)
+    child = cabinet / info["segments"][0]["trial"]
+    case, window = room._current_job(gateway, child, plan, plan["jobs"][0])
+    answer = draft(None)
+    answer["events"][0]["facts"][0]["evidence_ids"] = ["s2", "s3"]
+    trial.submit(case, window[0], window=trial.fingerprint(window[0]), provider="human", model="test", answer=answer)
+    first = (case / "first-answer.json").read_bytes()
+    assert batch.triage_completed(gateway, cabinet, stamp)["actions"] == {"not_finished": 1}
+    trial._publish(case / "room-result.json", dict(window=trial.fingerprint(window[0]), state="requires_repair"))
+    preview = batch.triage_completed(gateway, cabinet, stamp)
+    assert not (case / "process-notes.json").exists()
+    result = batch.triage_completed(gateway, cabinet, stamp, save=True)
+    assert preview["actions"] == result["actions"]
+    again = batch.triage_completed(gateway, cabinet, stamp, save=True)
+    assert not again["semantic_approval_granted"] and not list(tmp_path.rglob("*budget*"))
+    assert (case / "first-answer.json").read_bytes() == first
+    saved = trial._read(cabinet / result["report"])
+    assert text not in json.dumps(saved, ensure_ascii=False)
+    if phase == "thoughts":
+        assert result["actions"] == {"short_process": 1} and again["actions"] == {"preserved": 1}
+        assert not saved["focus"] and trial.checked_answer(case, window)[-1]
+    else:
+        assert result["actions"] == {"unresolved": 1} and saved["focus"][0]["reason"] == "dialogue_gap"
+        assert not trial.checked_answer(case, window)[-1]
+
+
+@pytest.mark.parametrize("phase", ["thoughts", "final_answer"])
 def test_batch_repairs_reopen_only_short_process_and_preserve_first(tmp_path, phase):
     text = "这句也需要原样保留。"
     gateway = official(tmp_path, "a", [text, "周末去哪里？", "还没定。"],

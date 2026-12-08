@@ -29,14 +29,14 @@ def test_deepseek_parent_raise_preserves_old_reservations_and_child_ceiling(tmp_
                prior_reserved_usd="19", reservations=[dict(run_id="before", reserved_usd="1")])
     trial._publish(path, old)
     digest = trial.fingerprint(plan)
-    for cap, amount in (("35.01", "1"), ("35", "20.01")):
+    for cap, amount in (("50.01", "1"), ("50", "20.01")):
         with pytest.raises(SummaryError, match="room_exceeds"):
             room.fund(folder, digest, path, cumulative_limit=Decimal(cap), room_limit=Decimal(amount))
     assert trial._read(path) == old
     for _ in range(2):
-        room.fund(folder, digest, path, cumulative_limit=Decimal(35), room_limit=Decimal(1))
+        room.fund(folder, digest, path, cumulative_limit=Decimal(50), room_limit=Decimal(1))
     with room.DeepSeekRoomLedger(path) as ledger:
-        assert ledger.limit == 35 and ledger.total == 20 + Decimal(plan["reserved_usd"])
+        assert ledger.limit == 50 and ledger.total == 20 + Decimal(plan["reserved_usd"])
         assert ledger.data["reservations"][:-1] == old["reservations"]
     other = tmp_path / "other.json"
     trial._publish(other, {**old, "provider": "openai"})
@@ -46,6 +46,25 @@ def test_deepseek_parent_raise_preserves_old_reservations_and_child_ceiling(tmp_
     assert not (tmp_path / "other.json.lock").exists()
     with pytest.raises(SummaryError, match="invalid_trial_budget_ceiling"):
         room.BudgetLedger(other, maximum_limit=Decimal(35))
+
+
+def test_whole_room_freezes_only_matching_scope_including_held_records(tmp_path):
+    gateway = official(tmp_path, "a", ["看展。" * 50, "https://private.example", "短段", "file-0123456789",
+                                      "画画。" * 50, "password: fictitious_example", "散步。" * 50])
+    cabinet = tmp_path / "rooms"
+    options = dict(edition=trial.sparse.CONCISE)
+    report = backlog.whole_room(gateway, cabinet, ROOM, **options)
+    assert report["total"] == 7 and report["selection"]["records"] == 3
+    assert report["held"] == dict(private_reference=2, short_original=1, whole_window_requires_private_inspection=1)
+    with pytest.raises(SummaryError, match="selection_changed"):
+        backlog.whole_room(gateway, cabinet, ROOM, expected_batch="0" * 64, **options)
+    assert not cabinet.exists()
+    frozen = backlog.whole_room(gateway, cabinet, ROOM, expected_batch=report["batch"], **options)
+    assert frozen == dict(report, frozen=True)
+    info, plans = batch._preflight(gateway, cabinet, report["batch"], for_run=True)
+    assert info["windows"] == 3 and all(p["continuation"]["writer_edition"] == trial.sparse.CONCISE for p in plans)
+    with pytest.raises(SummaryError, match="already_started"):
+        backlog.whole_room(gateway, cabinet, ROOM, **options)
 
 
 def second_room(tmp_path, gateway, suffix):
@@ -63,6 +82,39 @@ def unpack(cabinet, report):
     info = trial._read(cabinet / ("batch-" + report["batch"] + ".json"))
     return [(cabinet / part["trial"], room.load_plan(cabinet / part["trial"], part["plan"]))
             for part in info["segments"]]
+
+
+def test_archive_preview_replays_one_room_at_a_time_without_spending(tmp_path):
+    gateway = official(tmp_path, "a", ["看展。" * 50, "明天去画画。" * 20])
+    second_room(tmp_path, gateway, "a")
+    cabinet = tmp_path / "rooms"
+    preview = backlog.inventory_plan(gateway, cabinet)
+    assert not cabinet.exists() and not preview["authorized"]
+    assert preview["totals"]["records"] == 4 and preview["totals"]["selected_rooms"] == 2
+    assert "看展" not in json.dumps(preview, ensure_ascii=False)
+    digest = trial.fingerprint(preview)
+    cabinet.mkdir()
+    path = cabinet / f"archive-preview-{digest}.json"
+    trial._publish(path, preview)
+    cap = Decimal(preview["rooms"][0]["selection"]["reserved_usd"])
+    def portion(**kw):
+        return backlog.preview_slice(gateway, cabinet, digest, start=0, budget=cap, **kw)
+    result = portion()
+    assert result["next_start"] == 1 and result["selection"]["records"] == 2
+    with pytest.raises(SummaryError, match="slice_changed"):
+        portion(expected_batch="0" * 64)
+    assert not list(cabinet.glob("batch-*"))
+    assert portion(expected_batch=result["batch"]) == dict(result, frozen=True)
+    with pytest.raises(SummaryError, match="room_changed"):
+        portion()
+    later = backlog.preview_slice(gateway, cabinet, digest, start=1, budget=Decimal("1"))
+    assert later["next_start"] == 2 and later["batch"] != result["batch"]
+    after = backlog.inventory_plan(gateway, cabinet)
+    assert after["totals"]["already_planned"] == after["totals"]["records"] == 2
+    assert not list(tmp_path.rglob("*budget*"))
+    path.write_text("{}")
+    with pytest.raises(SummaryError, match="preview_changed"):
+        portion()
 
 
 def test_unchanged_does_not_mean_written_and_new_records_get_first_place(tmp_path):

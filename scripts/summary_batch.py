@@ -254,6 +254,87 @@ def check(gateway, cabinet, stamp):
     return _screen(gateway, cabinet, stamp, *_preflight(gateway, cabinet, stamp))
 
 
+def _triage_one(case, window, *, save):
+    """Preserve every prior decision. Try only the existing deterministic repairs."""
+    if any((case / name).exists() for name in
+           ("process-notes.json", "revised-answer.json", "review.json", "revision-review.json")):
+        return "preserved"
+    if not (case / "first-answer.json").is_file():
+        return "no_draft"
+    try:
+        first = trial.inspect_answer(case, window)
+        if first[-1]:
+            return "already_ready"
+        trial.attach_process_notes(case, window, answer_hash=trial.fingerprint(first[0]),
+                                   notes=None, verbatim=True, save=save)
+        return "short_process"
+    except SummaryError:
+        pass
+    action = trial.repair_references(case, window, save=save, dates=True)
+    if action == "unresolved":
+        action = trial.repair_references(case, window, save=save)
+    return action
+
+
+def triage_completed(gateway, cabinet, stamp, *, save=False):
+    """One offline pass. Distinguish unattempted jobs from terminal issues needing source checks."""
+    info, plans = _preflight(gateway, cabinet, stamp)
+    counts, reasons, focus = Counter(), Counter(), []
+    with trial.room_snapshot(gateway) as view:
+        for ref, plan in zip(info["segments"], plans, strict=True):
+            child = cabinet / ref["trial"]
+            for job in plan["jobs"]:
+                case = room.window_dir(child, job["start"])
+                result = case / "room-result.json"
+                if not result.is_file():
+                    counts["not_finished"] += 1
+                    continue
+                if trial._read(result).get("window") != job["window"]:
+                    raise SummaryError("room_result_mismatch")
+                case, window = room._current_job(gateway, child, plan, job, snapshot=view)
+                action = _triage_one(case, window, save=save)
+                counts[action] += 1
+                if not save and action not in {"unresolved", "preserved", "no_draft"}:
+                    continue
+                if action == "no_draft":
+                    reason = "original_only"
+                else:
+                    try:
+                        checked = trial.checked_answer(case, window, revised=(case / "revised-answer.json").is_file())
+                    except SummaryError:
+                        reason = "invalid_structure"
+                    else:
+                        if checked[-1]:
+                            continue
+                        missing = set(checked[3]["uncited_records"])
+                        if any(r["record_id"] in missing and trial.process_record_kind(r) is None
+                               for r in window[1]):
+                            reason = "dialogue_gap"
+                        elif any(v for k, v in checked[3].items() if k != "uncited_records"):
+                            reason = "fact_or_structure"
+                        elif missing:
+                            reason = "process_gap"
+                        else:
+                            reason = "original_only"
+                reasons[reason] += 1
+                focus.append(dict(trial=ref["trial"], start=job["start"], window=job["window"], reason=reason))
+    if sum(counts.values()) != info["windows"]:
+        raise SummaryError("summary_batch_review_incomplete")
+    totals = dict(actions=dict(counts), needs_source_check=dict(reasons), saved=save,
+                  semantic_approval_granted=False)
+    if save:
+        # Keep source order within each priority. Missing chat outranks
+        # an unlinked process note, regardless of where it appeared.
+        priority = ("dialogue_gap", "invalid_structure", "fact_or_structure", "original_only", "process_gap")
+        focus.sort(key=lambda x: priority.index(x["reason"]))
+        report = dict(schema="echo-summary-local-triage-v1", batch=stamp, totals=totals, focus=focus)
+        path = cabinet / ("triage-" + trial.fingerprint(report) + ".json")
+        if not trial._publish(path, report) and trial._read(path) != report:
+            raise SummaryError("summary_batch_report_changed")
+        totals = dict(totals, report=path.name)
+    return totals
+
+
 def link_short_process(gateway, cabinet, stamp, *, save=False):
     """Local appendix only. Leave mixed gaps, long text and all previous decisions alone."""
     info, plans = _preflight(gateway, cabinet, stamp)

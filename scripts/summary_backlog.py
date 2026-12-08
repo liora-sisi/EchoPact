@@ -8,6 +8,7 @@ from decimal import Decimal
 from itertools import groupby
 import json
 from pathlib import Path
+import re
 
 from backend.mcp.readonly_server import ReadonlyGateway
 from backend.memory import summary_window_trial as trial
@@ -109,22 +110,22 @@ def _count(view, past, cases):
     return rows, tasks, len(old.keys() - current.keys())
 
 
-def _split(view, key, tree, rows, revision, holds):
+def _split(view, key, tree, rows, revision, holds, *, edition=trial.EDITION):
     """A bad original should not drop valid neighbours or join across the gap."""
     try:
-        plan, manifests = batch.segment(view, key, tree, rows, revision)
+        plan, manifests = batch.segment(view, key, tree, rows, revision, edition=edition)
     except SummaryError as exc:
         if len(rows) == 1:
             holds.append(dict(branch=rows[0]["branch_id"], position=rows[0]["position"], reason=str(exc)))
             return
         middle = len(rows) // 2
-        yield from _split(view, key, tree, rows[:middle], revision, holds)
-        yield from _split(view, key, tree, rows[middle:], revision, holds)
+        yield from _split(view, key, tree, rows[:middle], revision, holds, edition=edition)
+        yield from _split(view, key, tree, rows[middle:], revision, holds, edition=edition)
     else:
         yield plan, manifests
 
 
-def _select(view, tasks, limit, groups, *, skip_short=False):
+def _select(view, tasks, limit, groups, *, skip_short=False, edition=trial.EDITION):
     staged = []
     for group in groups:
         for row, fresh, occupied in tasks:
@@ -155,7 +156,7 @@ def _select(view, tasks, limit, groups, *, skip_short=False):
                             holds.extend(dict(branch=r["branch_id"], position=r["position"],
                                               reason="private_reference") for r in span)
                             continue
-                        for plan, manifests in _split(view, key, tree, list(span), revision, holds):
+                        for plan, manifests in _split(view, key, tree, list(span), revision, holds, edition=edition):
                             # Never detach a short correction from a longer surrounding segment.
                             if skip_short and len(part) == len(path) and plan["chars"] <= sparse.PREVIEW_CHARS:
                                 holds.extend(dict(branch=plan["branch"], position=link["position"],
@@ -179,6 +180,127 @@ def _verify_selection(staged, cases):
         claimed.update(records)
     if any((key, rid) in claimed for key, windows in cases.items() for _, ids in windows for rid in ids):
         raise SummaryError("previous_window_in_summary_batch")
+
+
+def inventory_plan(gateway, cabinet, *, edition=sparse.CONCISE, progress=None):
+    """Price and bind the remaining archive without claiming windows or funding calls."""
+    if edition not in sparse.EDITIONS:
+        raise SummaryError("unknown_batch_writer_edition")
+    cases = batch.windows(cabinet, gateway.agent_id)
+    totals, holds = Counter(), Counter()
+    rooms, reserved = [], Decimal(0)
+    with trial.room_snapshot(gateway) as view:
+        inventory = room._inventory(view)
+        for key in _recent(view):
+            count, digest = inventory[key]
+            occupied = set().union(*(ids for _, ids in cases.get(key, ())))
+            if occupied:
+                tree = branch._tree(view, key)
+                if not occupied <= tree.identities.keys() or len(tree.identities) != count:
+                    raise SummaryError("saved_window_not_in_room")
+            pending = count - len(occupied)
+            row = dict(room=key, history=dict(pending=pending))
+            staged = _select(view, [(row, None, occupied)], pending, ("history",),
+                             skip_short=True, edition=edition)
+            _verify_selection(staged, cases)
+            info = batch.describe(gateway.agent_id, staged)
+            held = Counter(h["reason"] for h in row.get("exceptions", []))
+            if row.get("blocked"):
+                held["blocked_room"] += pending
+            if info["records"] + sum(held.values()) != pending:
+                raise SummaryError("summary_inventory_mismatch")
+            holds.update(held)
+            totals.update(originals=count, already_planned=len(occupied), held=sum(held.values()),
+                          records=info["records"], chars=info["chars"], windows=info["windows"],
+                          selected_rooms=info["rooms"])
+            reserved += Decimal(info["reserved_usd"])
+            rooms.append(dict(room=key, revision=digest, total=count, held=dict(held),
+                              occupied=trial.fingerprint(sorted(occupied)), selection=info))
+            if progress:
+                progress(len(rooms), len(inventory), dict(totals))
+    if totals["originals"] != sum(c for c, _ in inventory.values()):
+        raise SummaryError("summary_inventory_mismatch")
+    return dict(schema="echo-summary-archive-preview-v1", edition=edition, rooms=rooms, totals=dict(totals),
+                held=dict(holds), reserved_usd=str(reserved), authorized=False)
+
+
+def preview_slice(gateway, cabinet, digest, *, start, budget, expected_batch=None):
+    """Rebuild a bounded portion of a pinned preview. This never authorizes an API call."""
+    if (not re.fullmatch("[a-f0-9]{64}", digest) or type(start) is not int or start < 0
+            or not isinstance(budget, Decimal) or not budget.is_finite() or not 0 < budget <= 20):
+        raise SummaryError("invalid_preview_slice")
+    preview = trial._read(cabinet / f"archive-preview-{digest}.json")
+    if (trial.fingerprint(preview) != digest or preview["schema"] != "echo-summary-archive-preview-v1"
+            or preview["edition"] not in sparse.EDITIONS or start >= len(preview["rooms"])):
+        raise SummaryError("archive_preview_changed")
+    cases = batch.windows(cabinet, gateway.agent_id)
+    remaining, staged, stop = budget, [], start
+    with trial.room_snapshot(gateway) as view:
+        inventory = room._inventory(view)
+        for entry in preview["rooms"][start:]:
+            info = entry["selection"]
+            if not info["records"]:
+                stop += 1
+                continue
+            amount = Decimal(info["reserved_usd"])
+            if amount > remaining:
+                break
+            key = entry["room"]
+            occupied = set().union(*(ids for _, ids in cases.get(key, ())))
+            if (inventory.get(key) != (entry["total"], entry["revision"])
+                    or trial.fingerprint(sorted(occupied)) != entry["occupied"]):
+                raise SummaryError("archive_room_changed")
+            pending = entry["total"] - len(occupied)
+            row = dict(room=key, history=dict(pending=pending))
+            plans = _select(view, [(row, None, occupied)], pending, ("history",),
+                            skip_short=True, edition=preview["edition"])
+            if batch.describe(gateway.agent_id, plans) != info:
+                raise SummaryError("archive_scope_changed")
+            staged.extend(plans)
+            remaining -= amount
+            stop += 1
+    if not staged:
+        raise SummaryError("no_whole_room_within_slice")
+    _verify_selection(staged, cases)
+    selection = batch.describe(gateway.agent_id, staged)
+    stamp = trial.fingerprint(selection)
+    if expected_batch is not None:
+        if stamp != expected_batch:
+            raise SummaryError("archive_slice_changed")
+        if batch.freeze(cabinet, gateway.agent_id, staged) != stamp:
+            raise SummaryError("summary_batch_changed")
+    return dict(preview=digest, start=start, next_start=stop, batch=stamp, frozen=expected_batch is not None,
+                selection={k: selection[k] for k in ("rooms", "records", "windows", "chars", "reserved_usd")})
+
+
+def whole_room(gateway, cabinet, key, *, edition=trial.EDITION, expected_batch=None):
+    """Plan one untouched room, accounting for every original before freezing any work."""
+    if edition not in sparse.EDITIONS:
+        raise SummaryError("unknown_batch_writer_edition")
+    cases = batch.windows(cabinet, gateway.agent_id)
+    if cases.get(key):
+        raise SummaryError("room_already_started")
+    with trial.room_snapshot(gateway) as view:
+        count = room._inventory(view).get(key, (0,))[0]
+        if not count:
+            raise SummaryError("room_not_visible")
+        row = dict(room=key, history=dict(pending=count))
+        staged = _select(view, [(row, None, set())], count, ("history",), skip_short=True, edition=edition)
+    _verify_selection(staged, cases)
+    holds = row.get("exceptions", [])
+    info = batch.describe(gateway.agent_id, staged)
+    if (not staged or row.get("blocked") or info["records"] + len(holds) != count
+            or len({(h["branch"], h["position"]) for h in holds}) != len(holds)):
+        raise SummaryError("whole_room_coverage_incomplete")
+    stamp = trial.fingerprint(info)
+    if expected_batch is not None:
+        if expected_batch != stamp:
+            raise SummaryError("whole_room_selection_changed")
+        if batch.freeze(cabinet, gateway.agent_id, staged) != stamp:
+            raise SummaryError("summary_batch_changed")
+    return dict(batch=stamp, edition=edition, total=count, frozen=expected_batch is not None,
+                held=dict(Counter(h["reason"] for h in holds)),
+                selection={k: info[k] for k in ("rooms", "records", "windows", "chars", "reserved_usd")})
 
 
 def prepare(gateway, cabinet, *, earlier=None, limit=0, scope="both", save=False, report_only=False,
@@ -226,6 +348,17 @@ def prepare(gateway, cabinet, *, earlier=None, limit=0, scope="both", save=False
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest="action", required=True)
+    inventory = actions.add_parser("inventory-plan", help="Price remaining v12 drafts offline. No funding.")
+    inventory.add_argument("--save", action="store_true", help="Keep the private scope without reserving work.")
+    portion = actions.add_parser("preview-slice", help="Recheck a sequence of whole rooms. No funding.")
+    portion.add_argument("--preview", required=True)
+    portion.add_argument("--start", type=int, required=True)
+    portion.add_argument("--budget", type=Decimal, required=True)
+    portion.add_argument("--expected-batch")
+    whole = actions.add_parser("whole-room", help="Preview one new room, or freeze an exact prior preview.")
+    whole.add_argument("--room", required=True)
+    whole.add_argument("--expected-batch")
+    whole.add_argument("--concise", action="store_true")
     plan = actions.add_parser("plan", help="Offline. Default is inventory only.")
     plan.add_argument("--previous-db", type=Path)
     plan.add_argument("--max-records", type=int, default=0)
@@ -236,6 +369,9 @@ def main(argv=None):
     save.add_argument("--report-only", action="store_true", help="Keep the report without claiming any records.")
     inspect = actions.add_parser("check", help="Screen a frozen batch offline, without charging or sending.")
     inspect.add_argument("--batch", required=True)
+    triage = actions.add_parser("triage", help="Check finished drafts and group remaining issues offline.")
+    triage.add_argument("--batch", required=True)
+    triage.add_argument("--save", action="store_true", help="Keep separate local repairs and a text-free review list.")
     links = actions.add_parser("link-process", help="Preview short process originals for the local review appendix.")
     links.add_argument("--batch", required=True)
     links.add_argument("--save", action="store_true", help="Save pointers only, without granting review credit.")
@@ -251,7 +387,22 @@ def main(argv=None):
     args = parser.parse_args(argv)
     cabinet = room.single.transport.protected(room.single.PRIVATE_ROOT / "real-summary-rooms")
     gateway = ReadonlyGateway.from_environment()
-    if args.action == "plan":
+    if args.action == "inventory-plan":
+        preview = inventory_plan(gateway, cabinet)
+        result = {k: v for k, v in preview.items() if k != "rooms"}
+        result["fingerprint"] = trial.fingerprint(preview)
+        if args.save:
+            cabinet.mkdir(parents=True, exist_ok=True)
+            path = cabinet / ("archive-preview-" + result["fingerprint"] + ".json")
+            if not trial._publish(path, preview) and trial._read(path) != preview:
+                raise SummaryError("archive_preview_changed")
+    elif args.action == "preview-slice":
+        result = preview_slice(gateway, cabinet, args.preview, start=args.start, budget=args.budget,
+                               expected_batch=args.expected_batch)
+    elif args.action == "whole-room":
+        result = whole_room(gateway, cabinet, args.room, expected_batch=args.expected_batch,
+                            edition=sparse.CONCISE if args.concise else trial.EDITION)
+    elif args.action == "plan":
         previous = (ReadonlyGateway(str(args.previous_db.resolve(strict=True)), gateway.agent_id)
                     if args.previous_db else None)
         report = prepare(gateway, cabinet, earlier=previous, limit=args.max_records, scope=args.scope,
@@ -261,6 +412,8 @@ def main(argv=None):
                       report=trial.fingerprint(report))
     elif args.action == "check":
         result = batch.check(gateway, cabinet, args.batch)
+    elif args.action == "triage":
+        result = batch.triage_completed(gateway, cabinet, args.batch, save=args.save)
     elif args.action == "link-process":
         result = batch.link_short_process(gateway, cabinet, args.batch, save=args.save)
     elif args.action == "repair-references":
