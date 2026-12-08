@@ -1,6 +1,7 @@
 import json
 import sqlite3
 
+import numpy as np
 import pytest
 
 from backend.memory import semantic_incremental as inc
@@ -30,13 +31,14 @@ def test_without_scope_or_consent_no_index_access(text):
     assert not passages.PassageSearch("absent", "owner", "absent", None).compare(text)["passages"]
 
 
-def test_references_only_with_preserved_constraints_and_unchanged_originals(tmp_path):
+@pytest.mark.parametrize("ranking", ["peak", "exchange"])
+def test_references_only_with_preserved_constraints_and_unchanged_originals(tmp_path, ranking):
     db, enc, index = corpus(tmp_path), FakeEncoder(), tmp_path / "index"
     inc.build(db, "owner", index, enc)
     gateway = ReadonlyGateway(str(db), "owner")
     q = "以前去烧烤店的时候我说过不吃什么呀"
     before = gateway.recall(dict(query=q, limit=2))
-    runner = passages.PassageSearch(db, "owner", index, enc)
+    runner = passages.PassageSearch(db, "owner", index, enc, ranking=ranking)
     report = runner.compare(q)
     assert runner.compare(q) == report
     assert "negation_or_revision" in report["constraints"]
@@ -56,6 +58,29 @@ def test_references_only_with_preserved_constraints_and_unchanged_originals(tmp_
         conn.execute("UPDATE vectors SET checksum=zeroblob(32) WHERE id=1")
     with pytest.raises(inc.Error, match="invalid_vector_checkpoint"):
         runner.compare(q)
+
+
+def test_sustained_exchange_beats_a_single_peak_and_anchor_stays_in_winning_turn():
+    # First turn appears alone and in a pair. Its outlier must not become the
+    # entry for the next exchange. The third group has its own local offsets.
+    layout = (np.array([0, 2, 6]), np.array([0, 2, 4, 6]), np.array([0, 1, 0, 1, 2, 3, 4]))
+    signal = np.array([.99, .01, .80, .85, .10])
+    total, overlap, evidence = passages._exchange_scores(signal, signal, layout)
+    assert total.argmax() == 1
+    assert overlap == pytest.approx([.5, .6625, .1])
+    assert [passages._entry(i, evidence) for i in range(3)] == [0, 3, 0]
+
+
+def test_uniform_exchange_scores_are_finite_and_stable():
+    layout = (np.array([0]), np.array([0, 1]), np.arange(2))
+    total, _, evidence = passages._exchange_scores(np.ones(2), np.ones(2), layout)
+    assert total.tolist() == [0.]
+    assert passages._entry(0, evidence) == 0
+
+
+def test_unknown_ranking_rejected_before_read():
+    with pytest.raises(ValueError, match="invalid_passage_ranking"):
+        passages.PassageSearch("absent", "owner", "absent", None, ranking="typo")
 
 
 def test_no_partial_generation_or_changed_source(tmp_path):

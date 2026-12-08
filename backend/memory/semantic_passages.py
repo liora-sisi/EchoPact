@@ -45,15 +45,18 @@ def _pairs(rows):
             yield pair
 
 
-def _layout(db, agent, table):
+def _layout(db, agent, table, ranking):
     """Keep only group membership, aggregate weights and character postings in RAM."""
     import numpy as np
 
     sql, args = visible_record_rowids_query(db, agent)
     counts, tokens, lengths = Counter(), {}, {}
-    for key, kind, ref, content in db.execute(
-            f"SELECT id,source_kind,source_ref,content FROM records_v1 WHERE id IN ({sql})", args):
+    users = set()
+    for key, kind, ref, content, role in db.execute(
+            f"SELECT id,source_kind,source_ref,content,role FROM records_v1 WHERE id IN ({sql})", args):
         if _content_phase(kind, ref) in (None, "final_answer"):
+            if role == "user":
+                users.add(key)
             codes = {ord(ch) for ch in set(content) if "\u4e00" <= ch <= "\u9fff"}
             tokens[key] = array("H", codes)
             lengths[key] = len(content)
@@ -67,31 +70,85 @@ def _layout(db, agent, table):
         WHERE r.id IN ({sql}) ORDER BY r.source_kind,r.conversation_id,m.branch_id,m.position,r.id""", args)
     groups, sizes, offsets, pieces = [], [], [], []
     postings = defaultdict(lambda: array("I"))
+    starts, turns, members, positions = [], [], [], {}
     for ids in _pairs((s, r, b, p, role, i if i in tokens else None) for s, r, b, p, role, i in stream):
+        groups.append(ids)
+        if ranking == "exchange":
+            starts.append(len(members))
+            for key in ids:
+                if key in users:
+                    turns.append(len(members))
+                if key not in positions:
+                    positions[key] = len(sizes)
+                    for code in tokens[key]:
+                        postings[code].append(len(sizes))
+                    sizes.append(max(80, lengths[key]) ** .20)
+                    offsets.append(len(pieces))
+                    pieces.extend(vid for _, _, vid in table[key][2])
+                members.append(positions[key])
+            continue
         for code in set().union(*(tokens[i] for i in ids)):
-            postings[code].append(len(groups))
+            postings[code].append(len(sizes))
         sizes.append(max(250, sum(lengths[i] for i in ids)) ** .15)
         offsets.append(len(pieces))
         pieces.extend(vid for i in ids for _, _, vid in table[i][2])
-        groups.append(ids)
-    return groups, np.asarray(sizes), np.asarray(offsets), np.asarray(pieces), weights, dict(postings)
+    boundaries = (np.asarray(starts), np.asarray(turns), np.asarray(members)) if starts else None
+    return groups, np.asarray(sizes), np.asarray(offsets), np.asarray(pieces), weights, dict(postings), boundaries
+
+
+def _exchange_scores(semantic, lexical, boundaries):
+    """Balance sustained evidence with the best complete turn in each group."""
+    import numpy as np
+
+    starts, turns, members = boundaries
+    first = np.searchsorted(turns, starts)
+    if not np.array_equal(turns[first], starts):
+        raise inc.Error("invalid_passage_boundaries")
+
+    def standard(x):
+        return (x - x.mean()) / max(x.std(), 1e-8)
+
+    def average(x, at):
+        return np.add.reduceat(x, at) / np.diff(np.r_[at, len(x)])
+
+    # Each body casts one vote, however many chunks the original needed.
+    sem, lex = semantic[members], lexical[members]
+    turn = standard(average(sem, turns)) + standard(average(lex, turns))
+    group_sem, group_lex = average(sem, starts), average(lex, starts)
+    total = standard(group_sem) + standard(group_lex) + standard(np.maximum.reduceat(turn, first))
+    return total, group_lex, (starts, turns, first, turn, standard(sem) + standard(lex))
+
+
+def _entry(n, evidence):
+    """Open the strongest body of the winning turn, using group-relative offsets."""
+    import numpy as np
+
+    starts, turns, first, turn, body = evidence
+    stop = first[n + 1] if n + 1 < len(first) else len(turns)
+    winner = first[n] + np.argmax(turn[first[n]:stop])
+    lo = turns[winner]
+    hi = turns[winner + 1] if winner + 1 < len(turns) else len(body)
+    return int(lo - starts[n] + np.argmax(body[lo:hi]))
 
 
 def _rank(db, agent, table, layout, scores, chars, limit):
     import numpy as np
 
-    groups, sizes, offsets, pieces, weights, postings = layout
+    groups, sizes, offsets, pieces, weights, postings, boundaries = layout
     if not groups:
         return []
-    lexical = np.zeros(len(groups))
+    lexical = np.zeros(len(sizes))
     for code in sorted(chars):
         if code in postings:
             lexical[np.asarray(postings[code])] += weights[code]
     lexical /= sizes
     semantic = np.maximum.reduceat(scores[pieces], offsets)
-    values = np.column_stack((semantic, lexical))
-    scaled = (values - values.mean(axis=0)) / np.maximum(values.std(axis=0), 1e-8)
-    total = scaled.sum(axis=1)
+    if boundaries is None:
+        values = np.column_stack((semantic, lexical))
+        scaled = (values - values.mean(axis=0)) / np.maximum(values.std(axis=0), 1e-8)
+        total = scaled.sum(axis=1)
+    else:
+        total, lexical, evidence = _exchange_scores(semantic, lexical, boundaries)
     result, taken = [], set()
     for n in np.argsort(-total, kind="stable"):
         ids = groups[n]
@@ -111,8 +168,9 @@ def _rank(db, agent, table, layout, scores, chars, limit):
             points.append(dict(record_id=rid, expected_content_sha256=sha, offset=start, length=end-start))
         # The first pass can open just one original per group, with exactly
         # the same read budget as the single-record baseline.
-        result.append(dict(pointers=points, anchor=int(np.argmax(best)),
-                           similarity=float(semantic[n]), overlap=float(lexical[n])))
+        anchor = int(np.argmax(best)) if boundaries is None else _entry(n, evidence)
+        result.append(dict(pointers=points, anchor=anchor,
+                           similarity=float(best[anchor]), overlap=float(lexical[n])))
         taken.update(ids)
         if len(result) == limit:
             break
@@ -122,7 +180,10 @@ def _rank(db, agent, table, layout, scores, chars, limit):
 class PassageSearch:
     """Single-owner offline experiment. Reopen on any change of source or generation."""
 
-    def __init__(self, db_path, agent, index_path, encoder):
+    def __init__(self, db_path, agent, index_path, encoder, *, ranking="exchange"):
+        if ranking not in ("peak", "exchange"):
+            raise ValueError("invalid_passage_ranking")
+        self._ranking = ranking
         self._source = Path(db_path).absolute()
         self._index = Path(index_path).absolute()
         self._agent = agent
@@ -155,7 +216,7 @@ class PassageSearch:
                     raise inc.Error("vector_visibility_mismatch")
                 table = {key: (rid, sha, spans) for key, rid, sha, spans in
                          inc._occurrences(index, state, visible, hashlib.sha256())}
-                layout = _layout(db, self._agent, table)
+                layout = _layout(db, self._agent, table, self._ranking)
                 self._saved = ((signature, state), table, layout)
             _, table, layout = self._saved
             result["passages"] = _rank(db, self._agent, table, layout, scores, chars, limit)
