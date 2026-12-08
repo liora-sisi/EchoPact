@@ -398,6 +398,108 @@ def triage_completed(gateway, cabinet, stamp, *, save=False):
     return totals
 
 
+def _disposition(case, window):
+    """Decide whether to keep an isolated candidate. Never issue a review."""
+    revised = (case / "revised-answer.json").is_file()
+    if not revised and not (case / "first-answer.json").is_file():
+        return "original", "no_draft"
+    try:
+        receipt, _, _, diagnostics, eligible = trial.checked_answer(case, window, revised=revised)
+    except SummaryError:
+        return "original", "invalid_draft"
+    if not eligible:
+        if all(trial.process_record_kind(r) for r in window[1]):
+            return "original", "process_only"
+        if any(v for k, v in diagnostics.items() if k != "uncited_records"):
+            return "original", "fact_or_structure"
+        return "original", "missing_source" if diagnostics["uncited_records"] else "insufficient"
+    review = case / ("revision-review.json" if revised else "review.json")
+    if review.exists() and not room.review_queue._credit(case, window):
+        return "original", "failed_review"
+    chars = window[0]["source_chars"]
+    sizes = trial.sparse.measure(receipt["answer"], chars, 0)
+    if chars <= trial.sparse.PREVIEW_CHARS:
+        return "original", "short_source"
+    if sizes["reading_chars"] >= chars:
+        return "original", "no_saving"
+    if trial.sparse.body_check(sizes)["rewrite"]:
+        return "original", "over_40" if sizes["body_chars"] * 10 > chars * 4 else "filler"
+    return ("reviewed", None) if review.exists() else ("candidate", None)
+
+
+def _finish(gateway, cabinet, stamp, info, plans):
+    """One local pass. Terminal quality failures never enqueue another model call."""
+    groups, records, reasons = Counter(), Counter(), Counter()
+    exceptions = []
+    with trial.room_snapshot(gateway) as view:
+        for ref, plan in zip(info["segments"], plans, strict=True):
+            child = cabinet / ref["trial"]
+            for job in plan["jobs"]:
+                case, window = room._current_job(gateway, child, plan, job, snapshot=view)
+                result = case / "room-result.json"
+                if not result.is_file():
+                    route, reason = "unfinished", "attempt_only" if attempted(case) else "pending"
+                else:
+                    saved = trial._read(result)
+                    if saved["window"] != job["window"]:
+                        raise SummaryError("room_result_mismatch")
+                    if saved["state"] not in {"needs_source_review", "requires_repair", "attempt_without_answer"}:
+                        raise SummaryError("unknown_room_result")
+                    _triage_one(case, window, save=True)
+                    route, reason = _disposition(case, window)
+                groups[route] += 1
+                records[route] += job["count"]
+                if reason:
+                    reasons[reason] += 1
+                    exceptions.append(dict(trial=ref["trial"], start=job["start"], count=job["count"],
+                                           window=job["window"], route=route, reason=reason))
+    if sum(groups.values()) != info["windows"] or sum(records.values()) != info["records"]:
+        raise SummaryError("summary_batch_review_incomplete")
+    totals = dict(groups=dict(groups), records=dict(records), reasons=dict(reasons),
+                  finished=not groups["unfinished"], semantic_approval_granted=False)
+    report = dict(schema="echo-summary-disposition-v1", batch=stamp, totals=totals, exceptions=exceptions)
+    digest = trial.fingerprint(report)
+    path = cabinet / f"disposition-{digest}.json"
+    if not trial._publish(path, report) and trial._read(path) != report:
+        raise SummaryError("summary_batch_report_changed")
+    return dict(totals, report=digest)
+
+
+def finish(gateway, cabinet, stamp):
+    return _finish(gateway, cabinet, stamp, *_preflight(gateway, cabinet, stamp))
+
+
+def original_from_report(gateway, cabinet, digest, position):
+    """Reopen one fallback group from the authenticated archive, never from a draft."""
+    if not re.fullmatch("[a-f0-9]{64}", digest):
+        raise SummaryError("invalid_disposition")
+    report = trial._read(cabinet / f"disposition-{digest}.json")
+    if (trial.fingerprint(report) != digest or report["schema"] != "echo-summary-disposition-v1"
+            or type(position) is not int or not 0 <= position < len(report["exceptions"])):
+        raise SummaryError("invalid_disposition")
+    row = report["exceptions"][position]
+    if row["route"] != "original":
+        raise SummaryError("not_an_original_fallback")
+    stamp = report["batch"]
+    if not re.fullmatch("[a-f0-9]{64}", stamp):
+        raise SummaryError("wrong_summary_batch")
+    info = trial._read(cabinet / f"batch-{stamp}.json")
+    if trial.fingerprint(info) != stamp or info["principal"] != gateway.agent_id:
+        raise SummaryError("wrong_summary_batch")
+    for ref in info["segments"]:
+        if ref["trial"] != row["trial"] or ref["trial"] != "batch-" + ref["plan"][:32]:
+            continue
+        if not re.fullmatch("[a-f0-9]{64}", ref["plan"]):
+            raise SummaryError("wrong_summary_batch")
+        child = cabinet / ref["trial"]
+        plan = room.load_plan(child, ref["plan"])
+        for job in plan["jobs"]:
+            if all(row[key] == job[key] for key in ("start", "count", "window")):
+                _, window = room._current_job(gateway, child, plan, job)
+                return window[1]
+    raise SummaryError("invalid_disposition")
+
+
 def link_short_process(gateway, cabinet, stamp, *, save=False):
     """Local appendix only. Leave mixed gaps, long text and all previous decisions alone."""
     info, plans = _preflight(gateway, cabinet, stamp)
@@ -482,4 +584,6 @@ def execute(gateway, cabinet, stamp, *, cumulative_limit, batch_limit, workers=3
         results.update(status["windows"])
         if progress:
             progress(dict(results))
+    if all(p["continuation"].get("writer_edition") == trial.sparse.CONCISE for p in plans):
+        return dict(windows=dict(results), disposition=_finish(gateway, cabinet, stamp, info, plans))
     return _screen(gateway, cabinet, stamp, info, plans)

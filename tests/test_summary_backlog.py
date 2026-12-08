@@ -114,6 +114,65 @@ def unpack(cabinet, report):
             for part in info["segments"]]
 
 
+@pytest.mark.parametrize("defect", ["missing_source", "over_40", "no_draft", "invalid_draft", "failed_review"])
+def test_concise_batch_parks_one_window_and_continues_without_retry(tmp_path, defect):
+    texts = ["看展。" * 50, "明天去画画。" * 20]
+    gateway = official(tmp_path, "a", texts)
+    second_room(tmp_path, gateway, "a")
+    cabinet = tmp_path / "rooms"
+    preview = backlog.inventory_plan(gateway, cabinet)
+    digest = trial.fingerprint(preview)
+    cabinet.mkdir()
+    trial._publish(cabinet / f"archive-preview-{digest}.json", preview)
+    args = dict(start=0, budget=Decimal("0.5"))
+    stamp = backlog.preview_slice(gateway, cabinet, digest, **args)["batch"]
+    frozen = backlog.preview_slice(gateway, cabinet, digest, expected_batch=stamp, **args)
+    assert frozen["selection"]["rooms"] == 2
+    trial._publish(tmp_path / room.LEDGER_NAME, dict(schema="echo-summary-budget-v1", provider="deepseek",
+                   limit_usd="0.05", prior_reserved_usd="0.04", reservations=[]))
+    pending = batch.finish(gateway, cabinet, stamp)
+    assert not pending["finished"] and pending["groups"] == {"unfinished": 2}
+    with pytest.raises(SummaryError, match="not_an_original_fallback"):
+        batch.original_from_report(gateway, cabinet, pending["report"], 0)
+    calls = []
+
+    def writer(case, window, token, *args, **kwargs):
+        calls.append(token)
+        bad = len(calls) == 1
+        answer = draft(None)
+        fact = answer["events"][0]["facts"][0]
+        if bad and defect == "missing_source":
+            fact["evidence_ids"] = ["s1"]
+        if bad and defect == "over_40":
+            fact["text"] = "原先约了看展，后来约好画画。" * 9
+        if bad and defect == "invalid_draft":
+            fact["evidence_ids"] = ["s99"]
+        if not bad or defect != "no_draft":
+            result = trial.submit(case, window[0], window=token, provider="human", model="fixture", answer=answer)
+            if bad and defect == "failed_review":
+                trial.record_review(case, window, answer_hash=result["first_answer"], passed=False, note="不符")
+        return dict(first_answer_check="requires_repair" if bad else "needs_source_review", usage={})
+
+    result = batch.execute(gateway, cabinet, stamp, writer=writer, **LIMITS)
+    finish = result["disposition"]
+    assert finish["finished"] and not finish["semantic_approval_granted"]
+    assert finish["groups"] == {"candidate": 1, "original": 1}
+    assert finish["reasons"] == {defect: 1}
+    assert batch.execute(gateway, cabinet, stamp, writer=writer, **LIMITS) == result
+    assert len(calls) == 2 and calls[0] != calls[1]
+    assert batch.finish(gateway, cabinet, stamp) == finish
+    assert "batch" not in backlog.prepare(gateway, cabinet, limit=4)
+    rows = batch.original_from_report(gateway, cabinet, finish["report"], 0)
+    assert [r["content"] for r in rows] == texts
+    path = cabinet / ("disposition-" + finish["report"] + ".json")
+    report = trial._read(path)
+    assert "看展" not in json.dumps(report, ensure_ascii=False)
+    report["exceptions"][0]["window"] = calls[1]
+    path.write_bytes(trial.compact(report))
+    with pytest.raises(SummaryError, match="invalid_disposition"):
+        batch.original_from_report(gateway, cabinet, finish["report"], 0)
+
+
 def test_archive_preview_replays_one_room_at_a_time_without_spending(tmp_path):
     gateway = official(tmp_path, "a", ["看展。" * 50, "明天去画画。" * 20])
     second_room(tmp_path, gateway, "a")

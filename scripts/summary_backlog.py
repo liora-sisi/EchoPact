@@ -369,6 +369,8 @@ def main(argv=None):
     save.add_argument("--report-only", action="store_true", help="Keep the report without claiming any records.")
     inspect = actions.add_parser("check", help="Screen a frozen batch offline, without charging or sending.")
     inspect.add_argument("--batch", required=True)
+    finish = actions.add_parser("finish", help="Save local fixes and a text-free fallback list. No model calls.")
+    finish.add_argument("--batch", required=True)
     links_preview = actions.add_parser("inspect-links", help="Count locally maskable links outside a single-room batch.")
     links_preview.add_argument("--batch", required=True)
     triage = actions.add_parser("triage", help="Check finished drafts and group remaining issues offline.")
@@ -414,6 +416,8 @@ def main(argv=None):
                       report=trial.fingerprint(report))
     elif args.action == "check":
         result = batch.check(gateway, cabinet, args.batch)
+    elif args.action == "finish":
+        result = batch.finish(gateway, cabinet, args.batch)
     elif args.action == "inspect-links":
         result = batch.inspect_held_links(gateway, cabinet, args.batch)
     elif args.action == "triage":
