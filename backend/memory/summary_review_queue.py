@@ -62,12 +62,16 @@ def observe(directory, window, row, corrections):
     cues = [pos for pos, text in dialogue if starts_correction(text)]
     if cues:
         reasons.add("correction")
+    if row.get("first_route") == "compare_originals":
+        reasons.add("fact_or_structure")
     batch = dict(start=row["start"], count=len(members), trial=directory.name, state=row["state"],
                  original_cues=cues, correction_items=corrections, issues=row.get("issues", []),
                  original_fallbacks=[dict(record_id=p["record_id"], expected_content_sha256=p["expected_content_sha256"])
                                      for p in missing])
     if row.get("correction_targets_to_review"):
         batch["correction_targets_to_review"] = row["correction_targets_to_review"]
+    if "first_route" in row:
+        batch["first_route"] = row["first_route"]
     return dict(batch=batch, members=members, credit=_credit(directory, window), reasons=reasons,
                 boundary_cue=bool(cues and cues[0] == dialogue[0][0]))
 

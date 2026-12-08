@@ -176,6 +176,7 @@ def _preflight(gateway, cabinet, stamp, *, for_run=False):
 
 def _screen(gateway, cabinet, stamp, info, plans):
     results, checks, first, gaps = Counter(), Counter(), Counter(), Counter()
+    routes, sizes = Counter(), Counter()
     appendix, current = Counter(), Counter()
     details = []
     for ref, plan in zip(info["segments"], plans):
@@ -195,6 +196,8 @@ def _screen(gateway, cabinet, stamp, info, plans):
         checks.update({k: result["totals"][k] for k in ("reviewed", "focus", "sample", "deferred")})
         first.update(audit["totals"]["windows"])
         current.update(audit["totals"]["current_drafts"])
+        routes.update(audit["totals"].get("first_routes", {}))
+        sizes.update(audit["totals"].get("measured_drafts", {}))
         gaps.update(audit["totals"]["still_requires_citation_by_phase"])
         appendix.update(audit["totals"].get("process_appendix", {}))
         details.append(dict(ref, sweep=trial.fingerprint(result), audit=result["audit"]))
@@ -204,6 +207,8 @@ def _screen(gateway, cabinet, stamp, info, plans):
         raise SummaryError("summary_batch_review_incomplete")
     totals = dict(windows=dict(results), screening=dict(checks), first_drafts=dict(first),
                   current_drafts=dict(current), citation_gaps=dict(gaps))
+    if routes:
+        totals.update(first_routes=dict(routes), measured_drafts=dict(sizes))
     if appendix:
         totals["process_appendix"] = dict(appendix)
         totals["ready_with_appendix"] = first["ready_for_source_review"] + appendix["windows"]

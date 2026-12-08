@@ -14,6 +14,7 @@ import threading
 
 from backend.mcp.readonly_server import ReadonlyGateway
 from backend.memory import summary_window_trial as trial
+from backend.memory import summary_sparse as sparse
 from backend.memory import summary_review_queue as review_queue
 from backend.memory.reviewed_topics import branch_fingerprint, ends_turn
 from backend.memory.summary_review_assist import LOOKBACK
@@ -522,6 +523,8 @@ def _inspect_room(gateway, directory, plan, *, observe=None, snapshot=None, assi
     groups, missing_phases, issues = Counter(), Counter(), Counter()
     required_phases = Counter()
     activity_originals = 0
+    compression = Counter()
+    routes = Counter()
     annotated = Counter()
     latest = Counter()
     correction_target_count = 0
@@ -631,6 +634,23 @@ def _inspect_room(gateway, directory, plan, *, observe=None, snapshot=None, assi
             else:
                 row['revision'] = trial.fingerprint(current[0])
                 ready = current[-1]
+        if window[0]['edition'] == sparse.EDITION and (case_dir / 'deepseek-final.json').is_file():
+            # Account for first replies, including interrupted ones. Never turn a
+            # size verdict into semantic approval or overwrite the repair queue.
+            route = 'check_originals'
+            if row.get('reason') == 'first_response_incomplete_use_original_recall':
+                route = 'split_incomplete'
+            elif audit is not None and receipt['provider'] == 'deepseek':
+                response = trial._read(case_dir / 'deepseek-final.json')['final']['final_content']
+                dialogue = (r['content'] for r in window[1] if trial.process_record_kind(r) is None)
+                sizes = sparse.measure(receipt['answer'], window[0]['source_chars'], len(response), dialogue=dialogue)
+                size_route = sizes.pop('route')
+                if eligible and not row.get('correction_targets_to_review'):
+                    route = size_route
+                row['first_size'] = sizes
+                compression.update(sizes)
+            row['first_route'] = route
+            routes[route] += 1
         # A window isolated between held originals can contain nothing but app
         # activity. Keep the failed draft and original fallback, not an invented event.
         if not ready and all(trial.process_record_kind(r) in {'elapsed_time', 'activity_label'} for r in window[1]):
@@ -652,6 +672,9 @@ def _inspect_room(gateway, directory, plan, *, observe=None, snapshot=None, assi
                   still_requires_citation_by_phase=dict(required_phases),
                   diagnostic_counts=dict(issues), exact_cited_spans=cited_spans, source_reviews=dict(source_reviews),
                   adjacent_correction_pairs=len(adjacent_corrections), correction_targets_to_review=correction_target_count)
+    if routes:
+        totals['first_routes'] = dict(routes)
+        totals['measured_drafts'] = dict(compression)
     if annotated:
         totals['process_appendix'] = dict(annotated)
     return dict(schema='echo-room-summary-source-audit-v4', plan=trial.fingerprint(plan), totals=totals,

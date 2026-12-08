@@ -12,6 +12,7 @@ import time
 
 from backend.mcp.readonly_server import ReadonlyGateway
 from backend.memory import summary_window_trial as trial
+from backend.memory import summary_sparse as sparse
 from backend.memory.caretaker_summary import SummaryError
 from backend.memory.summary_reading_card import fingerprint
 from backend.memory.summary_trial_budget import BudgetLedger
@@ -28,10 +29,12 @@ def _request(prepared, provider, model):
                 "service_tier": "default", "reasoning": {"effort": "low"}, "max_output_tokens": output_limit,
                 "text": {"format": {"type": "json_schema", "name": "echo_event_booklet",
                                      "strict": True, "schema": schema}}}
-    # The existing Flash transport uses JSON-object mode. Supply the same
-    # contract that the Responses transport delivers as a structured schema.
     system, source = prepared["messages"]
-    return {"model": model, "messages": [{"role": "system", "content": system["content"] +
+    prompt = system["content"]
+    if "sparse_schema" in prepared:
+        schema = provider_schema(prepared["sparse_schema"])
+        prompt = sparse.system_text(prompt)
+    return {"model": model, "messages": [{"role": "system", "content": prompt +
             "\nJSON Schema:\n" + json.dumps(schema, ensure_ascii=False, separators=(",", ":"))}, source],
             "stream": False, "temperature": 0, "n": 1, "max_tokens": output_limit,
             "thinking": {"type": "disabled"}, "response_format": {"type": "json_object"}}
@@ -131,11 +134,13 @@ def write_model(directory, window, authorized_window, provider, *, client_factor
         reused = False
     if final["finish"] != "complete":
         raise SummaryError("first_response_incomplete_use_original_recall")
+    use_sparse = provider == "deepseek" and manifest["edition"] == sparse.EDITION
     try:
-        answer = json.loads(final["final_content"])
-    except ValueError:
+        answer = (sparse.decode if use_sparse else json.loads)(final["final_content"])
+    except (ValueError, RecursionError):
         raise SummaryError("first_response_invalid_use_original_recall") from None
-    receipt = trial.submit(directory, manifest, window=stamp, provider=provider, model=model, answer=answer)
+    receipt = trial.submit(directory, manifest, window=stamp, provider=provider, model=model, answer=answer,
+                           link_response=use_sparse)
     view = trial.read_trial(directory, window, reviewing=True, first_only=True)
     return {**receipt, "model_calls_this_run": int(not reused), "usage": final["usage"],
             "first_call_seconds": elapsed, "first_answer_check": view.get("reason") or

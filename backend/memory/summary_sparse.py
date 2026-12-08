@@ -1,0 +1,163 @@
+"""Compact DeepSeek transport. Only the fully expanded author contract reaches review."""
+from __future__ import annotations
+
+import json
+import re
+from copy import deepcopy
+
+from .caretaker_summary import SummaryError
+from .summary_reading_card import fingerprint
+from .quote_window import starts_correction
+
+
+EDITION = "private-contiguous-event-trial-v9"
+LINK = "echo-first-from-response-v1"
+PREVIEW_CHARS = 120
+SHORT = {
+    "statement_role": "role", "evidence_ids": "refs", "supersedes": "old",
+    "time_evidence": "dates", "history_time_evidence": "old_dates",
+    "occurred_at_ref": "on", "planned_for_ref": "due", "cancelled_at_ref": "cancel_on",
+    "plan_scope": "scope", "replaced_by": "next", "uncertainties": "doubts",
+}
+LONG = {v: k for k, v in SHORT.items()}
+EMPTY = {"uncertainties": [], "relations": [], "gaps": [], "refusal_reason": None,
+         "time_evidence": [], "history_time_evidence": [], "supersedes": None,
+         "occurred_at_ref": None, "planned_for_ref": None, "cancelled_at_ref": None,
+         "replaced_by": None}
+
+
+def target(chars):
+    return max(40, chars // 4)
+
+
+def configure(prepared, chars):
+    """Bind the wire contract to the frozen window without changing the local validator."""
+    schema = deepcopy(prepared["response_schema"])
+
+    def visit(node):
+        if "properties" in node:
+            fields = node["properties"]
+            node["required"] = [SHORT.get(k, k) for k in node["required"]
+                                if k not in EMPTY or (k == "replaced_by" and fields[k]["type"] == "integer")]
+            node["properties"] = {SHORT.get(k, k): v for k, v in fields.items()}
+            for child in fields.values():
+                visit(child)
+        if "items" in node:
+            visit(node["items"])
+        for child in node.get("anyOf", []):
+            visit(child)
+
+    visit(schema)
+    prepared["sparse_schema"] = schema
+    prepared["messages"][0]["content"] += (
+        f"\n只写帮助下次找到原话的短摘要。标题、事实、旧说法与疑点合计尽量在{target(chars)}字以内。"
+        "每件事一个短标题，通常一两句。相同意思合并引用，省掉铺垫、套话和重复问候。"
+        "保留谁对谁、专名、关键感受、否定、更正前后和最后状态。有明确称呼就用原称呼，不编姓名。"
+        "不要逐条复述。只记会改变理解的真疑点，同一疑点只记一次，不列未提及的细节。"
+        "需要时可以超出字数，绝不截尾或省略关键事实与出处。")
+
+
+def system_text(text):
+    text = re.sub(r"[a-z_]+", lambda m: SHORT.get(m[0], m[0]), text)
+    return text + (
+        "\n按下方短字段格式作答。无值的可选字段直接省略，不填空表。"
+        "refs 是原文片段编号，role 是陈述性质。每条事实必须有 text、role、refs、event。"
+        "有纠正必填 old，历史安排必填 next，有日期按上文填对应编号。")
+
+
+def _unique(items):
+    d = {}
+    for key, value in items:
+        key = LONG.get(key, key)
+        if key in d:
+            raise ValueError("duplicate_summary_field")
+        d[key] = value
+    return d
+
+
+def encode(answer):
+    """Offline size comparison only. Never repair an invalid draft by round-tripping it."""
+    def visit(value):
+        if isinstance(value, list):
+            return [visit(item) for item in value]
+        if isinstance(value, dict):
+            return {SHORT.get(k, k): visit(v) for k, v in value.items()
+                    if k not in EMPTY or v != EMPTY[k]}
+        return value
+
+    text = json.dumps(visit(answer), ensure_ascii=False, separators=(",", ":"))
+    if fingerprint(decode(text)) != fingerprint(answer):
+        raise ValueError("sparse_roundtrip_changed")
+    return text
+
+
+def decode(text):
+    """Fill only absent, empty-by-definition fields. Leave invalid values for validation."""
+    a = json.loads(text, object_pairs_hook=_unique)
+
+    def fill(obj, *keys):
+        if not isinstance(obj, dict):
+            raise ValueError("invalid_summary_object")
+        for k in keys:
+            obj.setdefault(k, deepcopy(EMPTY[k]))
+
+    fill(a, "uncertainties", "relations", "gaps", "refusal_reason")
+    if not isinstance(a.get("events"), list):
+        raise ValueError("invalid_summary_events")
+    for e in a["events"]:
+        fill(e, "uncertainties")
+        if not isinstance(e.get("facts"), list):
+            raise ValueError("invalid_summary_facts")
+        for f in e["facts"]:
+            fill(f, "time_evidence", "history_time_evidence", "supersedes")
+            when = f.get("event")
+            if not isinstance(when, dict):
+                raise ValueError("invalid_summary_event")
+            if when.get("status") == "happened":
+                fill(when, "occurred_at_ref")
+            elif when.get("status") == "planned":
+                fill(when, "planned_for_ref")
+                if when.get("plan_scope") == "current":
+                    fill(when, "replaced_by")
+            elif when.get("status") == "cancelled":
+                fill(when, "planned_for_ref", "cancelled_at_ref")
+    return a
+
+
+def linked_receipt(directory, link):
+    """Reconstruct the logical receipt from the same immutable, local response."""
+    try:
+        raw = json.loads((directory / "deepseek-final.json").read_bytes())
+        run = f"{EDITION}:{link['model']}:{link['window']}"
+        if raw["run_id"] != run or raw["final"]["finish"] != "complete":
+            raise ValueError()
+        receipt = dict(window=link["window"], model=link["model"], provider="deepseek",
+                       answer=decode(raw["final"]["final_content"]))
+        if fingerprint(receipt) != link["receipt_sha256"]:
+            raise ValueError()
+        return receipt
+    except (OSError, ValueError, TypeError, KeyError, RecursionError):
+        raise SummaryError("saved_summary_response_changed") from None
+
+
+def measure(a, chars, wire_chars, *, dialogue=()):
+    """Compare the reading text and the complete model reply separately, in characters."""
+    events = a["events"]
+    facts = [f for e in events for f in e["facts"]]
+    reading = (sum(len(e["topic"]) for e in events)
+               + sum(len(f["text"]) + len((f["supersedes"] or {}).get("text", "")) for f in facts)
+               + sum(len(u["text"]) for group in [a, *events] for u in group["uncertainties"]))
+    protected = (any(starts_correction(text) for text in dialogue)
+                 or any(f["statement_role"] == "correction" or f["supersedes"]
+                     or f["event"].get("plan_scope") == "historical" for f in facts)
+                 or any(r["kind"] != "related" for r in a["relations"]))
+    if protected:
+        route = "compare_originals"
+    elif chars <= PREVIEW_CHARS or reading >= chars:
+        route = "prefer_original"
+    elif reading > target(chars) or wire_chars > chars:
+        route = "shorten"
+    else:
+        route = "sample"
+    return dict(source_chars=chars, reading_chars=reading, response_chars=wire_chars,
+                reading_target=target(chars), route=route)

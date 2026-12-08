@@ -11,6 +11,7 @@ from pathlib import Path
 
 from backend.mcp.readonly_server import ReadonlyGateway
 from backend.memory import summary_window_trial as trial
+from backend.memory import summary_sparse as sparse
 from backend.memory.caretaker_summary import SummaryError
 from backend.memory.identity import visible_record_rowids_query
 from scripts import summary_batch as batch
@@ -123,7 +124,7 @@ def _split(view, key, tree, rows, revision, holds):
         yield plan, manifests
 
 
-def _select(view, tasks, limit, groups):
+def _select(view, tasks, limit, groups, *, skip_short=False):
     staged = []
     for group in groups:
         for row, fresh, occupied in tasks:
@@ -155,6 +156,12 @@ def _select(view, tasks, limit, groups):
                                               reason="private_reference") for r in span)
                             continue
                         for plan, manifests in _split(view, key, tree, list(span), revision, holds):
+                            # Never detach a short correction from a longer surrounding segment.
+                            if skip_short and len(part) == len(path) and plan["chars"] <= sparse.PREVIEW_CHARS:
+                                holds.extend(dict(branch=plan["branch"], position=link["position"],
+                                                  reason="short_original")
+                                             for m in manifests for link in m["links"].values())
+                                continue
                             staged.append((plan, manifests))
                             limit -= plan["records"]
     return staged
@@ -174,7 +181,8 @@ def _verify_selection(staged, cases):
         raise SummaryError("previous_window_in_summary_batch")
 
 
-def prepare(gateway, cabinet, *, earlier=None, limit=0, scope="both", save=False, report_only=False):
+def prepare(gateway, cabinet, *, earlier=None, limit=0, scope="both", save=False, report_only=False,
+            skip_short=False):
     if (type(limit) is not int or limit < 0 or scope not in ("both", "history", "incoming")
             or (earlier is None and scope == "incoming") or (save and report_only)
             or (earlier is not None and earlier.agent_id != gateway.agent_id)):
@@ -183,7 +191,7 @@ def prepare(gateway, cabinet, *, earlier=None, limit=0, scope="both", save=False
     cases = batch.windows(cabinet, gateway.agent_id)
     with trial.room_snapshot(gateway) as view, (trial.room_snapshot(earlier) if earlier else nullcontext()) as past:
         rows, tasks, vanished = _count(view, past, cases)
-        staged = _select(view, tasks, limit, groups)
+        staged = _select(view, tasks, limit, groups, skip_short=skip_short)
     totals = dict(rooms=len(rows), records=sum(r["records"] for r in rows),
                   held=sum(r.get("held", 0) for r in rows), no_longer_visible=vanished,
                   exceptions=sum(len(r.get("exceptions", [])) for r in rows),
@@ -221,6 +229,7 @@ def main(argv=None):
     plan = actions.add_parser("plan", help="Offline. Default is inventory only.")
     plan.add_argument("--previous-db", type=Path)
     plan.add_argument("--max-records", type=int, default=0)
+    plan.add_argument("--include-short", action="store_true", help="Also draft isolated segments of at most 120 characters.")
     plan.add_argument("--scope", choices=("both", "history", "incoming"), default="both")
     save = plan.add_mutually_exclusive_group()
     save.add_argument("--save", action="store_true", help="Freeze the selected records. No funding.")
@@ -245,7 +254,7 @@ def main(argv=None):
         previous = (ReadonlyGateway(str(args.previous_db.resolve(strict=True)), gateway.agent_id)
                     if args.previous_db else None)
         report = prepare(gateway, cabinet, earlier=previous, limit=args.max_records, scope=args.scope,
-                         save=args.save, report_only=args.report_only)
+                         save=args.save, report_only=args.report_only, skip_short=not args.include_short)
         result = {k: report[k] for k in ("totals", "batch", "selection") if k in report}
         result.update(frozen=args.save and "batch" in report, report_saved=args.save or args.report_only,
                       report=trial.fingerprint(report))

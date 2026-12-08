@@ -172,6 +172,8 @@ def test_multi_room_real_writer_path_offline_resume_and_check(tmp_path, monkeypa
     assert resumed["windows"] == {"needs_source_review": 2}
     assert resumed["screening"]["reviewed"] == 0 and resumed["screening"]["sample"] == 2
     assert resumed["first_drafts"] == {"ready_for_source_review": 2}
+    assert resumed["first_routes"] == {"prefer_original": 2}
+    assert resumed["measured_drafts"]["response_chars"] > resumed["measured_drafts"]["reading_chars"]
     assert batch.check(gateway, cabinet, result["batch"]) == resumed
     assert batch.execute(gateway, cabinet, result["batch"], writer=writer, **LIMITS) == resumed
     assert len(calls) == len(trial._read(parent)["reservations"]) == 2
