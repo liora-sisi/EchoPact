@@ -751,7 +751,56 @@ def with_process_notes(directory, window, assessment):
 def checked_answer(directory, window, *, revised=False):
     assessment = inspect_answer(directory, window, revised=revised)
     # A later revision must be checked on its own, even if the original had notes.
-    return assessment if revised else with_process_notes(directory, window, assessment)
+    if not revised:
+        return with_process_notes(directory, window, assessment)
+    receipt, audit, booklet, diagnostics, _ = assessment
+    if "revision_quotes" not in receipt:
+        return assessment
+    # The appendix and the revision are one immutable file. Bind the pointers
+    # to the bare revision and reconstruct their text only from current originals.
+    bare = dict(receipt)
+    saved = bare.pop("revision_quotes")
+    expected, rendered = _short_process_quotes(window, (bare, *assessment[1:]))
+    if fingerprint(saved) != fingerprint(expected):
+        raise SummaryError("process_notes_changed")
+    return dict(receipt, process_notes=rendered), audit, booklet, dict(diagnostics, uncited_records=[]), True
+
+
+def repair_references(directory, window, *, save=False):
+    """Apply only deterministic citation fixes. Never synthesize prose or grant review."""
+    path = directory / "revised-answer.json"
+    protected = ("process-notes.json", "review.json", "revision-review.json", path.name)
+    if not (directory / "first-answer.json").is_file() or any((directory / name).exists() for name in protected):
+        return "preserved"
+    try:
+        if inspect_answer(directory, window)[-1]:
+            return "already_ready"
+    except SummaryError as exc:
+        if str(exc) not in {"event_booklet_invalid_status", "event_booklet_invalid_relation"}:
+            return "unresolved"
+    try:
+        preview = repair_preview(directory, window, include_draft=True)
+        if preview["marked_partial"] or preview["unresolved_history"]:
+            return "unresolved"
+        receipt = dict(window=preview["window"], revision_of=preview["revision_of"],
+                       provider="local", model="citation-repair-v1", answer=preview["draft"])
+        body = compact(receipt["answer"])
+        if len(body) > book.MAX_DRAFT_BYTES or SECRET_MARKER.search(body.decode()):
+            raise SummaryError("unsafe_or_oversize_answer")
+        assessment = _assess(window, receipt)
+        if not assessment[-1]:
+            receipt["revision_quotes"], _ = _short_process_quotes(window, assessment)
+    except SummaryError:
+        return "unresolved"
+    if save:
+        if (fingerprint(_read(directory / "first-answer.json")) != receipt["revision_of"]
+                or any((directory / name).exists() for name in protected)):
+            raise SummaryError("recorded_answer_preserved")
+        if not _publish(path, receipt) and _read(path) != receipt:
+            raise SummaryError("recorded_answer_preserved")
+        if not checked_answer(directory, window, revised=True)[-1]:
+            raise SummaryError("revision_verification_failed")
+    return "with_quotes" if "revision_quotes" in receipt else "references_only"
 
 
 def record_review(directory, window, *, answer_hash, passed, note, revised=False):

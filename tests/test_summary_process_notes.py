@@ -208,6 +208,44 @@ def test_display_only_windows_retain_their_original_fallback(tmp_path):
     assert not (case / "process-notes.json").exists()
 
 
+@pytest.mark.parametrize("phase", ["thoughts", "final_answer"])
+def test_batch_repairs_reopen_only_short_process_and_preserve_first(tmp_path, phase):
+    text = "这句也需要原样保留。"
+    gateway = official(tmp_path, "a", [text, "周末去哪里？", "还没定。"],
+                       edit=dict(role="assistant", source_ref=f"fixture://a/0?phase={phase}"))
+    cabinet = tmp_path / "real-summary-rooms"
+    stamp = backlog.prepare(gateway, cabinet, limit=3, save=True)["batch"]
+    info, (plan,) = batch._preflight(gateway, cabinet, stamp)
+    child = cabinet / info["segments"][0]["trial"]
+    case, window = room._current_job(gateway, child, plan, plan["jobs"][0])
+    answer = draft(None)
+    answer["events"][0]["facts"][0]["evidence_ids"] = ["s2", "s3"]
+    answer["relations"] = [dict(from_event="e1", to_event="e1", kind="related", evidence_ids=["s2"])]
+    trial.submit(case, window[0], window=trial.fingerprint(window[0]), provider="human", model="test", answer=answer)
+    first = (case / "first-answer.json").read_bytes()
+    path = case / "revised-answer.json"
+    preview = batch.repair_references(gateway, cabinet, stamp)
+    assert not path.exists() and not preview["semantic_approval_granted"]
+    result = batch.repair_references(gateway, cabinet, stamp, save=True)
+    assert result["windows"] == preview["windows"] and not list(tmp_path.rglob("*budget*"))
+    assert (case / "first-answer.json").read_bytes() == first
+    assert trial.read_trial(case, window)["status"] == "use_original_recall"
+    if phase == "final_answer":
+        assert result["windows"] == {"unresolved": 1} and not path.exists()
+        return
+    assert result["records"] == {"with_quotes": 3}
+    assert batch.repair_references(gateway, cabinet, stamp, save=True)["windows"] == {"preserved": 1}
+    saved = trial._read(path)
+    assert text not in json.dumps(saved, ensure_ascii=False)
+    assert saved["answer"] == dict(answer, relations=[])
+    assert trial.read_trial(case, window, reviewing=True)["process_notes"][0]["text"] == text
+    assert batch.check(gateway, cabinet, stamp)["current_drafts"] == {"ready_for_source_review": 1, "revisions": 1}
+    saved["revision_quotes"]["entries"][0]["sources"][0]["length"] -= 1
+    path.write_text(json.dumps(saved), encoding="utf-8")
+    with pytest.raises(SummaryError, match="process_notes_changed"):
+        trial.checked_answer(case, window, revised=True)
+
+
 def test_short_process_links_keep_no_text_and_reopen_each_whole_original(tmp_path):
     text = "还在考虑画展，日期待定。" * 12
     gateway = official(tmp_path, "a", [text, "周末去哪里？", "还没定。"],

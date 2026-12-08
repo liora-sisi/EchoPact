@@ -230,6 +230,9 @@ def main(argv=None):
     links = actions.add_parser("link-process", help="Preview short process originals for the local review appendix.")
     links.add_argument("--batch", required=True)
     links.add_argument("--save", action="store_true", help="Save pointers only, without granting review credit.")
+    repairs = actions.add_parser("repair-references", help="Preview local citation fixes without sending anything.")
+    repairs.add_argument("--batch", required=True)
+    repairs.add_argument("--save", action="store_true", help="Keep separate unapproved revisions.")
     run = actions.add_parser("run", help="Explicitly fund and run a previously frozen batch.")
     run.add_argument("--batch", required=True)
     run.add_argument("--cumulative-limit", required=True, type=Decimal)
@@ -249,6 +252,8 @@ def main(argv=None):
         result = batch.check(gateway, cabinet, args.batch)
     elif args.action == "link-process":
         result = batch.link_short_process(gateway, cabinet, args.batch, save=args.save)
+    elif args.action == "repair-references":
+        result = batch.repair_references(gateway, cabinet, args.batch, save=args.save)
     else:
         result = batch.execute(gateway, cabinet, args.batch, cumulative_limit=args.cumulative_limit,
                                batch_limit=args.batch_limit)

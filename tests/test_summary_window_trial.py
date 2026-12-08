@@ -178,6 +178,10 @@ def test_repair_combines_only_explicit_earlier_citations(pilot, reversed_order):
     assert not preview["semantic_approval_granted"]
     assert "draft" not in trial.repair_preview(directory, window)
     assert trial.read_trial(directory, window)["status"] == "use_original_recall"
+    assert trial.repair_references(directory, window, save=True) == (
+        "unresolved" if reversed_order else "references_only")
+    assert (directory / "revised-answer.json").exists() == (not reversed_order)
+    assert trial.read_trial(directory, window)["status"] == "use_original_recall"
 
 
 def test_later_row_invalidates_even_when_selected_bodies_did_not_change(pilot):

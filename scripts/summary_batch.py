@@ -249,6 +249,22 @@ def link_short_process(gateway, cabinet, stamp, *, save=False):
     return dict(windows=dict(counts), process_records=records, saved=save, semantic_approval_granted=False)
 
 
+def repair_references(gateway, cabinet, stamp, *, save=False):
+    """Reopen the exact batch before preparing any local revisions."""
+    info, plans = _preflight(gateway, cabinet, stamp)
+    counts, records = Counter(), Counter()
+    with trial.room_snapshot(gateway) as view:
+        for ref, plan in zip(info["segments"], plans, strict=True):
+            for job in plan["jobs"]:
+                case, window = room._current_job(gateway, cabinet / ref["trial"], plan, job, snapshot=view)
+                state = trial.repair_references(case, window, save=save)
+                counts[state] += 1
+                records[state] += job["count"]
+    if sum(counts.values()) != info["windows"] or sum(records.values()) != info["records"]:
+        raise SummaryError("summary_batch_review_incomplete")
+    return dict(windows=dict(counts), records=dict(records), saved=save, semantic_approval_granted=False)
+
+
 def execute(gateway, cabinet, stamp, *, cumulative_limit, batch_limit, workers=3,
             writer=room.single.write_model, progress=None):
     """Only an explicit batch, ceiling and per-batch allowance can reach the writer."""
