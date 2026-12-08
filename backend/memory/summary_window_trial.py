@@ -37,7 +37,8 @@ CUTOFF_EDITION = "private-contiguous-event-trial-v6"
 TURN_EDITION = "private-contiguous-event-trial-v7"
 TABLE_EDITION = "private-contiguous-event-trial-v8"
 EDITION = sparse.EDITION
-TURN_EDITIONS = (TURN_EDITION, TABLE_EDITION, EDITION)
+TURN_EDITIONS = (TURN_EDITION, TABLE_EDITION, *sparse.EDITIONS)
+BRIEF_EDITIONS = (TABLE_EDITION, *sparse.EDITIONS)
 NOTES_EDITIONS = {NOTES_EDITION, CUTOFF_EDITION, *TURN_EDITIONS}
 FIRST_JOINED_EDITION = "private-contiguous-event-trial-joined-v1"
 JOINED_EDITION = "private-contiguous-event-trial-joined-v2"
@@ -326,7 +327,7 @@ def load_window(gateway, selector, *, edition=EDITION, snapshot=None):
     date_author.bind_dates(prepared, dates)
     author.bind_timeline(prepared)
     prepared = _with_cutoffs(prepared, cutoffs)
-    if edition in {TABLE_EDITION, EDITION}:
+    if edition in BRIEF_EDITIONS:
         prepared["messages"][0]["content"] += (
             "\nrecorded_at、leading_clock 和落款另存，不要把它们的日期抄到事实或 uncertainties。"
             "事件日期只看正文，未说明就留空。"
@@ -340,17 +341,17 @@ def load_window(gateway, selector, *, edition=EDITION, snapshot=None):
             "区分问候语和人的名字。角色清楚时写出发言者或被指的人，不猜姓名。")
     split_clocks = edition in {CLOCKS_EDITION, DISPLAY_EDITION, *NOTES_EDITIONS, *JOINED_EDITIONS}
     label_process = edition in {DISPLAY_EDITION, *NOTES_EDITIONS, *JOINED_EDITIONS}
-    if split_clocks and edition not in {TABLE_EDITION, EDITION}:
+    if split_clocks and edition not in BRIEF_EDITIONS:
         prepared["messages"][0]["content"] += (
             "\nleading_clock 单列了发言开头的钟点，recorded_at 是消息记录时间。写事情发生在哪天，"
             "看 text 里怎样交代。只有留言时间时，事件日期留空，事实句直接写谁做了什么。同一天在正文另有明确依据时，"
             "照常引用正文。")
-    if edition in NOTES_EDITIONS and edition not in {TABLE_EDITION, EDITION}:
+    if edition in NOTES_EDITIONS and edition not in BRIEF_EDITIONS:
         prepared["messages"][0]["content"] += (
             "\nactivity_label、elapsed_time 留在原文附页。逐条核对 process_text 的 s 编号，"
             "保留原意和出处，同一意图可合引，不硬凑。设想、拟稿、工具标题不能证明已完成，"
             "结果另引正文。标题核对主语，转述标明归属，问句保留未定。")
-    elif label_process and edition not in {TABLE_EDITION, EDITION}:
+    elif label_process and edition not in BRIEF_EDITIONS:
         prepared["messages"][0]["content"] += (
             "\n标记为 activity_label 或 elapsed_time 的显示记录可以从原文附页查看，可略写。"
             "工具标题只能说明界面显示了这条活动。其余有字的过程记录仍须读到、保留重要内容及出处。"
@@ -397,13 +398,13 @@ def load_window(gateway, selector, *, edition=EDITION, snapshot=None):
     for entry in payload["date_catalog"].values():
         del entry["quote"]
     prepared["messages"][1]["content"] = json.dumps(payload, ensure_ascii=False)
-    if edition == EDITION:
-        sparse.configure(prepared, sum(r["chars"] for r in rows))
+    if edition in sparse.EDITIONS:
+        sparse.configure(prepared, sum(r["chars"] for r in rows), edition=edition)
     manifest = {"edition": edition, "selector": selector, "principal": gateway.agent_id,
                 "branch_sha256": revision, "links": links, "source_chars": sum(r["chars"] for r in rows),
                 "recipe": author.RECIPE, "input_sha256": fingerprint(prepared["messages"]),
                 "contract_sha256": fingerprint(prepared["response_schema"])}
-    if edition == EDITION:
+    if edition in sparse.EDITIONS:
         manifest["wire_sha256"] = fingerprint([sparse.system_text(prepared["messages"][0]["content"]),
                                                prepared["sparse_schema"]])
     if edition == JOINED_EDITION:
@@ -494,9 +495,11 @@ def submit(directory, manifest, *, window, provider, model, answer, revision_of=
         path = directory / "revised-answer.json"
     stored = receipt
     if link_response:
-        if revision_of is not None or provider != "deepseek" or manifest["edition"] != EDITION:
+        if revision_of is not None or provider != "deepseek" or manifest["edition"] not in sparse.EDITIONS:
             raise SummaryError("wrong_response_link")
         stored = dict(schema=sparse.LINK, window=window, model=model, receipt_sha256=fingerprint(receipt))
+        if manifest["edition"] != sparse.FIRST_SPARSE:
+            stored["edition"] = manifest["edition"]
         sparse.linked_receipt(directory, stored)
     created = _publish(path, stored)
     if not created and _read(path) != receipt:

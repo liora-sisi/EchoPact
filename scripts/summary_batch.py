@@ -174,6 +174,27 @@ def _preflight(gateway, cabinet, stamp, *, for_run=False):
     return info, [p for p, _ in checked]
 
 
+def expansion_check(totals, *, records_chars, windows):
+    """A mechanical veto for optional follow-on runs. It never funds or approves a run."""
+    sizes = totals.get("measured_drafts", {})
+    reasons = []
+    if (not records_chars or not windows or sizes.get("source_chars") != records_chars
+            or sum(totals.get("first_routes", {}).values()) != windows
+            or totals["screening"].get("unchecked_windows")
+            or totals["first_drafts"].get("invalid_draft")
+            or totals["first_drafts"].get("no_parseable_first_draft")):
+        reasons.append("unmeasured_or_incomplete")
+    if sizes.get("reading_chars", 0) * 10 > records_chars * 3:
+        reasons.append("reading_over_30_percent")
+    if sizes.get("response_chars", 0) > records_chars:
+        reasons.append("reply_larger_than_original")
+    if totals["first_drafts"].get("uncited_dialogue"):
+        reasons.append("missing_dialogue")
+    if totals["current_drafts"].get("unresolved"):
+        reasons.append("unresolved")
+    return dict(blockers=reasons, semantic_approval_granted=False)
+
+
 def _screen(gateway, cabinet, stamp, info, plans):
     results, checks, first, gaps = Counter(), Counter(), Counter(), Counter()
     routes, sizes = Counter(), Counter()
@@ -209,6 +230,7 @@ def _screen(gateway, cabinet, stamp, info, plans):
                   current_drafts=dict(current), citation_gaps=dict(gaps))
     if routes:
         totals.update(first_routes=dict(routes), measured_drafts=dict(sizes))
+        totals["expansion"] = expansion_check(totals, records_chars=info["chars"], windows=info["windows"])
     if appendix:
         totals["process_appendix"] = dict(appendix)
         totals["ready_with_appendix"] = first["ready_for_source_review"] + appendix["windows"]
@@ -271,9 +293,20 @@ def repair_references(gateway, cabinet, stamp, *, save=False, dates=False):
 
 
 def execute(gateway, cabinet, stamp, *, cumulative_limit, batch_limit, workers=3,
-            writer=room.single.write_model, progress=None):
+            writer=room.single.write_model, progress=None, after_pilot=None):
     """Only an explicit batch, ceiling and per-batch allowance can reach the writer."""
+    if after_pilot is not None:
+        if after_pilot == stamp:
+            raise SummaryError("pilot_must_be_separate")
+        pilot, prior = _preflight(gateway, cabinet, after_pilot)
+        report = _screen(gateway, cabinet, after_pilot, pilot, prior)
+        if "expansion" not in report or report["expansion"]["blockers"]:
+            raise SummaryError("summary_pilot_not_ready")
     info, plans = _preflight(gateway, cabinet, stamp, for_run=True)
+    if after_pilot is not None:
+        editions = {p.get("continuation", {}).get("writer_edition") for p in [*prior, *plans]}
+        if len(editions) != 1 or not editions.issubset(trial.sparse.EDITIONS):
+            raise SummaryError("pilot_writer_changed")
     if (workers not in range(1, 5) or not all(x.is_finite() for x in (batch_limit, cumulative_limit))
             or not 0 < Decimal(info["reserved_usd"]) <= batch_limit <= min(cumulative_limit, Decimal(20))
             or cumulative_limit > room.DeepSeekRoomLedger.ceiling):

@@ -1,0 +1,133 @@
+"""Local review only. Hints can add one citation, never replace an original hit."""
+from __future__ import annotations
+
+from collections import Counter
+from math import log
+import re
+
+from . import summary_window_trial as trial
+from .caretaker_summary import SummaryError
+from .quote_window import query_cues, quote_start, starts_correction
+from .reviewed_topics import _cues, _ordinary_plan
+
+
+def _distinct(terms):
+    return any(set(a).isdisjoint(b) for a in terms for b in terms)
+
+
+def _rank(window, answer, cues, frequency, count, required, clauses):
+    records = {r["record_id"]: r for r in window[1]}
+    catalog = window[2]["catalog"]
+    # Keep corrections, disputed claims and changed plans on the full evidence path.
+    if any(starts_correction(r["content"]) for r in records.values()):
+        return
+    disputed = {rel[k] for rel in answer["relations"] if rel["kind"] != "related"
+                for k in ("from_event", "to_event")}
+    for event in answer["events"]:
+        if event["event_id"] in disputed or any(
+                f["statement_role"] == "correction" or f["supersedes"]
+                or f["event"].get("plan_scope") == "historical" for f in event["facts"]):
+            continue
+        title = _cues(event["topic"])
+        for n, fact in enumerate(event["facts"], 1):
+            if fact["statement_role"] != "direct":
+                continue
+            matched = cues & (title | _cues(fact["text"]))
+            if not _distinct(matched):
+                continue
+            for sid in fact["evidence_ids"]:
+                span = catalog[sid]
+                r = records[span["record_id"]]
+                if trial.process_record_kind(r) is not None:
+                    continue
+                # A number or explicit object can occur near the end of a long
+                # citation. Prefer that passage over a more repetitive opening.
+                anchor = required or cues
+                offset = quote_start(span["quote"], anchor, 120)
+                preview = span["quote"][offset:offset + 120]
+                nearby = cues & _cues(preview)
+                supported = cues & _cues(span["quote"])
+                # An omnipresent name plus a filler like "我们" is not corroboration.
+                rare = {t for t in supported if frequency[t] <= max(1, count // 10)}
+                if (not rare or not _distinct(nearby) or not matched.intersection(nearby) or not required <= nearby
+                        or any(not part.intersection(nearby) for part in clauses)
+                        or not rare.intersection(nearby) or trial.SECRET_MARKER.search(preview)
+                        or re.search(r"https?://|sandbox:/|file://", preview, re.I)):
+                    continue
+                start = span["start"] + offset
+                if r["content"][start:start + len(preview)] != preview:
+                    raise SummaryError("summary_hint_quote_changed")
+                link = window[0]["links"][span["record_id"]]
+                rank = (len(nearby), sum(log((count + 1) / (frequency[t] + 1)) for t in sorted(nearby)),
+                        len(matched & nearby), len(title & supported))
+                yield rank, dict(item=f"{event['event_id']}.f{n}", role=r["role"],
+                                 quote=preview, record_id=link["record_id"],
+                                 expected_content_sha256=link["sha256"], offset=start, length=len(preview))
+
+
+def compare(snapshot, cases, queries):
+    """Evaluate a bounded set in one read transaction. Never return draft prose as proof."""
+    if not 1 <= len(queries) <= 64 or any(not isinstance(q, str) or not 1 <= len(q) <= 500 for q in queries):
+        raise SummaryError("invalid_summary_questions")
+    if not snapshot.conn.in_transaction:
+        raise SummaryError("original_window_unavailable")
+    cues = [query_cues(q) if _ordinary_plan(q) and not re.search(r"还是|或者|究竟哪|到底哪", q)
+            else set() for q in queries]
+    matches = [{} for _ in queries]
+    checked = 0
+    skipped = 0
+    inventory = []
+    frequency = Counter()
+    count = 0
+    wanted = set().union(*cues)
+    for number, case in enumerate(cases):
+        if number >= 256:
+            raise SummaryError("too_many_review_windows")
+        window = trial.current(snapshot.gateway, case, snapshot=snapshot)
+        revised = (case / "revised-answer.json").is_file()
+        try:
+            receipt, _, _, _, ok = trial.checked_answer(case, window, revised=revised)
+        except SummaryError:
+            ok = False
+        if not ok:
+            skipped += 1
+            continue
+        checked += 1
+        inventory.append((window, receipt))
+        for r in window[1]:
+            if trial.process_record_kind(r) is None:
+                frequency.update(wanted & _cues(r["content"]))
+                count += 1
+    requirements = []
+    for query, terms in zip(queries, cues, strict=True):
+        anchors = {t for t in terms if t.isdigit()}
+        # An object following 的 is often the distinction between several
+        # conversations about the same person. Require it only when indexed.
+        anchors.update(t for t in re.findall(r"的([\u3400-\u9fff]{2})", query)
+                       if t in terms and frequency[t])
+        # Require a rare action only if the phrase occurs literally. Common
+        # auxiliaries should not replace the object someone asked about.
+        anchors.update(t for t in terms if t.endswith("着") and 0 < frequency[t] <= 3)
+        clauses = []
+        for part in re.split(r"[，,。？！?!；;\n]", query):
+            distinctive = {t for t in _cues(part) & terms if 0 < frequency[t] <= max(1, count // 10)}
+            if distinctive:
+                clauses.append(distinctive)
+        requirements.append((anchors, clauses))
+    for window, receipt in inventory:
+        for terms, hits, (anchors, clauses) in zip(cues, matches, requirements, strict=True):
+            if not _distinct(terms):
+                continue
+            for rank, point in _rank(window, receipt["answer"], terms, frequency, count, anchors, clauses):
+                key = (receipt["window"], point["record_id"], point["offset"])
+                if key not in hits or hits[key][0] < rank:
+                    hits[key] = (rank, dict(point, window=receipt["window"]))
+    results = []
+    for hits in matches:
+        order = sorted(hits.values(), key=lambda x: x[0], reverse=True)
+        if not order or (len(order) > 1 and order[0][0] == order[1][0]):
+            results.append(None)
+        else:
+            results.append(order[0][1])
+    return dict(checked=checked, skipped=skipped, suggestions=results,
+                original_recall_required=True, semantic_approval_granted=False)

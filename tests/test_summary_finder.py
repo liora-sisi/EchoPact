@@ -1,0 +1,57 @@
+from pathlib import Path
+
+import pytest
+
+from backend.memory import summary_finder as finder, summary_window_trial as trial
+from backend.memory.caretaker_summary import SummaryError
+from backend.memory.identity import set_owner
+from scripts import summary_window_trial as cli
+from test_summary_window_trial import draft, pilot, add_row
+
+
+def example(pilot, *, name="one", start=5, text="小鹿给雨伞画上星河，作品名是《银河雨伞》。"):
+    gateway, root, scope = pilot
+    add_row(Path(gateway.db_path), start, text)
+    case = root.parent / name
+    trial.freeze(gateway, case, dict(scope, start=start, count=1))
+    w = trial.current(gateway, case)
+    answer = draft(None)
+    event = answer["events"][0]
+    event["topic"] = "小鹿的雨伞画作"
+    event["facts"][0].update(text="小鹿给雨伞画星河，题为银河雨伞。",
+                             evidence_ids=["s1"], event=dict(status="happened", occurred_at_ref=None))
+    trial.submit(case, w[0], window=trial.fingerprint(w[0]), provider="human", model="fixture", answer=answer)
+    return case
+
+
+def test_only_originals_can_support_a_hint(pilot):
+    gateway = pilot[0]
+    case = example(pilot)
+    with trial.room_snapshot(gateway) as view:
+        report = finder.compare(view, [case], ["小鹿雨伞的名字", "小鹿是雨伞还是雨衣", "陌生词", "小鹿的雨伞99"])
+    hit, *other = report["suggestions"]
+    assert hit["quote"].endswith("《银河雨伞》。") and hit["record_id"] == "fiction-5"
+    assert all(x is None for x in other)
+    assert report["original_recall_required"] and not report["semantic_approval_granted"]
+    assert trial.read_trial(case, trial.current(gateway, case))["status"] == "use_original_recall"
+    set_owner("fiction-5", "agt-peer", actor="test", db_path=gateway.db_path)
+    with trial.room_snapshot(gateway) as view, pytest.raises(SummaryError):
+        finder.compare(view, [case], ["小鹿的雨伞"])
+
+
+@pytest.mark.parametrize("text", ["小鹿今天特别开心。", "不对，银河雨伞是小鹿的作品。",
+                                     "小鹿画星河和雨伞。https://example.com/"])
+def test_no_hint_for_missing_evidence_correction_or_link(pilot, text):
+    case = example(pilot, text=text)
+    with trial.room_snapshot(pilot[0]) as view:
+        assert finder.compare(view, [case], ["小鹿的银河雨伞"])["suggestions"] == [None]
+
+
+def test_experiment_preserves_existing_request_and_sources(pilot):
+    gateway, case, selector = pilot
+    old, _, before = trial.current(gateway, case)
+    new, _, after = trial.load_window(gateway, selector, edition=trial.sparse.EXPERIMENT)
+    assert old["edition"] == trial.sparse.FIRST_SPARSE
+    assert old["links"] == new["links"] and old["wire_sha256"] != new["wire_sha256"]
+    assert before["messages"][1] == after["messages"][1]
+    assert "全窗正文预算" in cli._request(after, "deepseek", "test")["messages"][0]["content"]

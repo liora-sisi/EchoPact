@@ -245,6 +245,7 @@ def main(argv=None):
     repairs.add_argument("--save", action="store_true", help="Keep separate unapproved revisions.")
     run = actions.add_parser("run", help="Explicitly fund and run a previously frozen batch.")
     run.add_argument("--batch", required=True)
+    run.add_argument("--after-pilot", help="Recheck this earlier trial before reserving a follow-on batch.")
     run.add_argument("--cumulative-limit", required=True, type=Decimal)
     run.add_argument("--batch-limit", required=True, type=Decimal)
     args = parser.parse_args(argv)
@@ -266,7 +267,7 @@ def main(argv=None):
         result = batch.repair_references(gateway, cabinet, args.batch, save=args.save, dates=args.dates)
     else:
         result = batch.execute(gateway, cabinet, args.batch, cumulative_limit=args.cumulative_limit,
-                               batch_limit=args.batch_limit)
+                               batch_limit=args.batch_limit, after_pilot=args.after_pilot)
     print(json.dumps(result, sort_keys=True))
 
 

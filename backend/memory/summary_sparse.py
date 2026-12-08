@@ -10,7 +10,11 @@ from .summary_reading_card import fingerprint
 from .quote_window import starts_correction
 
 
-EDITION = "private-contiguous-event-trial-v9"
+FIRST_SPARSE = "private-contiguous-event-trial-v9"
+EXPERIMENT = "private-contiguous-event-trial-v10"
+# The matched trial grew longer. Keep v9 as the default for fresh plans.
+EDITION = FIRST_SPARSE
+EDITIONS = (FIRST_SPARSE, EXPERIMENT)
 LINK = "echo-first-from-response-v1"
 PREVIEW_CHARS = 120
 SHORT = {
@@ -30,7 +34,7 @@ def target(chars):
     return max(40, chars // 4)
 
 
-def configure(prepared, chars):
+def configure(prepared, chars, *, edition=EDITION):
     """Bind the wire contract to the frozen window without changing the local validator."""
     schema = deepcopy(prepared["response_schema"])
 
@@ -49,6 +53,23 @@ def configure(prepared, chars):
 
     visit(schema)
     prepared["sparse_schema"] = schema
+    if edition == EXPERIMENT:
+        # Preserve the source message byte-for-byte. Only change the writer instructions.
+        prompt = prepared["messages"][0]["content"].replace(
+            "逐条引 process_text", "短过程另存，长过程合引")
+        prepared["messages"][0]["content"] = prompt + (
+            f"\n写一张方便找回原话的中文索引卡，全窗正文预算{target(chars)}字"
+            "（所有标题、事实、旧话和疑点共用，不计编号）。先通读末尾，再从最终结果倒找必要经过。"
+            "同一件事用一个短标题，不重复标题；合并连续动作、问答和同义表达，每句只留可区别的细节。"
+            "只合并主体、状态、时间一致的事实；旧计划与更新分别写，用序号连接。"
+            "每条聊天正文都要有引用，合并后合引，不为凑引用编事。"
+            "短的纯操作提示由本机附原文；process_text 超过160字或含独有信息时简述并引用。"
+            "保留双方称呼、感受、专名、否定、改口和冲突。不要套用用户、摘要助手等泛称。"
+            "问题本身不再列为疑点，只有影响结论的歧义才写一次。"
+            "标题或文件名内的日期不是发生日，若写进事实文字要引 time_evidence。"
+            "statement_role 只用 direct、retelling、correction，unknown 是事件状态。"
+            "超预算先删修饰和重复，必要时宁可超出也不剪断更正、状态、出处或最后一条。")
+        return
     prepared["messages"][0]["content"] += (
         f"\n只写帮助下次找到原话的短摘要。标题、事实、旧说法与疑点合计尽量在{target(chars)}字以内。"
         "每件事一个短标题，通常一两句。相同意思合并引用，省掉铺垫、套话和重复问候。"
@@ -128,7 +149,10 @@ def linked_receipt(directory, link):
     """Reconstruct the logical receipt from the same immutable, local response."""
     try:
         raw = json.loads((directory / "deepseek-final.json").read_bytes())
-        run = f"{EDITION}:{link['model']}:{link['window']}"
+        edition = link.get("edition", FIRST_SPARSE)
+        if edition not in EDITIONS:
+            raise ValueError()
+        run = f"{edition}:{link['model']}:{link['window']}"
         if raw["run_id"] != run or raw["final"]["finish"] != "complete":
             raise ValueError()
         receipt = dict(window=link["window"], model=link["model"], provider="deepseek",

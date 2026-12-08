@@ -174,11 +174,28 @@ def test_multi_room_real_writer_path_offline_resume_and_check(tmp_path, monkeypa
     assert resumed["first_drafts"] == {"ready_for_source_review": 2}
     assert resumed["first_routes"] == {"prefer_original": 2}
     assert resumed["measured_drafts"]["response_chars"] > resumed["measured_drafts"]["reading_chars"]
+    assert "reading_over_30_percent" in resumed["expansion"]["blockers"]
+    with pytest.raises(SummaryError, match="summary_pilot_not_ready"):
+        batch.execute(gateway, cabinet, "0" * 64, after_pilot=result["batch"], writer=writer, **LIMITS)
+    assert len(calls) == 2
     assert batch.check(gateway, cabinet, result["batch"]) == resumed
     assert batch.execute(gateway, cabinet, result["batch"], writer=writer, **LIMITS) == resumed
     assert len(calls) == len(trial._read(parent)["reservations"]) == 2
     assert backlog.prepare(gateway, cabinet, limit=100)["totals"]["history"] == {"draft": 4}
     assert all(list(child.glob("review-sweep-*.json")) for child, _ in (first, second))
+
+
+def test_expansion_requires_full_coverage_and_separate_size_budgets():
+    report = dict(measured_drafts=dict(source_chars=1000, reading_chars=300, response_chars=980),
+                  first_routes={"sample": 2}, first_drafts={}, current_drafts={}, screening={})
+    def check():
+        return batch.expansion_check(report, records_chars=1000, windows=2)
+    assert check() == dict(blockers=[], semantic_approval_granted=False)
+    report["measured_drafts"].update(source_chars=990, reading_chars=301, response_chars=1001)
+    report["first_drafts"]["uncited_dialogue"] = 1
+    report["current_drafts"]["unresolved"] = 1
+    assert check()["blockers"] == ["unmeasured_or_incomplete", "reading_over_30_percent",
+                                   "reply_larger_than_original", "missing_dialogue", "unresolved"]
 
 
 def test_current_drafts_count_valid_revisions_without_hiding_initial_defect(tmp_path):

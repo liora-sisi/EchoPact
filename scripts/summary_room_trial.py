@@ -634,7 +634,7 @@ def _inspect_room(gateway, directory, plan, *, observe=None, snapshot=None, assi
             else:
                 row['revision'] = trial.fingerprint(current[0])
                 ready = current[-1]
-        if window[0]['edition'] == sparse.EDITION and (case_dir / 'deepseek-final.json').is_file():
+        if window[0]['edition'] in sparse.EDITIONS and (case_dir / 'deepseek-final.json').is_file():
             # Account for first replies, including interrupted ones. Never turn a
             # size verdict into semantic approval or overwrite the repair queue.
             route = 'check_originals'

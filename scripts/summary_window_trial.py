@@ -134,7 +134,7 @@ def write_model(directory, window, authorized_window, provider, *, client_factor
         reused = False
     if final["finish"] != "complete":
         raise SummaryError("first_response_incomplete_use_original_recall")
-    use_sparse = provider == "deepseek" and manifest["edition"] == sparse.EDITION
+    use_sparse = provider == "deepseek" and manifest["edition"] in sparse.EDITIONS
     try:
         answer = (sparse.decode if use_sparse else json.loads)(final["final_content"])
     except (ValueError, RecursionError):
