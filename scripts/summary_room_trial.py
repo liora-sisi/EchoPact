@@ -646,6 +646,11 @@ def _inspect_room(gateway, directory, plan, *, observe=None, snapshot=None, assi
                 response = trial._read(case_dir / 'deepseek-final.json')['final']['final_content']
                 dialogue = (r['content'] for r in window[1] if trial.process_record_kind(r) is None)
                 sizes = sparse.measure(receipt['answer'], window[0]['source_chars'], len(response), dialogue=dialogue)
+                if window[0]['edition'] == sparse.CONCISE:
+                    # A hypothetical local layout is not a discount on the wire budget.
+                    sizes.update(sparse.table_measure(receipt['answer']))
+                    sizes.update(source_bytes=sum(len(r['content'].encode('utf-8')) for r in window[1]),
+                                 response_bytes=len(response.encode('utf-8')))
                 size_route = sizes.pop('route')
                 if eligible and not row.get('correction_targets_to_review'):
                     route = size_route

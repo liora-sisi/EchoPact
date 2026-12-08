@@ -141,6 +141,25 @@ def test_layered_prompt_does_not_rebind_existing_plans(pilot):
     assert trial.current(gateway, directory)[0] == original
 
 
+def test_concise_trial_only_changes_instructions_and_measures_without_cutting(pilot):
+    gateway, directory, selector = pilot
+    old, _, before = trial.load_window(gateway, selector, edition=sparse.LAYERED)
+    new, _, after = trial.load_window(gateway, selector, edition=sparse.CONCISE)
+    assert new["links"] == old["links"] and new["wire_sha256"] != old["wire_sha256"]
+    assert before["messages"][1] == after["messages"][1]
+    assert before["sparse_schema"] == after["sparse_schema"]
+    assert "20至35字" in cli._request(after, "deepseek", "test")["messages"][0]["content"]
+    assert trial.current(gateway, directory)[0]["edition"] == sparse.FIRST_SPARSE
+    answer = draft(None)
+    facts = answer["events"][0]["facts"]
+    facts[0]["text"] = "甲" * 80
+    facts.append(dict(facts[0], text="乙" * 78 + "未完成"))
+    before = trial.fingerprint(answer)
+    sizes = sparse.measure(answer, 600, 900)
+    assert (sizes["fact_count"], sizes["long_fact_count"], sizes["long_fact_chars"]) == (2, 1, 81)
+    assert sizes["body_chars"] == 161 and trial.fingerprint(answer) == before
+
+
 def test_skip_whole_short_segment_only(tmp_path):
     gateway = official(tmp_path, "a", ["天气晴朗。", "出门散步。"])
     cabinet = tmp_path / "cabinet"
@@ -148,3 +167,25 @@ def test_skip_whole_short_segment_only(tmp_path):
     assert "batch" not in plan and plan["totals"]["reasons"] == {"short_original": 2}
     longer = official(tmp_path, "b", ["约好看展。" * 30, "不对，是画画。"])
     assert backlog.prepare(longer, cabinet, limit=8, skip_short=True)["selection"]["records"] == 2
+
+
+def test_table_measure_preserves_history_dates_and_literal_text():
+    answer = draft(None)
+    fact = answer["events"][0]["facts"][0]
+    fact.update(text="他说「refs、dates」只是标签，没取消。", statement_role="correction",
+                supersedes=dict(text="原以为取消了。", evidence_ids=["s1"]),
+                time_evidence=["t1"], history_time_evidence=["t2"])
+    fact["event"].update(plan_scope="historical", replaced_by=2)
+    before = trial.fingerprint(answer)
+    table = sparse._fact_table(answer)
+    assert sparse._expand_table(table) == answer
+    assert sparse.table_measure(answer) == dict(table_chars=len(table), table_bytes=len(table.encode()))
+    assert trial.fingerprint(answer) == before
+    with pytest.raises(ValueError, match="fact_table_changed"):
+        sparse._expand_table(table.replace("没取消", "已取消"))
+    with pytest.raises(ValueError, match="unknown_fact_table"):
+        sparse._expand_table(table.replace("echo-facts-v1", "echo-facts-v2"))
+    changed = json.loads(table)
+    changed[2]["events"][0]["facts"][0][4]["role"] = "direct"
+    with pytest.raises(ValueError, match="duplicate_fact_column"):
+        sparse._expand_table(json.dumps(changed))

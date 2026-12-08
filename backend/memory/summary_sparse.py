@@ -13,9 +13,10 @@ from .quote_window import starts_correction
 FIRST_SPARSE = "private-contiguous-event-trial-v9"
 EXPERIMENT = "private-contiguous-event-trial-v10"
 LAYERED = "private-contiguous-event-trial-v11"
+CONCISE = "private-contiguous-event-trial-v12"
 # The matched trial grew longer. Keep v9 as the default for fresh plans.
 EDITION = FIRST_SPARSE
-EDITIONS = (FIRST_SPARSE, EXPERIMENT, LAYERED)
+EDITIONS = (FIRST_SPARSE, EXPERIMENT, LAYERED, CONCISE)
 LINK = "echo-first-from-response-v1"
 PREVIEW_CHARS = 120
 SHORT = {
@@ -54,6 +55,19 @@ def configure(prepared, chars, *, edition=EDITION):
 
     visit(schema)
     prepared["sparse_schema"] = schema
+    if edition == CONCISE:
+        # Give the writer a sentence-level target without changing the evidence
+        # schema or truncating longer facts that need their qualifiers.
+        budget = max(40, chars // 5)
+        prepared["messages"][0]["content"] += (
+            f"\n写检索用的短便笺。标题、事实、旧话和疑点共用约{budget}字，越短越好，不凑数。"
+            "先找最终状态和转折，再补必要缘由。标题用专名或短词组，避免重复正文。"
+            "每条事实通常20至35字，主语加动作和结果。不要用逗号串成长段，也不要拆成许多小句复述。"
+            "同一人同一状态的重复描述只写一次并合引。省去寒暄、操作步骤和反复解释，具体细节可循引用回查。"
+            "保留辨识线索、重要感受、双方称呼、否定、时间、改口前后及最后一句的变化，必要时超出目标。"
+            "逐条核对正文出处，设想和结果分开。文件名日期只作标识，不当发生日。"
+            "真正影响结论的疑点仅写一次，不列未提到的事。别用用户、助手代替已知称呼。")
+        return
     if edition == LAYERED:
         budget = ("短原文只留必要的一句，不扩写。" if chars <= PREVIEW_CHARS else
                   f"全窗所有事实正文合计目标约{chars // 5}字，尽量不超过{chars * 3 // 10}字，不凑下限。")
@@ -156,6 +170,57 @@ def decode(text):
     return a
 
 
+def _fact_table(answer):
+    """Local size trial. Column order belongs to the format, not to the model."""
+    data = json.loads(encode(answer))
+    for event in data["events"]:
+        rows = []
+        for fact in event["facts"]:
+            when = fact.pop("event")
+            row = [fact.pop("text"), fact.pop("refs"), fact.pop("role"), when.pop("status")]
+            if when:
+                fact["event"] = when
+            if fact:
+                row.append(fact)
+            rows.append(row)
+        event["facts"] = rows
+    return json.dumps(["echo-facts-v1", fingerprint(answer), data], ensure_ascii=False, separators=(",", ":"))
+
+
+def _expand_table(text):
+    """Only reconstruct a candidate. Never replace a receipt or grant approval."""
+    version, digest, data = json.loads(text, object_pairs_hook=_unique)
+    if version != "echo-facts-v1":
+        raise ValueError("unknown_fact_table")
+    for event in data["events"]:
+        facts = []
+        for row in event["facts"]:
+            if not isinstance(row, list) or len(row) not in (4, 5):
+                raise ValueError("invalid_fact_columns")
+            body, refs, role, status = row[:4]
+            extra = row[4] if len(row) == 5 else {}
+            if not isinstance(extra, dict) or extra.keys() & {"text", "evidence_ids", "statement_role"}:
+                raise ValueError("duplicate_fact_column")
+            when = extra.pop("event", {})
+            if not isinstance(when, dict) or "status" in when:
+                raise ValueError("duplicate_fact_status")
+            facts.append(dict(extra, text=body, evidence_ids=refs, statement_role=role,
+                              event=dict(when, status=status)))
+        event["facts"] = facts
+    answer = decode(json.dumps(data, ensure_ascii=False))
+    if fingerprint(answer) != digest:
+        raise ValueError("fact_table_changed")
+    return answer
+
+
+def table_measure(answer):
+    """Report a reversible local representation separately from actual reply size."""
+    text = _fact_table(answer)
+    if fingerprint(_expand_table(text)) != fingerprint(answer):
+        raise ValueError("fact_table_roundtrip_changed")
+    return dict(table_chars=len(text), table_bytes=len(text.encode("utf-8")))
+
+
 def linked_receipt(directory, link):
     """Reconstruct the logical receipt from the same immutable, local response."""
     try:
@@ -231,4 +296,6 @@ def measure(a, chars, wire_chars, *, dialogue=()):
     else:
         route = "sample"
     return dict(source_chars=chars, reading_chars=reading, response_chars=wire_chars,
-                reading_target=target(chars), route=route, review_phrases=phrases, **counts)
+                reading_target=target(chars), route=route, review_phrases=phrases,
+                fact_count=len(facts), long_fact_count=sum(len(t) > 80 for t in layers["body"]),
+                long_fact_chars=sum(len(t) for t in layers["body"] if len(t) > 80), **counts)
