@@ -860,6 +860,34 @@ def _date_revision(window, first):
                 model="date-repair-v1", answer=draft)
 
 
+def source_revision(directory, window, *, answer_hash, answer, save=False):
+    """Check a locally edited draft before publishing it. Never sign off on meaning."""
+    first = _read(directory / "first-answer.json")
+    if first["window"] != fingerprint(window[0]) or fingerprint(first) != answer_hash:
+        raise SummaryError("wrong_revision_parent")
+    body = compact(answer)
+    if len(body) > book.MAX_DRAFT_BYTES or SECRET_MARKER.search(body.decode()):
+        raise SummaryError("unsafe_or_oversize_answer")
+    receipt = dict(window=first["window"], revision_of=answer_hash, provider="codex-session",
+                   model="source-review-v1", answer=answer)
+    assessment = _assess(window, receipt)
+    if not assessment[-1]:
+        # This only accepts short, complete process records after every other check passes.
+        receipt["revision_quotes"], _ = _short_process_quotes(window, assessment)
+    path = directory / "revised-answer.json"
+    if (any((directory / name).exists() for name in ("review.json", "revision-review.json", "process-notes.json"))
+            or (path.exists() and _read(path) != receipt)):
+        raise SummaryError("recorded_answer_preserved")
+    if save:
+        if fingerprint(_read(directory / "first-answer.json")) != answer_hash:
+            raise SummaryError("wrong_revision_parent")
+        if not _publish(path, receipt) and _read(path) != receipt:
+            raise SummaryError("recorded_answer_preserved")
+        if not checked_answer(directory, window, revised=True)[-1]:
+            raise SummaryError("revision_verification_failed")
+    return {"revision": fingerprint(receipt), "with_quotes": "revision_quotes" in receipt}
+
+
 def repair_references(directory, window, *, save=False, dates=False):
     """Apply deterministic fixes to a separate draft. Never grant review."""
     path = directory / "revised-answer.json"

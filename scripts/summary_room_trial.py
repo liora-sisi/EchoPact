@@ -529,6 +529,7 @@ def _inspect_room(gateway, directory, plan, *, observe=None, snapshot=None, assi
     routes = Counter()
     annotated = Counter()
     latest = Counter()
+    fallback = Counter()
     correction_target_count = 0
     source_reviews = Counter()
     details, cited_spans, source_records, source_chars = [], 0, 0, 0
@@ -667,9 +668,18 @@ def _inspect_room(gateway, directory, plan, *, observe=None, snapshot=None, assi
             routes[route] += 1
         # A window isolated between held originals can contain nothing but app
         # activity. Keep the failed draft and original fallback, not an invented event.
-        if not ready and all(trial.process_record_kind(r) in {'elapsed_time', 'activity_label'} for r in window[1]):
-            row['display_only'] = True
-            latest['display_only_unresolved'] += 1
+        if not ready:
+            kinds = {trial.process_record_kind(r) for r in window[1]}
+            if kinds <= {'elapsed_time', 'activity_label'}:
+                row['display_only'] = True
+                latest['display_only_unresolved'] += 1
+                reason = 'display_only'
+            elif None in kinds:
+                reason = 'contains_dialogue'
+            else:
+                reason = 'process_only'
+            fallback[reason] += 1
+            row['current_fallback'] = reason
         latest['ready_for_source_review' if ready else 'unresolved'] += 1
         if revised:
             latest['revisions'] += 1
@@ -681,7 +691,8 @@ def _inspect_room(gateway, directory, plan, *, observe=None, snapshot=None, assi
             assistant.observe(window, row, audit, diagnostics)
     if (source_records, source_chars) != (plan['records'], plan['chars']):
         raise SummaryError('room_window_totals_changed')
-    totals = dict(windows=dict(groups), current_drafts=dict(latest), source_records=source_records, source_chars=source_chars,
+    totals = dict(windows=dict(groups), current_drafts=dict(latest), current_fallback=dict(fallback),
+                  source_records=source_records, source_chars=source_chars,
                   uncited_records_by_phase=dict(missing_phases), uncited_activity_in_originals=activity_originals,
                   still_requires_citation_by_phase=dict(required_phases),
                   diagnostic_counts=dict(issues), exact_cited_spans=cited_spans, source_reviews=dict(source_reviews),

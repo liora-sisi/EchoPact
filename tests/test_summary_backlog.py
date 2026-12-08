@@ -314,10 +314,12 @@ def test_current_drafts_count_valid_revisions_without_hiding_initial_defect(tmp_
     first = trial.submit(case, window[0], provider="deepseek", **kwargs)
     before = batch.check(gateway, cabinet, report["batch"])
     assert before["current_drafts"] == {"unresolved": 1}
+    assert before["current_fallback"] == {"contains_dialogue": 1}
     fact["evidence_ids"].append("s2")
     trial.submit(case, window[0], provider="human", revision_of=first["first_answer"], **kwargs)
     after = batch.check(gateway, cabinet, report["batch"])
     assert after["current_drafts"] == {"ready_for_source_review": 1, "revisions": 1}
+    assert after["current_fallback"] == {}
     assert after["first_drafts"] == before["first_drafts"]
     assert after["screening"]["reviewed"] == 0
     assert trial.read_trial(case, window)["status"] == "use_original_recall"
@@ -325,6 +327,7 @@ def test_current_drafts_count_valid_revisions_without_hiding_initial_defect(tmp_
     revision.write_bytes(trial.compact(dict(trial._read(revision), revision_of="other")))
     broken = batch.check(gateway, cabinet, report["batch"])
     assert broken["current_drafts"] == {"unresolved": 1, "revisions": 1}
+    assert broken["current_fallback"] == {"contains_dialogue": 1}
 
 
 def test_checks_every_segment_before_funding_and_never_requeues_ambiguous_attempts(tmp_path):

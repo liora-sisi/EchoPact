@@ -262,7 +262,7 @@ def _screen(gateway, cabinet, stamp, info, plans):
     results, checks, first, gaps = Counter(), Counter(), Counter(), Counter()
     routes, sizes = Counter(), Counter()
     bands, rewrites = Counter(), 0
-    appendix, current = Counter(), Counter()
+    appendix, current, fallback = Counter(), Counter(), Counter()
     details = []
     for ref, plan in zip(info["segments"], plans):
         child = cabinet / ref["trial"]
@@ -281,6 +281,7 @@ def _screen(gateway, cabinet, stamp, info, plans):
         checks.update({k: result["totals"][k] for k in ("reviewed", "focus", "sample", "deferred")})
         first.update(audit["totals"]["windows"])
         current.update(audit["totals"]["current_drafts"])
+        fallback.update(audit["totals"]["current_fallback"])
         routes.update(audit["totals"].get("first_routes", {}))
         sizes.update(audit["totals"].get("measured_drafts", {}))
         bands.update(audit["totals"].get("body_bands", {}))
@@ -292,7 +293,10 @@ def _screen(gateway, cabinet, stamp, info, plans):
         raise SummaryError("summary_batch_review_incomplete")
     if current["ready_for_source_review"] + current["unresolved"] + checks["unchecked_windows"] != info["windows"]:
         raise SummaryError("summary_batch_review_incomplete")
+    if sum(fallback.values()) != current["unresolved"]:
+        raise SummaryError("summary_batch_review_incomplete")
     totals = dict(windows=dict(results), screening=dict(checks), first_drafts=dict(first),
+                  current_fallback=dict(fallback),
                   current_drafts=dict(current), citation_gaps=dict(gaps))
     if routes:
         totals.update(first_routes=dict(routes), measured_drafts=dict(sizes), body_bands=dict(bands),

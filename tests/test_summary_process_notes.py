@@ -203,6 +203,7 @@ def test_display_only_windows_retain_their_original_fallback(tmp_path):
     trial.submit(case, window[0], window=trial.fingerprint(window[0]), provider="human", model="test", answer=answer)
     result = batch.check(gateway, cabinet, stamp)
     assert result["current_drafts"] == {"unresolved": 1, "display_only_unresolved": 1}
+    assert result["current_fallback"] == {"display_only": 1}
     assert result["screening"]["reviewed"] == 0
     assert trial.read_trial(case, window)["status"] == "use_original_recall"
     assert not (case / "process-notes.json").exists()
@@ -324,6 +325,37 @@ def test_short_process_links_never_truncate_or_cover_unrelated_defects(pilot, pr
     with pytest.raises(SummaryError, match="invalid_process_notes|only_process_gaps"):
         trial.attach_process_notes(case, window, answer_hash=parent, notes=None, verbatim=True, save=True)
     assert not (case / "process-notes.json").exists()
+
+
+def test_source_edit_must_fix_dialogue_before_attaching_process_pointers(tmp_path):
+    gateway = official(tmp_path, "a", ["在核对日期。", "周末去哪里？", "还没定。"],
+                       edit=dict(role="assistant", source_ref="fixture://a/0?phase=thoughts"))
+    cabinet = tmp_path / "real-summary-rooms"
+    stamp = backlog.prepare(gateway, cabinet, limit=3, save=True)["batch"]
+    info, (plan,) = batch._preflight(gateway, cabinet, stamp)
+    child = cabinet / info["segments"][0]["trial"]
+    case, window = room._current_job(gateway, child, plan, plan["jobs"][0])
+    answer = draft(None)
+    fact = answer["events"][0]["facts"][0]
+    fact.update(text="问周末去哪里。", evidence_ids=["s2"])
+    parent = trial.submit(case, window[0], window=trial.fingerprint(window[0]), provider="human",
+                          model="test", answer=answer)["first_answer"]
+    original = (case / "first-answer.json").read_bytes()
+    with pytest.raises(SummaryError, match="only_process_gaps"):
+        trial.source_revision(case, window, answer_hash=parent, answer=answer, save=True)
+    fact.update(text="周末去哪里还没定。", evidence_ids=["s2", "s3"])
+    with pytest.raises(SummaryError, match="wrong_revision_parent"):
+        trial.source_revision(case, window, answer_hash="0" * 64, answer=answer, save=True)
+    preview = trial.source_revision(case, window, answer_hash=parent, answer=answer)
+    assert preview["with_quotes"] and not (case / "revised-answer.json").exists()
+    for _ in range(2):
+        assert trial.source_revision(case, window, answer_hash=parent, answer=answer, save=True) == preview
+    assert trial.checked_answer(case, window, revised=True)[-1]
+    assert (case / "first-answer.json").read_bytes() == original
+    assert not list(case.glob("*review.json"))
+    fact["text"] = "改写。"
+    with pytest.raises(SummaryError, match="recorded_answer_preserved"):
+        trial.source_revision(case, window, answer_hash=parent, answer=answer, save=True)
 
 
 def test_cli_and_revision_do_not_mix_attachments(pilot, monkeypatch, capsys):
