@@ -109,7 +109,7 @@ def test_body_checks_use_unrounded_counts_independent_of_wire(length, band):
     a = draft(None)
     a["events"][0]["facts"][0]["text"] = "画" * length
     sizes = sparse.measure(a, 1000, 2500)
-    assert sparse.body_check(sizes) == dict(band=band, body_percent=length / 10, rewrite=band == "over_40")
+    assert sparse.body_check(sizes) == dict(band=band, body_percent=length / 10, rewrite=False)
     assert sparse.body_check(sparse.measure(a, 120, 2500))["band"] == "short_original"
 
 

@@ -269,9 +269,11 @@ def body_check(sizes):
         band = "target"
     else:
         band = "below_15"
+    # A long body is advisory. Count all text delivered to the reader before
+    # deciding whether the draft saves space. Audit-only metadata stays out.
     return dict(band=band, body_percent=body_percent(sizes),
                 rewrite=band not in {"short_original", "no_saving"}
-                and (band == "over_40" or bool(sizes["review_phrases"])))
+                and bool(sizes["review_phrases"]))
 
 
 def measure(a, chars, wire_chars, *, dialogue=()):

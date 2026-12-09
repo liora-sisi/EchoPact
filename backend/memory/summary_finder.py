@@ -10,12 +10,14 @@ from .caretaker_summary import SummaryError
 from .quote_window import query_cues, quote_start, starts_correction
 from .reviewed_topics import _cues, _ordinary_plan
 
+MAX_WINDOWS = 2048
+
 
 def _distinct(terms):
     return any(set(a).isdisjoint(b) for a in terms for b in terms)
 
 
-def _phrase_index(inventory, queries, cues):
+def _phrase_targets(queries, cues):
     """Collect exact original anchors before excluding disputed summary events."""
     wanted = {}
     for i, (query, terms) in enumerate(zip(queries, cues)):
@@ -24,27 +26,21 @@ def _phrase_index(inventory, queries, cues):
         for phrase in re.findall(r"(?=([\u3400-\u9fff]{4}))", query):
             if all(phrase[k:k + 2] in terms for k in range(3)):
                 wanted.setdefault(phrase, set()).add(i)
-    matches = [{} for _ in queries]
-    if not wanted:
-        return matches
-    for window, _ in inventory:
-        for row in window[1]:
-            if trial.process_record_kind(row) is not None:
-                continue
-            link = window[0]["links"][row["record_id"]]
-            text = row["content"]
-            # Index only question fragments. Do not retain the record or its prose.
-            for start in range(len(text) - 3):
-                phrase = text[start:start + 4]
-                for i in wanted.get(phrase, ()):
-                    found = matches[i].setdefault(phrase, {})
-                    if len(found) < 2 and link["record_id"] not in found:
-                        nearby = text[max(0, start - 58):start + 62]
-                        support = len(cues[i] & _cues(nearby))
-                        pointer = dict(record_id=link["record_id"], expected_content_sha256=link["sha256"],
-                                       offset=start, length=4)
-                        found[link["record_id"]] = (support, pointer)
-    return matches
+    return wanted
+
+
+def _index_original(text, link, wanted, cues, matches):
+    # Retain locations only, even for a window with no usable summary.
+    for start in range(len(text) - 3):
+        phrase = text[start:start + 4]
+        for i in wanted.get(phrase, ()):
+            found = matches[i].setdefault(phrase, {})
+            if len(found) < 2 and link["record_id"] not in found:
+                nearby = text[max(0, start - 58):start + 62]
+                support = len(cues[i] & _cues(nearby))
+                pointer = dict(record_id=link["record_id"], expected_content_sha256=link["sha256"],
+                               offset=start, length=4)
+                found[link["record_id"]] = (support, pointer)
 
 
 def _rank(window, answer, cues, frequency, count, required, clauses):
@@ -97,7 +93,7 @@ def _rank(window, answer, cues, frequency, count, required, clauses):
                                  expected_content_sha256=link["sha256"], offset=start, length=len(preview))
 
 
-def compare(snapshot, cases, queries):
+def compare(snapshot, cases, queries, *, include_draft=None):
     """Evaluate a bounded set in one read transaction. Never return draft prose as proof."""
     if not 1 <= len(queries) <= 64 or any(not isinstance(q, str) or not 1 <= len(q) <= 500 for q in queries):
         raise SummaryError("invalid_summary_questions")
@@ -106,6 +102,8 @@ def compare(snapshot, cases, queries):
     cues = [query_cues(q) if _ordinary_plan(q) and not re.search(r"还是|或者|究竟哪|到底哪", q)
             else set() for q in queries]
     matches = [{} for _ in queries]
+    phrases = _phrase_targets(queries, cues)
+    original_hits = [{} for _ in queries]
     checked = 0
     skipped = 0
     inventory = []
@@ -113,23 +111,38 @@ def compare(snapshot, cases, queries):
     count = 0
     wanted = set().union(*cues)
     for number, case in enumerate(cases):
-        if number >= 256:
+        if number >= MAX_WINDOWS:
             raise SummaryError("too_many_review_windows")
         window = trial.current(snapshot.gateway, case, snapshot=snapshot)
+        relevant = False
+        for r in window[1]:
+            if trial.process_record_kind(r) is not None:
+                continue
+            link = window[0]["links"][r["record_id"]]
+            if phrases:
+                _index_original(r["content"], link, phrases, cues, original_hits)
+            terms = wanted & _cues(r["content"])
+            frequency.update(terms)
+            count += 1
+            # _rank requires two distinct cues in the same original.
+            if not relevant and len(terms) >= 2:
+                relevant = any(_distinct(terms & q) for q in cues)
         revised = (case / "revised-answer.json").is_file()
+        if not revised and not (case / "first-answer.json").is_file():
+            skipped += 1
+            continue
         try:
             receipt, _, _, _, ok = trial.checked_answer(case, window, revised=revised)
         except SummaryError:
             ok = False
-        if not ok:
+        if not ok or (include_draft and not include_draft(case, window, revised, receipt)):
             skipped += 1
             continue
         checked += 1
-        inventory.append((window, receipt))
-        for r in window[1]:
-            if trial.process_record_kind(r) is None:
-                frequency.update(wanted & _cues(r["content"]))
-                count += 1
+        if relevant:
+            # Do not keep prompts, schemas, or attachments for the ranking pass.
+            slim = ({"links": window[0]["links"]}, window[1], {"catalog": window[2]["catalog"]})
+            inventory.append((slim, {"window": receipt["window"], "answer": receipt["answer"]}))
     requirements = []
     for query, terms in zip(queries, cues, strict=True):
         anchors = {t for t in terms if t.isdigit()}
@@ -155,7 +168,7 @@ def compare(snapshot, cases, queries):
                 if key not in hits or hits[key][0] < rank:
                     hits[key] = (rank, dict(point, window=receipt["window"]))
     results, context = [], []
-    for hits, fragments in zip(matches, _phrase_index(inventory, queries, cues)):
+    for hits, fragments in zip(matches, original_hits):
         # Do not promote a weaker match when a correction or update hid the
         # only occurrence of a distinctive phrase. Return a location, not a verdict.
         unique = {term: next(iter(refs.values())) for term, refs in fragments.items() if len(refs) == 1}

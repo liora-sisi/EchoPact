@@ -97,7 +97,7 @@ class BudgetLedger:
 
 class DeepSeekRoomLedger(BudgetLedger):
     """Only the cumulative parent account for approved room allocations."""
-    ceiling = Decimal("50.00")
+    ceiling = Decimal("70.00")
 
     def __init__(self, path: Path):
         super().__init__(path, maximum_limit=self.ceiling)

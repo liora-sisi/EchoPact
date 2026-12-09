@@ -12,12 +12,15 @@ from scripts import summary_batch as batch, summary_room_trial as room
 
 def inspect(gateway, cabinet, stamp, questions):
     info, plans = batch._preflight(gateway, cabinet, stamp)
-    if info["windows"] > 256:
+    if info["windows"] > finder.MAX_WINDOWS:
         raise SummaryError("too_many_review_windows")
     cases = [room.window_dir(cabinet / ref["trial"], job["start"])
              for ref, plan in zip(info["segments"], plans, strict=True) for job in plan["jobs"]]
     with trial.room_snapshot(gateway) as view:
-        return finder.compare(view, cases, questions)
+        def include(case, window, revised, receipt):
+            return batch.eligible_route(case, window, revised, receipt)[0] != "original"
+
+        return finder.compare(view, cases, questions, include_draft=include)
 
 
 def main():

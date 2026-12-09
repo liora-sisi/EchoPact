@@ -415,6 +415,11 @@ def _disposition(case, window):
         if any(v for k, v in diagnostics.items() if k != "uncited_records"):
             return "original", "fact_or_structure"
         return "original", "missing_source" if diagnostics["uncited_records"] else "insufficient"
+    return eligible_route(case, window, revised, receipt)
+
+
+def eligible_route(case, window, revised, receipt):
+    """Apply review and length policy after the mechanical checks pass."""
     review = case / ("revision-review.json" if revised else "review.json")
     if review.exists() and not room.review_queue._credit(case, window):
         return "original", "failed_review"
@@ -424,15 +429,17 @@ def _disposition(case, window):
         return "original", "short_source"
     if sizes["reading_chars"] >= chars:
         return "original", "no_saving"
-    if trial.sparse.body_check(sizes)["rewrite"]:
-        return "original", "over_40" if sizes["body_chars"] * 10 > chars * 4 else "filler"
-    return ("reviewed", None) if review.exists() else ("candidate", None)
+    check = trial.sparse.body_check(sizes)
+    if check["rewrite"]:
+        return "original", "filler"
+    return ("reviewed" if review.exists() else "candidate",
+            "over_40" if check["band"] == "over_40" else None)
 
 
 def _finish(gateway, cabinet, stamp, info, plans):
     """One local pass. Terminal quality failures never enqueue another model call."""
     groups, records, reasons = Counter(), Counter(), Counter()
-    exceptions = []
+    exceptions, advisories = [], []
     with trial.room_snapshot(gateway) as view:
         for ref, plan in zip(info["segments"], plans, strict=True):
             child = cabinet / ref["trial"]
@@ -451,7 +458,10 @@ def _finish(gateway, cabinet, stamp, info, plans):
                     route, reason = _disposition(case, window)
                 groups[route] += 1
                 records[route] += job["count"]
-                if reason:
+                if route in {"reviewed", "candidate"} and reason:
+                    advisories.append(dict(trial=ref["trial"], start=job["start"], count=job["count"],
+                                           window=job["window"], route=route, reason=reason))
+                elif reason:
                     reasons[reason] += 1
                     exceptions.append(dict(trial=ref["trial"], start=job["start"], count=job["count"],
                                            window=job["window"], route=route, reason=reason))
@@ -459,7 +469,9 @@ def _finish(gateway, cabinet, stamp, info, plans):
         raise SummaryError("summary_batch_review_incomplete")
     totals = dict(groups=dict(groups), records=dict(records), reasons=dict(reasons),
                   finished=not groups["unfinished"], semantic_approval_granted=False)
-    report = dict(schema="echo-summary-disposition-v1", batch=stamp, totals=totals, exceptions=exceptions)
+    totals["advisories"] = dict(Counter(x["reason"] for x in advisories))
+    report = dict(schema="echo-summary-disposition-v2", batch=stamp, totals=totals,
+                  exceptions=exceptions, advisories=advisories)
     digest = trial.fingerprint(report)
     path = cabinet / f"disposition-{digest}.json"
     if not trial._publish(path, report) and trial._read(path) != report:
@@ -476,7 +488,8 @@ def original_from_report(gateway, cabinet, digest, position):
     if not re.fullmatch("[a-f0-9]{64}", digest):
         raise SummaryError("invalid_disposition")
     report = trial._read(cabinet / f"disposition-{digest}.json")
-    if (trial.fingerprint(report) != digest or report["schema"] != "echo-summary-disposition-v1"
+    if (trial.fingerprint(report) != digest or report["schema"] not in {
+            "echo-summary-disposition-v1", "echo-summary-disposition-v2"}
             or type(position) is not int or not 0 <= position < len(report["exceptions"])):
         raise SummaryError("invalid_disposition")
     row = report["exceptions"][position]

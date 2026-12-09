@@ -102,14 +102,14 @@ def test_deepseek_parent_raise_preserves_old_reservations_and_child_ceiling(tmp_
                prior_reserved_usd="19", reservations=[dict(run_id="before", reserved_usd="1")])
     trial._publish(path, old)
     digest = trial.fingerprint(plan)
-    for cap, amount in (("50.01", "1"), ("50", "20.01")):
+    for cap, amount in (("70.01", "1"), ("70", "20.01")):
         with pytest.raises(SummaryError, match="room_exceeds"):
             room.fund(folder, digest, path, cumulative_limit=Decimal(cap), room_limit=Decimal(amount))
     assert trial._read(path) == old
     for _ in range(2):
-        room.fund(folder, digest, path, cumulative_limit=Decimal(50), room_limit=Decimal(1))
+        room.fund(folder, digest, path, cumulative_limit=Decimal(70), room_limit=Decimal(1))
     with room.DeepSeekRoomLedger(path) as ledger:
-        assert ledger.limit == 50 and ledger.total == 20 + Decimal(plan["reserved_usd"])
+        assert ledger.limit == 70 and ledger.total == 20 + Decimal(plan["reserved_usd"])
         assert ledger.data["reservations"][:-1] == old["reservations"]
     other = tmp_path / "other.json"
     trial._publish(other, {**old, "provider": "openai"})
@@ -157,7 +157,7 @@ def unpack(cabinet, report):
             for part in info["segments"]]
 
 
-@pytest.mark.parametrize("defect", ["missing_source", "over_40", "no_draft", "invalid_draft", "failed_review"])
+@pytest.mark.parametrize("defect", ["missing_source", "no_saving", "no_draft", "invalid_draft", "failed_review"])
 def test_concise_batch_parks_one_window_and_continues_without_retry(tmp_path, defect):
     texts = ["看展。" * 50, "明天去画画。" * 20]
     gateway = official(tmp_path, "a", texts)
@@ -186,7 +186,10 @@ def test_concise_batch_parks_one_window_and_continues_without_retry(tmp_path, de
         fact = answer["events"][0]["facts"][0]
         if bad and defect == "missing_source":
             fact["evidence_ids"] = ["s1"]
-        if bad and defect == "over_40":
+        if bad and defect == "no_saving":
+            fact["text"] = "原先约了看展，后来约好画画。" * 9
+            answer["uncertainties"] = [dict(text="是否还要看展？" * 22, evidence_ids=["s1"])]
+        if not bad:
             fact["text"] = "原先约了看展，后来约好画画。" * 9
         if bad and defect == "invalid_draft":
             fact["evidence_ids"] = ["s99"]
@@ -201,6 +204,7 @@ def test_concise_batch_parks_one_window_and_continues_without_retry(tmp_path, de
     assert finish["finished"] and not finish["semantic_approval_granted"]
     assert finish["groups"] == {"candidate": 1, "original": 1}
     assert finish["reasons"] == {defect: 1}
+    assert finish["advisories"] == {"over_40": 1}
     assert batch.execute(gateway, cabinet, stamp, writer=writer, **LIMITS) == result
     assert len(calls) == 2 and calls[0] != calls[1]
     assert batch.finish(gateway, cabinet, stamp) == finish
@@ -363,13 +367,11 @@ def test_multi_room_real_writer_path_offline_resume_and_check(tmp_path, monkeypa
     assert resumed["first_drafts"] == {"ready_for_source_review": 2}
     if long_case:
         assert resumed["body_bands"] == {"over_40": 2}
-        assert resumed["rewrite_count"] == 2
-        assert "individual_rewrites_pending" in resumed["expansion"]["blockers"]
+        assert resumed["rewrite_count"] == 0
+        assert "individual_rewrites_pending" not in resumed["expansion"]["blockers"]
         folder, plan = second
         audit = trial._read(next(folder.glob("audit-*.json")))
-        item, = audit["rewrite_queue"]
-        assert item["window"] == plan["jobs"][0]["window"]
-        assert item["first_answer"] == audit["first_drafts"][0]["first_answer"]
+        assert audit["rewrite_queue"] == []
         assert "画画" not in json.dumps(audit, ensure_ascii=False)
     else:
         assert resumed["first_routes"] == {"prefer_original": 2}

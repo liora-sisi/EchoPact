@@ -75,3 +75,25 @@ def test_disputed_original_blocks_a_different_object_with_shared_words(pilot):
     assert point["record_id"] == "fiction-6" and "quote" not in point
     assert original[point["offset"]:point["offset"] + point["length"]] in queries[0]
     assert result["original_recall_required"] and not result["semantic_approval_granted"]
+
+
+@pytest.mark.parametrize("missing", [True, False])
+def test_original_only_anchor_beats_weaker_draft_after_old_batch_boundary(pilot, missing):
+    gateway, root, scope = pilot
+    text = "小鹿把雨伞放在蓝莓花店。"
+    add_row(Path(gateway.db_path), 5, "小鹿给雨伞画了星河。")
+    add_row(Path(gateway.db_path), 6, text)
+    weak = example(pilot, text=None)
+    if missing:
+        case = root.parent / "original"
+        trial.freeze(gateway, case, dict(scope, start=6, count=1))
+    else:
+        case = example(pilot, name="original", start=6, text=None)
+    with trial.room_snapshot(gateway) as view:
+        report = finder.compare(view, [weak] * 256 + [case], ["小鹿雨伞留在蓝莓花店吗"],
+                                include_draft=lambda child, *_: child != case)
+    assert report["checked"] == 256 and report["skipped"] == 1
+    assert report["suggestions"] == [None]
+    pointer, = report["context_pointers"]
+    assert pointer["record_id"] == "fiction-6" and "quote" not in pointer
+    assert text[pointer["offset"]:pointer["offset"] + pointer["length"]] == "蓝莓花店"
