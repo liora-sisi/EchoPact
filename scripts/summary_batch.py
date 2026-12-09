@@ -3,9 +3,11 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from decimal import Decimal
+from functools import partial
 import hashlib
 import re
 import sqlite3
+import time
 
 from backend.memory import summary_window_trial as trial
 from backend.memory.caretaker_summary import SummaryError
@@ -546,6 +548,33 @@ def repair_references(gateway, cabinet, stamp, *, save=False, dates=False):
     return dict(windows=dict(counts), records=dict(records), saved=save, semantic_approval_granted=False)
 
 
+def _batch_client():
+    """One execution, one credential at a time. Only the model list is reusable."""
+    cached = {}
+
+    class BatchClient(room.single.transport.Client):
+        def request(self, endpoint, payload=None):
+            if self.provider != "deepseek" or endpoint != "/models" or payload is not None:
+                return super().request(endpoint, payload)
+            # write_model serializes this GET under the reservation lock. Inference
+            # runs outside that lock and must never be replayed by this adapter.
+            key = hashlib.sha256(self.api_key.encode()).digest()
+            if cached.get("key") == key and time.monotonic() < cached["until"]:
+                return cached["models"]
+            for attempt in range(3):
+                try:
+                    models = super().request(endpoint)
+                    break
+                except SummaryError as exc:
+                    if str(exc) != "deepseek_network_failure_no_retry" or attempt == 2:
+                        raise
+                    time.sleep(2 ** attempt)
+            cached.update(key=key, until=time.monotonic() + 120, models=models)
+            return models
+
+    return BatchClient
+
+
 def execute(gateway, cabinet, stamp, *, cumulative_limit, batch_limit, workers=3,
             writer=room.single.write_model, progress=None, after_pilot=None):
     """Only an explicit batch, ceiling and per-batch allowance can reach the writer."""
@@ -577,6 +606,8 @@ def execute(gateway, cabinet, stamp, *, cumulative_limit, batch_limit, workers=3
     for ref, plan in zip(info["segments"], plans):
         room.fund(cabinet / ref["trial"], ref["plan"], parent, cumulative_limit=cumulative_limit,
                   room_limit=Decimal(plan["reserved_usd"]))
+    if writer is room.single.write_model:
+        writer = partial(writer, client_factory=_batch_client())
     results = Counter()
     for ref in info["segments"]:
         child = cabinet / ref["trial"]

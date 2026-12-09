@@ -20,6 +20,49 @@ from test_summary_window_trial import draft
 LIMITS = dict(cumulative_limit=Decimal("1"), batch_limit=Decimal("0.5"))
 
 
+def test_batch_model_list_scope_expiry_and_no_inference_retry(monkeypatch):
+    calls, now = [], [10]
+
+    def request(self, endpoint, payload=None):
+        calls.append(endpoint)
+        if len(calls) == 1 or endpoint != "/models" or payload is not None:
+            raise SummaryError("deepseek_network_failure_no_retry")
+        return {"data": [{"id": room.MODEL}]}
+
+    monkeypatch.setattr(room.single.transport.Client, "request", request)
+    monkeypatch.setattr(batch.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(batch.time, "sleep", lambda _: None)
+    factory = batch._batch_client()
+    a = factory("deepseek", "fixture-A")
+    a.request("/models")
+    factory("deepseek", "fixture-A").request("/models")
+    assert calls == ["/models"] * 2
+    now[0] += 120
+    a.request("/models")
+    factory("deepseek", "fixture-B").request("/models")
+    batch._batch_client()("deepseek", "fixture-B").request("/models")
+    assert calls == ["/models"] * 5
+    with pytest.raises(SummaryError, match="network_failure"):
+        a.request("/chat/completions", {"messages": []})
+    assert calls.count("/chat/completions") == 1
+
+
+@pytest.mark.parametrize("error, expected", [("deepseek_network_failure_no_retry", 3),
+                                             ("deepseek_http_401", 1), ("provider_invalid_json", 1)])
+def test_batch_model_list_stops_on_repeated_network_or_other_error(monkeypatch, error, expected):
+    calls = []
+
+    def request(self, endpoint, payload=None):
+        calls.append(endpoint)
+        raise SummaryError(error)
+
+    monkeypatch.setattr(room.single.transport.Client, "request", request)
+    monkeypatch.setattr(batch.time, "sleep", lambda _: None)
+    with pytest.raises(SummaryError, match=error):
+        batch._batch_client()("deepseek", "fixture").request("/models")
+    assert calls == ["/models"] * expected
+
+
 def test_link_inspection_keeps_original_offsets_without_enabling_writer(tmp_path):
     text = "🌙[扉页](https://github.com/example/a)已归档，[手账](https://chatgpt.com/library/libfile_abc)也是。"
     digest = hashlib.sha256(text.encode()).hexdigest()
