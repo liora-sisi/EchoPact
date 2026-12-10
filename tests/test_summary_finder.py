@@ -97,3 +97,23 @@ def test_original_only_anchor_beats_weaker_draft_after_old_batch_boundary(pilot,
     pointer, = report["context_pointers"]
     assert pointer["record_id"] == "fiction-6" and "quote" not in pointer
     assert text[pointer["offset"]:pointer["offset"] + pointer["length"]] == "蓝莓花店"
+
+
+def test_repeated_exact_question_cannot_yield_an_unrelated_summary(pilot):
+    gateway, root, scope = pilot
+    phrase = "小鹿雨伞蓝莓花店"
+    add_row(Path(gateway.db_path), 5, "小鹿给雨伞画了星河。")
+    for n in (6, 7):
+        add_row(Path(gateway.db_path), n, phrase + str(n))
+    weak = example(pilot, text=None)
+    others = []
+    for n in (6, 7):
+        other = root.parent / str(n)
+        trial.freeze(gateway, other, dict(scope, start=n, count=1))
+        others.append(other)
+    with trial.room_snapshot(gateway) as view:
+        assert finder.compare(view, [weak], [phrase])["suggestions"][0]
+        unique = finder.compare(view, [weak, others[0]], [phrase])
+        assert unique["context_pointers"][0]["length"] == len(phrase)
+        ambiguous = finder.compare(view, [weak, *others], [phrase])
+    assert ambiguous["suggestions"] == ambiguous["context_pointers"] == [None]

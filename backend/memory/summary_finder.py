@@ -25,21 +25,25 @@ def _phrase_targets(queries, cues):
             continue  # Preserve strict number constraints on the existing path.
         for phrase in re.findall(r"(?=([\u3400-\u9fff]{4}))", query):
             if all(phrase[k:k + 2] in terms for k in range(3)):
-                wanted.setdefault(phrase, set()).add(i)
+                wanted.setdefault(phrase, set()).add((i, phrase))
+        if (re.fullmatch(r"[\u3400-\u9fff]{5,120}", query)
+                and all(query[k:k + 2] in terms for k in range(len(query) - 1))):
+            wanted.setdefault(query[:4], set()).add((i, query))
     return wanted
 
 
 def _index_original(text, link, wanted, cues, matches):
     # Retain locations only, even for a window with no usable summary.
     for start in range(len(text) - 3):
-        phrase = text[start:start + 4]
-        for i in wanted.get(phrase, ()):
+        for i, phrase in wanted.get(text[start:start + 4], ()):
+            if not text.startswith(phrase, start):
+                continue
             found = matches[i].setdefault(phrase, {})
             if len(found) < 2 and link["record_id"] not in found:
                 nearby = text[max(0, start - 58):start + 62]
                 support = len(cues[i] & _cues(nearby))
                 pointer = dict(record_id=link["record_id"], expected_content_sha256=link["sha256"],
-                               offset=start, length=4)
+                               offset=start, length=len(phrase))
                 found[link["record_id"]] = (support, pointer)
 
 
@@ -168,7 +172,14 @@ def compare(snapshot, cases, queries, *, include_draft=None):
                 if key not in hits or hits[key][0] < rank:
                     hits[key] = (rank, dict(point, window=receipt["window"]))
     results, context = [], []
-    for hits, fragments in zip(matches, original_hits):
+    for query, hits, fragments in zip(queries, matches, original_hits, strict=True):
+        # Repeated four-character pieces can all be ambiguous even though a
+        # longer literal match exists. Never substitute a weaker paraphrase.
+        if query in fragments:
+            hits = {k: v for k, v in hits.items() if query in v[1]["quote"]}
+            fragments = {query: fragments[query]}
+            if len(fragments[query]) > 1:
+                hits = {}
         # Do not promote a weaker match when a correction or update hid the
         # only occurrence of a distinctive phrase. Return a location, not a verdict.
         unique = {term: next(iter(refs.values())) for term, refs in fragments.items() if len(refs) == 1}
