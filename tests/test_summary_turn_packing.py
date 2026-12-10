@@ -121,3 +121,31 @@ def test_partial_range_and_unreadable_next_turn_do_not_authorize_an_extension(tm
     set_owner("r10", "agt-peer", actor="test", db_path=gateway.db_path)
     with pytest.raises(SummaryError, match="extended_window_must_finish_reply"):
         trial.load_window(gateway, selector)
+
+
+@pytest.mark.parametrize("pattern,limit,occupied,expected,held", [
+    (TURN * 3, 15, set(), [list(range(10)), list(range(10, 15))], 0),
+    (TURN * 2, 9, set(), [list(range(5))], 5),
+    (TURN * 2, 10, {"r2"}, [list(range(5, 10))], 4),
+    ("ufafafafafa" + TURN, 16, set(), [list(range(11, 16))], 11),
+    (TURN + "uaf", 8, set(), [list(range(5))], 3),
+])
+def test_fresh_batches_do_not_summarize_half_a_folded_reply(tmp_path, pattern, limit, occupied, expected, held):
+    gateway = archive(tmp_path, pattern)
+    row = dict(room=ROOM, history=dict(pending=len(pattern) - len(occupied)))
+    with trial.room_snapshot(gateway) as view:
+        staged = backlog._select(view, [(row, None, occupied)], limit, ("history",), edition=trial.sparse.CONCISE)
+    assert [[x["position"] for x in m["links"].values()] for _, ms in staged for m in ms] == expected
+    assert [e["reason"] for e in row["exceptions"]] == ["linked_turn_original"] * held
+
+
+def test_private_break_and_legacy_preview_replay(tmp_path, monkeypatch):
+    gateway = archive(tmp_path, TURN * 3)
+    monkeypatch.setattr(batch, "private_reference", lambda view, r: r["position"] == 7)
+    def select(strict):
+        row = dict(room=ROOM, history=dict(pending=15))
+        with trial.room_snapshot(gateway) as view:
+            stages = backlog._select(view, [(row, None, set())], 15, ("history",), whole_turns=strict)
+        return [x["position"] for _, ms in stages for m in ms for x in m["links"].values()]
+    assert select(True) == [*range(5), *range(10, 15)]
+    assert select(False) == [i for i in range(15) if i != 7]

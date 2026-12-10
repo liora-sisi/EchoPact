@@ -110,22 +110,69 @@ def _count(view, past, cases):
     return rows, tasks, len(old.keys() - current.keys())
 
 
-def _split(view, key, tree, rows, revision, holds, *, edition=trial.EDITION):
+def _fold_bounds(tree):
+    """Inclusive positions of each exchange with visible process text, per source branch."""
+    bounds = {}
+    for bid, path in tree.paths.items():
+        start = 0
+        while start < len(path):
+            end = start + 1
+            while end < len(path) and path[end]["role"] == "assistant":
+                end += 1
+            if (path[start]["role"] == "user" and
+                    any(tree.identities[r["record_id"]][4] in trial.PROCESS_PHASES for r in path[start:end])):
+                # Keep a trailing aside local until the response has a confirmed ending.
+                complete = tree.identities[path[end - 1]["record_id"]][4] == "final_answer" and end > start + 1
+                for pos in range(start, end):
+                    bounds[bid, pos] = (start, end - 1) if complete else (-1, end - 1)
+            start = end
+    return bounds
+
+
+def _split(view, key, tree, rows, revision, holds, *, edition=trial.EDITION, bounds=None):
     """A bad original should not drop valid neighbours or join across the gap."""
+    bid = rows[0]["branch_id"]
+    def retry(part):
+        return _split(view, key, tree, part, revision, holds, edition=edition, bounds=bounds)
+
+    def hold(part, reason):
+        holds.extend(dict(branch=bid, position=r["position"], reason=reason) for r in part)
+
     try:
         plan, manifests = batch.segment(view, key, tree, rows, revision, edition=edition)
     except SummaryError as exc:
-        if len(rows) == 1:
-            holds.append(dict(branch=rows[0]["branch_id"], position=rows[0]["position"], reason=str(exc)))
+        # Isolate faults at exchange boundaries. Never salvage one half of a reply.
+        cuts = [i for i in range(1, len(rows)) if not bounds or
+                bounds.get((bid, rows[i - 1]["position"]), (None, None))[1] in (None, rows[i - 1]["position"])]
+        if not cuts:
+            hold(rows, str(exc) if len(rows) == 1 else "linked_turn_original")
             return
-        middle = len(rows) // 2
-        yield from _split(view, key, tree, rows[:middle], revision, holds, edition=edition)
-        yield from _split(view, key, tree, rows[middle:], revision, holds, edition=edition)
+        middle = min(cuts, key=lambda i: abs(i - len(rows) // 2))
+        yield from retry(rows[:middle])
+        yield from retry(rows[middle:])
     else:
+        if bounds:
+            # Check actual writer inputs, including breaks at private links,
+            # already-written records, branch forks and per-call size limits.
+            blocked = set()
+            for manifest in manifests:
+                sel = manifest["selector"]
+                lo, stop = sel["start"], sel["start"] + sel["count"]
+                for pos in range(lo, stop):
+                    first, last = bounds.get((bid, pos), (pos, pos))
+                    if first < lo or last >= stop:
+                        blocked.add(pos)
+            if blocked:
+                for excluded, part in groupby(rows, key=lambda r: r["position"] in blocked):
+                    if excluded:
+                        hold(part, "linked_turn_original")
+                    else:
+                        yield from retry(list(part))
+                return
         yield plan, manifests
 
 
-def _select(view, tasks, limit, groups, *, skip_short=False, edition=trial.EDITION):
+def _select(view, tasks, limit, groups, *, skip_short=False, edition=trial.EDITION, whole_turns=True):
     staged = []
     for group in groups:
         for row, fresh, occupied in tasks:
@@ -145,6 +192,7 @@ def _select(view, tasks, limit, groups, *, skip_short=False, edition=trial.EDITI
             if len(wanted) != row[group]["pending"]:
                 raise SummaryError("summary_inventory_mismatch")
             revision = tree.revision()
+            bounds = _fold_bounds(tree) if whole_turns and edition in sparse.EDITIONS else None
             holds = row.setdefault("exceptions", [])
             for _, path in branch._segments(tree, wanted):
                 pos = 0
@@ -156,7 +204,8 @@ def _select(view, tasks, limit, groups, *, skip_short=False, edition=trial.EDITI
                             holds.extend(dict(branch=r["branch_id"], position=r["position"],
                                               reason="private_reference") for r in span)
                             continue
-                        for plan, manifests in _split(view, key, tree, list(span), revision, holds, edition=edition):
+                        for plan, manifests in _split(view, key, tree, list(span), revision, holds,
+                                                      edition=edition, bounds=bounds):
                             # Never detach a short correction from a longer surrounding segment.
                             if skip_short and len(part) == len(path) and plan["chars"] <= sparse.PREVIEW_CHARS:
                                 holds.extend(dict(branch=plan["branch"], position=link["position"],
@@ -220,7 +269,7 @@ def inventory_plan(gateway, cabinet, *, edition=sparse.CONCISE, progress=None):
                 progress(len(rooms), len(inventory), dict(totals))
     if totals["originals"] != sum(c for c, _ in inventory.values()):
         raise SummaryError("summary_inventory_mismatch")
-    return dict(schema="echo-summary-archive-preview-v1", edition=edition, rooms=rooms, totals=dict(totals),
+    return dict(schema="echo-summary-archive-preview-v2", edition=edition, rooms=rooms, totals=dict(totals),
                 held=dict(holds), reserved_usd=str(reserved), authorized=False)
 
 
@@ -230,7 +279,8 @@ def preview_slice(gateway, cabinet, digest, *, start, budget, expected_batch=Non
             or not isinstance(budget, Decimal) or not budget.is_finite() or not 0 < budget <= 20):
         raise SummaryError("invalid_preview_slice")
     preview = trial._read(cabinet / f"archive-preview-{digest}.json")
-    if (trial.fingerprint(preview) != digest or preview["schema"] != "echo-summary-archive-preview-v1"
+    if (trial.fingerprint(preview) != digest or preview["schema"] not in (
+            "echo-summary-archive-preview-v1", "echo-summary-archive-preview-v2")
             or preview["edition"] not in sparse.EDITIONS or start >= len(preview["rooms"])):
         raise SummaryError("archive_preview_changed")
     cases = batch.windows(cabinet, gateway.agent_id)
@@ -253,7 +303,8 @@ def preview_slice(gateway, cabinet, digest, *, start, budget, expected_batch=Non
             pending = entry["total"] - len(occupied)
             row = dict(room=key, history=dict(pending=pending))
             plans = _select(view, [(row, None, occupied)], pending, ("history",),
-                            skip_short=True, edition=preview["edition"])
+                            skip_short=True, edition=preview["edition"],
+                            whole_turns=preview["schema"] == "echo-summary-archive-preview-v2")
             if batch.describe(gateway.agent_id, plans) != info:
                 raise SummaryError("archive_scope_changed")
             staged.extend(plans)
