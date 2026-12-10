@@ -244,7 +244,7 @@ class EverydayRecall:
     def _find(self, text, signals, index):
         gateway = self.gateway
         with ThreadPoolExecutor(max_workers=1) as pool:
-            future = pool.submit(gateway.recall, dict(query=text, detail="brief", limit=10))
+            future = pool.submit(gateway.recall, dict(query=text, detail="brief", limit=10), manual=False)
             vectors = None
             if self.search is not None:
                 try:

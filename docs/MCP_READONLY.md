@@ -3,6 +3,22 @@
 M6-01 exposes the existing identity-filtered SQLite recall as a local MCP
 server.  It is an adapter, not a second memory database.
 
+## Empty manual searches
+
+For an ordinary, unscoped 4–10 character Chinese topic with no matches,
+`detail="brief"` can return `phrase_hints` alongside an empty `memories` list.
+One read-only trigram lookup tries the original phrase minus its first or
+last character. The identity filter applies before the row cap. More than
+12 visible rows are too broad to suggest. At most three distinct previews
+fit within the existing result count and byte limits. No language model runs.
+
+Treat `matched_fragment` as a clue only. Call `expand_record` with the
+candidate's `expand` object, inspect the source, and check any missing
+qualifier separately. A matching fragment cannot prove the whole phrase.
+The full audit view retains only the original search. Natural chat turns
+do not use this extra pass. A compact retry identical to the initial
+query is skipped in the shared planner.
+
 ## Safety contract
 
 - STDIO only: the process does not listen on a network port.

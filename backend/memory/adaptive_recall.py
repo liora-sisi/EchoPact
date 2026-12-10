@@ -762,7 +762,7 @@ def _follow_up_passes(
         )
         compact = re.sub(r"[，,。！？!?；;：:]", " ", compact)
         compact = _normalize(compact)
-        if len(compact) >= 2:
+        if len(compact) >= 2 and compact != normalized:
             passes.append(("compact_retry", compact))
 
     return _unique_passes(passes)

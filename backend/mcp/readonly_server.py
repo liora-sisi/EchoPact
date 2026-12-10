@@ -28,6 +28,7 @@ from backend.mcp.recall_packets import (
     tool_result,
 )
 from backend.memory.adaptive_recall import adaptive_recall
+from backend.mcp.phrase_hints import add_phrase_hints
 from backend.memory.event_timeline import (
     CHENGDU_TIMEZONE_NAME,
     query_uses_relative_time,
@@ -105,6 +106,8 @@ SERVER_INSTRUCTIONS = (
     "or complete evidence. If an item has possible_corrections, expand those pointers "
     "as well before relying on the earlier wording. The list is not exhaustive. "
     "An optional reviewed_topic is a secondary search hint. "
+    "phrase_hints are partial matches after an empty search. Expand and verify them separately. "
+    "Never claim the full phrase matched or infer a missing detail. "
     "Use originals[].expand as expand_record arguments before drawing conclusions; "
     "the independently ranked memories remain available. Use expand_record with the selected record_id and "
     "expected_content_sha256 to read that exact original, following next_offset "
@@ -337,7 +340,7 @@ class ReadonlyGateway:
     def validate(self) -> None:
         self.coverage()
 
-    def recall(self, arguments: Mapping[str, Any]) -> Dict[str, Any]:
+    def recall(self, arguments: Mapping[str, Any], *, manual=True) -> Dict[str, Any]:
         allowed = {"query", "limit", "as_of", "include_projection", "detail"}
         unknown = sorted(set(arguments) - allowed)
         if unknown:
@@ -413,6 +416,8 @@ class ReadonlyGateway:
                                                    result.get("memories") or [])
             if pair and _fits_brief({**packet, "reviewed_topic": pair}):
                 packet["reviewed_topic"] = pair
+        if manual and as_of is None and not result.get("memories") and not result.get("event_recall"):
+            add_phrase_hints(packet, query, self.db_path, self.agent_id, limit)
         return packet
 
     def expand(self, arguments: Mapping[str, Any], *, with_links=False) -> Dict[str, Any]:

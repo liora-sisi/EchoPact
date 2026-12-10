@@ -92,6 +92,54 @@ def mcp_db(tmp_path):
     return db_path
 
 
+def test_empty_manual_brief_offers_separate_expandable_fragment(mcp_db):
+    from backend.mcp.recall_packets import _fits_brief
+
+    gateway = ReadonlyGateway(str(mcp_db), OWNER)
+    before = _sha256(mcp_db)
+    for query in ("紫长内容", "长内容牌"):
+        args = dict(query=query, detail="brief", limit=1, include_projection=False)
+        packet = gateway.recall(args)
+        assert not packet["memories"] and _fits_brief(packet)
+        assert packet["phrase_hints"]["primary_count"] == 0
+        hint, = packet["phrase_hints"]["candidates"]
+        assert hint["matched_fragment"] == "长内容"
+        assert hint["preview"] == gateway.expand(hint["expand"])["content"]
+        assert "phrase_hints" not in gateway.recall(args, manual=False)
+        assert "phrase_hints" not in ReadonlyGateway(str(mcp_db), OUTSIDER).recall(args)
+        assert "phrase_hints" not in gateway.recall(dict(args, as_of="2026-08-01T00:00:00Z"))
+        full = gateway.recall(dict(args, detail="full"))
+        assert "phrase_hints" not in full and not full["memories"]
+        assert [p["pass"] for p in full["adaptive_recall"]["passes"]] == ["initial"]
+    direct = gateway.recall(dict(query="灯塔暗号", detail="brief"))
+    assert direct["memories"] and "phrase_hints" not in direct
+    assert _sha256(mcp_db) == before
+
+
+@pytest.mark.parametrize("query", [
+    "没长内容", "他长内容", "长内容吗", "长内容不", "昨天灯塔暗号", "第六号房灯塔暗号",
+    "灯塔暗号原话", "最早灯塔暗号", "“灯塔暗号”", "灯塔暗", "紫灯塔暗号牌",
+])
+def test_phrase_hints_do_not_relax_constraints_or_drop_two_characters(mcp_db, query):
+    gateway = ReadonlyGateway(str(mcp_db), OWNER)
+    assert "phrase_hints" not in gateway.recall(dict(query=query, detail="brief"))
+
+
+def test_broad_fragment_suppressed_after_visibility_filter(mcp_db, tmp_path):
+    args = dict(query="紫长内容", detail="brief", include_projection=False)
+    owner = ReadonlyGateway(str(mcp_db), OWNER)
+    other = ReadonlyGateway(str(mcp_db), OUTSIDER)
+    package = tmp_path / "different-room.json"
+    rows = [_record(f"other-{i}", f"长内容片段 {i}", "2026-08-01T00:00:00Z") for i in range(13)]
+    for row in rows:
+        row["conversation_id"] = "different-room"
+    package.write_text(json.dumps(dict(schema_version="echo-pact-records-v1", records=rows)), "utf-8")
+    import_record_package(str(package), db_path=str(mcp_db), owner_agent_id=OUTSIDER, actor="test")
+    assert "phrase_hints" not in other.recall(args)
+    hint, = owner.recall(args)["phrase_hints"]["candidates"]
+    assert hint["expand"]["record_id"] == "mcp-002"
+
+
 def test_tool_contract_is_read_only_and_has_no_identity_argument():
     tools = tool_definitions()
     assert {tool["name"] for tool in tools} == {
