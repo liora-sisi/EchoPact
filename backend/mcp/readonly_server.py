@@ -11,11 +11,13 @@ import copy
 from datetime import datetime, timedelta, timezone
 import json
 import os
+import sqlite3
 import sys
 from dataclasses import dataclass
 from typing import Any, Dict, Mapping, Optional
 
 from backend.mcp.recall_packets import (
+    MAX_RECORD_JSON_BYTES,
     MAX_RECORD_ID_CHARS,
     _fits_brief,
     add_correction_pointers,
@@ -32,7 +34,7 @@ from backend.memory.event_timeline import (
 )
 from backend.memory.identity import IdentityError, can_read_record, visible_coverage
 from backend.memory.records_v1 import _connect_readonly
-from backend.memory import reviewed_topics
+from backend.memory import linked_reply, reviewed_topics
 from backend.memory.speech_query_rescue import SpeechQueryRescuePolicy
 
 
@@ -107,6 +109,9 @@ SERVER_INSTRUCTIONS = (
     "the independently ranked memories remain available. Use expand_record with the selected record_id and "
     "expected_content_sha256 to read that exact original, following next_offset "
     "only when needed. Never re-search to stand in for an exact expansion. "
+    "For split replies, same_turn lists visible parts in reading order. Open missing parts "
+    "only if relevant, once per ID. Check the original speaker, any later correction and whether "
+    "the passage actually answers the question. A sequence alone does not establish a cause. "
     "Use detail='full' for the existing audit view when omitted context, "
     "timeline, conflict or collection details matter. A brief with "
     "metadata_incomplete requires the full audit view before interpretation."
@@ -125,7 +130,10 @@ TOOLS = (
             "you do not remember or asking for a hint, call this read-only tool "
             "once if the archive could help, even when words such as image, "
             "drawing, photo, song, or gift appear, unless the user explicitly "
-            "asks to create or edit. Results include source, branch, verification, "
+            "asks to create or edit. A casual callback to a shared past event can also "
+            "qualify without an explicit search request when earlier details are needed. "
+            "Skip incidental mentions, opt-outs and questions already answered in context. "
+            "Results include source, branch, verification, "
             "cutoff, coverage, source_provenance for mixed ChatGPT/Codex "
             "evidence, optional Claim annotations, and a conservative "
             "multi-occurrence event_collection when the query explicitly asks "
@@ -189,8 +197,8 @@ TOOLS = (
         "name": "expand_record",
         "title": "Read an exact Echo Pact original record",
         "description": (
-            "Read one visible immutable original by record_id, without searching "
-            "or adding neighbours. Pass its brief content_sha256 as "
+            "Read one visible immutable original by record_id. Optional same_turn links "
+            "identify related parts without adding their text. Pass its brief content_sha256 as "
             "expected_content_sha256; a changed original fails closed. Follow "
             "next_offset for another bounded page only if needed. Offsets count "
             "Unicode code points, not bytes. Rechecks visibility on every call."
@@ -407,7 +415,7 @@ class ReadonlyGateway:
                 packet["reviewed_topic"] = pair
         return packet
 
-    def expand(self, arguments: Mapping[str, Any]) -> Dict[str, Any]:
+    def expand(self, arguments: Mapping[str, Any], *, with_links=False) -> Dict[str, Any]:
         if set(arguments) - {"record_id", "expected_content_sha256", "offset", "length", "include_event_time"}:
             raise ValueError("unknown expand_record arguments")
         include_event_time = arguments.get("include_event_time", False)
@@ -441,7 +449,18 @@ class ReadonlyGateway:
             record = dict(conn.execute("SELECT * FROM records_v1 WHERE id = ?", (row["id"],)).fetchone())
             if expected is not None and content_hash(record["content"]) != expected:
                 raise ValueError("record fingerprint changed; obtain a fresh preview")
-            return record_page(record, offset=offset, length=length, include_event_time=include_event_time)
+            page = record_page(record, offset=offset, length=length, include_event_time=include_event_time)
+            if with_links and expected:
+                try:
+                    links = linked_reply.related_parts(conn, self, dict(record_id=record_id,
+                                                                       expected_content_sha256=expected))
+                    if (links and all(0 < len(link["expand"]["record_id"]) <= MAX_RECORD_ID_CHARS
+                                      and json_bytes(link["expand"]["record_id"]) <= 512 for link in links)
+                            and json_bytes({**page, "same_turn": links}) <= MAX_RECORD_JSON_BYTES):
+                        page["same_turn"] = links
+                except (ValueError, KeyError, TypeError, IndexError, sqlite3.Error):
+                    pass  # Preserve the independently verified page when links are unavailable.
+            return page
         except IdentityError:
             # Disabled identity, hidden row and absent row reveal no existence.
             raise ValueError("record unavailable") from None
@@ -508,7 +527,7 @@ class StdioMcpServer:
                 if name == "recall_context":
                     result = _tool_result(self.gateway.recall(arguments))
                 elif name == "expand_record":
-                    result = _tool_result(self.gateway.expand(arguments))
+                    result = _tool_result(self.gateway.expand(arguments, with_links=True))
                 elif name == "memory_coverage":
                     if arguments:
                         raise ValueError("memory_coverage accepts no arguments")

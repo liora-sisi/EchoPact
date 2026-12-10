@@ -189,6 +189,22 @@ def test_official_export_conversion_is_deterministic(tmp_path):
     assert first_report == second_report
 
 
+def test_room_rename_preserves_original_records_and_branch_memberships(tmp_path):
+    before, after = tmp_path / "before.zip", tmp_path / "after.zip"
+    room = _conversation()
+    _write_export(before, [dict(room, title="临时门牌")])
+    _write_export(after, [dict(room, title="改名后的主线")])
+    original, _ = convert_chatgpt_official_export(str(before))
+    renamed, _ = convert_chatgpt_official_export(str(after))
+    # The archive itself changed, so its provenance must point at the new ZIP.
+    old_sha = original["source"]["archive_sha256"]
+    new_sha = renamed["source"]["archive_sha256"]
+    assert old_sha != new_sha and original["records"]
+    for a, b in zip(original["records"], renamed["records"], strict=True):
+        assert old_sha in a["source_ref"]
+        assert dict(a, source_ref=a["source_ref"].replace(old_sha, new_sha)) == b
+
+
 def test_official_export_rejects_manifest_size_mismatch(tmp_path):
     archive = tmp_path / "export.zip"
 

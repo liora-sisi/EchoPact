@@ -11,6 +11,7 @@ import copy
 from . import evidence_selector as selection
 from . import evidence_packet as codec
 from . import object_evidence_review as ordered
+from .reply_parts import MAX_MEMBERSHIPS
 from .identity import visible_record_rowids_query
 from .records_v1 import _connect_readonly
 from .semantic_evidence import WindowBridge
@@ -19,7 +20,6 @@ from .semantic_shadow import SemanticError, canonical_hash
 VERSION = "echo-semantic-ordered-evidence-shadow-v2"
 RADIUS = 2
 MAX_BRANCHES = 4
-MAX_MEMBERSHIPS = 64
 LIMITATIONS = ["bounded_adjacent_messages_only", "unseen_messages_may_change_interpretation",
               "source_order_is_not_event_time_or_truth"]
 

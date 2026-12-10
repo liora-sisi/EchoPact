@@ -5,6 +5,8 @@ import sqlite3
 import pytest
 
 from backend.memory import linked_reply as link
+from backend.mcp.readonly_server import StdioMcpServer
+from backend.mcp.recall_packets import json_bytes, MAX_RECORD_JSON_BYTES
 from backend.memory.identity import set_owner
 from scripts import summary_process_book as book
 from test_summary_window_trial import pilot, add_row
@@ -21,6 +23,43 @@ def exchange(g):
             put(g, 7, "思考了两秒", "reasoning_recap"),
             put(g, 8, "去买一个" + "很" * 450 + "漂亮的"),
             put(g, 9, "蓝色画框。", "final_answer")]
+
+
+def mcp_expand(g, point):
+    reply = StdioMcpServer(g).handle(dict(id=1, method="tools/call",
+                                          params=dict(name="expand_record", arguments=point)))
+    assert not reply["result"].get("isError")
+    return reply["result"]["structuredContent"]
+
+
+def test_mcp_expansion_links_visible_parts_without_changing_the_page(pilot):
+    g = pilot[0]
+    points = exchange(g)
+    put(g, 10, "下一轮", "final_answer", "user")
+    for p in (points[0], points[1], points[-1]):
+        request = dict(p, offset=1, length=2)
+        page = mcp_expand(g, request)
+        assert json_bytes(page) <= MAX_RECORD_JSON_BYTES
+        chain = page.pop("same_turn")
+        assert page == g.expand(request)
+        assert [x["expand"] for x in chain] == [points[i] for i in (0, 1, 3, 4)]
+        assert [x["part"] for x in chain] == ["user", "process_text", "process_text", "assistant"]
+        assert all(set(x) == {"expand", "part"} for x in chain)
+        assert mcp_expand(g, chain[-1]["expand"])["content"] == "蓝色画框。"
+    assert "same_turn" not in mcp_expand(g, {"record_id": "fiction-9"})
+    set_owner("fiction-6", "agt-peer", actor="test", db_path=g.db_path)
+    assert mcp_expand(g, points[-1]) == g.expand(points[-1])
+
+
+def test_mcp_does_not_clip_a_chain_or_shorten_the_original(pilot, monkeypatch):
+    g = pilot[0]
+    points = exchange(g)
+    with monkeypatch.context() as patch:
+        patch.setattr("backend.mcp.readonly_server.MAX_RECORD_JSON_BYTES", json_bytes(g.expand(points[-1])))
+        assert mcp_expand(g, points[-1]) == g.expand(points[-1])
+    for n in range(10, 18):
+        put(g, n, "继续")
+    assert mcp_expand(g, points[1]) == g.expand(points[1])
 
 
 def test_join_from_user_fold_and_final_ignores_equal_timestamps_and_neighbor_turns(pilot):
@@ -58,6 +97,7 @@ def test_does_not_bridge_missing_or_unsafe_parts(pilot, fault):
             db.execute("INSERT INTO records_v1_branch_memberships SELECT record_rowid,'duplicate',"
                        "min(position,7) FROM records_v1_branch_memberships WHERE position>=5")
     assert link.read_turn(g, point) is None
+    assert mcp_expand(g, point) == g.expand(point)
 
 
 def test_fork_requires_explicit_choice_only_when_replies_diverge(pilot):

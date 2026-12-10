@@ -1,6 +1,9 @@
 ## Echo Pact —— 原始档案与只读外置记忆
 
-2026-12-10，本机开发版可[在聊天中试用日常召回](docs/EXTERNAL_BRAIN_CONTINUITY_REVIEW.md#日常召回的本机入口)。
+2026-12-10，云端只读插件已支持[同轮原话关联展开](docs/MCP_READONLY.md)。
+打开有校验值的原话时，可以按顺序找回同轮可见的折叠文字与正文。普通搜索仍保留原短清单。
+
+本机开发版可[在聊天中试用日常召回](docs/EXTERNAL_BRAIN_CONTINUITY_REVIEW.md#日常召回的本机入口)。
 一轮对话可由已核对的摘要标题、原文检索和本地向量共同找出处。主动提示只递原话，
 明确查找时保留原来整份短清单。宿主可为补充原话[单独启用证据复核](docs/EXTERNAL_BRAIN_CONTINUITY_REVIEW.md#补充原话的复核)。
 默认不开计费模型。尚未接管正式 MCP、归家或 Telegram。

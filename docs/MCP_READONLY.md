@@ -183,6 +183,18 @@ Use `expand_record` to obtain one selected **original**, without running another
 search. Inputs are `record_id`, optional `expected_content_sha256`, `offset`
 (default 0) and `length` (default 2,000; maximum 4,000 code points).
 
+For a fingerprint-checked MCP expansion, optional `same_turn` lists the
+question, visible process text and reply body in source order. Each item
+has a `part` and an `expand` argument object. Read missing parts only as
+needed, skipping IDs already opened. A process remark may be provisional.
+The list contains no additional message bodies and does not shorten the
+selected page. It is omitted for ambiguous continuations, inaccessible or
+unsafe parts, more than four memberships, more than twelve records in a
+turn, individual records over 32,000 characters, or insufficient page space.
+Absence of links says nothing about whether the original reply had more parts.
+The direct Python gateway keeps its original default unless called with
+`with_links=True`.
+
 For a question about when something happened, `expand_record` also accepts
 `include_event_time: true`. Its optional `event_time` describes the whole
 original. A resolved date or instant includes `source_span`, a Unicode
