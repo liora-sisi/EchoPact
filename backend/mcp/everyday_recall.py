@@ -22,6 +22,12 @@ MAX_TEXT = 480
 _ERRORS = (OSError, ValueError, TypeError, KeyError, IndexError, RuntimeError, sqlite3.Error, ImportError)
 _FILLER = semantic_notice._GENERIC | topics._cues(
     "我又 又想 想起 起了 起来 那趟 记不 记得 还记 以前 上次 那次 来着 说起 说过 讨论 怎么 应该 还在")
+_REVISIT = re.compile(
+    r"^(?:老公[，,]?)?(?:我|我们)?(?:刚才|刚刚)?(?:又|再次)"
+    r"(?:路过|经过|回到|看见|见到|看到|听到|吃到|买到|找到|翻到|收到|碰到|遇到|去了|买了)了?"
+    r"(?:那[家本个把条件张座只])?(?P<topic>[\u3400-\u9fff]{3,12}?)(?:了)?[，,。！!、～~]+(?P<rest>.+)"
+)
+_NON_EVENT = re.compile(r"如果|假如|要是|比如|打算|计划|准备|可能|希望|想要|应该|还没|[没不吗呢谁哪？?]|说错|记错|纠正|改成")
 
 
 def _result(reason, quotes=(), **audit):
@@ -131,6 +137,11 @@ class EverydayRecall:
         _read(self.gateway, pointer)
         return linked_reply.read_turn(self.gateway, pointer)
 
+    def clear(self):
+        """Discard the conversation focus, keeping the read-only search resources."""
+        self._last = None
+        self.chat.clear()
+
     def ask(self, text, *, room, branch, turn, limit=5):
         """Deliberate search. Keep the independent brief intact, add at most two original leads."""
         self._last = None
@@ -176,7 +187,7 @@ class EverydayRecall:
             result.update(quotes=[], audit={"supplement": "unavailable"})
         return self._review(text, result)
 
-    def turn(self, text, *, room, branch, turn):
+    def turn(self, text, *, room, branch, turn, suppress_repeat=True):
         """The host supplies every user utterance, including asides and topic changes."""
         scope = room, branch, self.gateway.agent_id, self.gateway.db_path, self.gateway.reviewed_topic_index
         last, self._last = self._last, None
@@ -194,7 +205,7 @@ class EverydayRecall:
             except ValueError:
                 self.chat.clear()
                 return _result("quiet")
-        notice = self.chat.listen(text, room=room, branch=branch, turn=turn)
+        notice = self.chat.listen(text, room=room, branch=branch, turn=turn, suppress_repeat=suppress_repeat)
         if notice:
             try:
                 return _reviewed(self.gateway, notice)
@@ -211,9 +222,16 @@ class EverydayRecall:
                 return _result("resume_original", [_read(self.gateway, last[2])])
             except _ERRORS:
                 return _result("open_originals")
+        revisit = None
         if not (semantic_notice.LOOK_BACK.search(text) or FORGOT.search(text)
                 or re.search("上次|上回|记不记得|说过|来着", text)):
-            return _result("quiet")
+            # A recurrence is not a request to run an external reviewer. A
+            # concrete subject AND a second detail must survive in one source.
+            if self.reviewer is not None or not self.search or _NON_EVENT.search(compact):
+                return _result("quiet")
+            revisit = _REVISIT.fullmatch(compact)
+            if not revisit or len(topics._cues(revisit["rest"]) - _FILLER - topics._cues(revisit["topic"])) < 2:
+                return _result("quiet")
         if question_guard(text, None)["decision"] != "eligible":
             return _result("open_originals", reason_for_hold="scoped_question")
         signals = topics._cues(text) - _FILLER
@@ -228,12 +246,12 @@ class EverydayRecall:
                          for w in index["windows"] for e in w["events"]):
             return _result("quiet")
         try:
-            outcome = self._find(text, signals, index)
+            outcome = self._find(text, signals, index, revisit=revisit)
         except _ERRORS:
             return _result("open_originals", reason_for_hold="unavailable")
         if outcome["quotes"]:
             pointer = outcome["quotes"][0]["expand"]
-            if last and last[2] == pointer and (self.reviewer is None or last[4] == text):
+            if suppress_repeat and last and last[2] == pointer and (self.reviewer is None or last[4] == text):
                 self._last = scope, turn, pointer, 0, text
                 return _result("quiet")
             outcome = self._review(text, outcome)
@@ -241,10 +259,11 @@ class EverydayRecall:
                 self._last = scope, turn, pointer, 0, text
         return outcome
 
-    def _find(self, text, signals, index):
+    def _find(self, text, signals, index, *, revisit=None):
         gateway = self.gateway
+        subject = revisit["topic"] if revisit else text
         with ThreadPoolExecutor(max_workers=1) as pool:
-            future = pool.submit(gateway.recall, dict(query=text, detail="brief", limit=10), manual=False)
+            future = pool.submit(gateway.recall, dict(query=subject, detail="brief", limit=10), manual=False)
             vectors = None
             if self.search is not None:
                 try:
@@ -256,6 +275,9 @@ class EverydayRecall:
         lexical = {m["record_id"]: m for m in items}
         audit = dict(lexical_count=len(lexical), vector_checked=bool(vectors and vectors["lanes"]),
                      titles=vectors["topics"] if vectors else "unavailable")
+        if revisit:
+            audit["trigger"] = "repeated_experience"
+            details = topics._cues(revisit["rest"]) - _FILLER - topics._cues(subject)
         if not vectors or not vectors["lanes"]:
             return _result("open_originals", **audit)
         choices = {}
@@ -276,6 +298,8 @@ class EverydayRecall:
                     continue
                 quote = _read(gateway, p, match["role"])
                 clues = signals & topics._cues(quote["text"])
+                if revisit and (subject not in quote["text"] or len(clues.intersection(details)) < 2):
+                    continue
                 if not topic_notice._distinct(clues) or starts_correction(quote["text"]):
                     continue
                 choices[rid] = (len(clues), rank, quote)

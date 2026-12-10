@@ -1,0 +1,66 @@
+"""Opt-in, offline integration rehearsal with a trusted local 归家 context module.
+
+Set ECHO_HOME_CONTEXT_MODULE and run pytest tests/active_home_lab.py explicitly.
+Uses synthetic records only, never the handset service or a provider.
+"""
+import json
+import os
+import subprocess
+from pathlib import Path
+
+from test_active_dialogue import pair, pilot, MENTION
+from backend.mcp.everyday_recall import EverydayRecall
+from scripts.everyday_recall import host_lines
+
+
+def test_synthetic_home_request_and_failed_delivery(pair):
+    module = Path(os.environ["ECHO_HOME_CONTEXT_MODULE"]).resolve(strict=True)
+    program = """
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+const {chatView,requestFor,MAX_BYTES,ROOM_MODELS}=await import(process.argv[1]);
+const {q,offer}=JSON.parse(readFileSync(0,'utf8'));
+const bundle=offer.quotes.map(({role,text,recorded_at},n)=>({ref:n+1,role,quote:text,recorded_at,verified:false}));
+assert.equal(bundle.length,3);
+for(const model of ROOM_MODELS){
+ const settings={model,instructions:'Synthetic lab',query:q,transcript:[],context:{limit:2,profile:''},recent:true};
+ const view=chatView(settings);
+ const request=requestFor(view);
+ const messages=request.input??request.messages;
+ const user=messages.at(-1);
+ assert.equal(user.role,'user');
+ const orig=JSON.parse(user.content);
+ const attach=(r,max)=>{
+   const out=structuredClone(r);
+   (out.input??out.messages).at(-1).content=JSON.stringify({...orig,echo_evidence:bundle});
+   return Buffer.byteLength(JSON.stringify(out))<=max?out:r;
+ };
+ const result=attach(request,MAX_BYTES);
+ const msg=JSON.parse((result.input??result.messages).at(-1).content);
+ assert.equal(msg.question,q);
+ assert.deepEqual(msg.evidence,orig.evidence);
+ assert.deepEqual(msg.echo_evidence,bundle);
+ assert(!JSON.stringify(result).includes(offer.receipt));
+ assert(!JSON.stringify(result).includes('record_id'));
+ assert(!JSON.stringify(result).includes('expected_content_sha256'));
+ assert(!(result.instructions??result.messages[0].content).includes(bundle[0].quote));
+ assert.equal(attach(request,Buffer.byteLength(JSON.stringify(request))),request);
+}
+console.log(ROOM_MODELS.length);
+"""
+    pending=[]
+    def lines():
+        for n in range(1,4):
+            yield json.dumps(dict(text=MENTION,room="demo",branch="a",turn=n))
+            if pending:
+                yield json.dumps(pending.pop())
+    pipe=host_lines(EverydayRecall(pair[0]),lines())
+    for ok in (False, True):
+        offer=next(pipe)
+        run=subprocess.run(["node","--permission","--allow-fs-read="+str(module),"--input-type=module","-e",program,module.as_uri()],
+                           input=json.dumps(dict(offer=offer,q=MENTION)),capture_output=True,text=True,timeout=12)
+        assert run.returncode==0,run.stderr[:450]
+        assert run.stdout.strip()=="3"
+        pending.append(dict(receipt=offer["receipt"],delivered=ok))
+        assert next(pipe)=={"accepted":True}
+    assert next(pipe)["audit"]["reason_for_hold"]=="already_delivered"

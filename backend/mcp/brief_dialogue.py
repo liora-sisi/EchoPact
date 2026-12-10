@@ -215,7 +215,7 @@ class BriefDialogue:
             return None
         return scope, prior
 
-    def listen(self, text, *, room, branch, turn):
+    def listen(self, text, *, room, branch, turn, suppress_repeat=True):
         """Optional conversational turn. Return pointers only. Use ask for deliberate searches."""
         state = self._begin(text, room, branch, turn)
         if not state or not self._gateway.reviewed_topic_index or len(text) > MAX_CHARS:
@@ -265,7 +265,7 @@ class BriefDialogue:
             if not _fits_brief(hint):
                 return None
             self._previous = _Focus(scope, turn, anchor, noticed=True, semantic=paired is not None)
-            if (prior and (not prior.semantic or paired is not None)
+            if (suppress_repeat and prior and (not prior.semantic or paired is not None)
                     and (prior.anchor.window, prior.anchor.event) == (anchor.window, anchor.event)):
                 return None
             return hint
