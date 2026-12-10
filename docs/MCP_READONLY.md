@@ -53,6 +53,29 @@ identical text and checks for an immediately following visible self-correction.
 A later change without the topic can still be missed. No model is called.
 Full, date-scoped and unsolicited queries keep their previous behavior.
 
+### Optional cross-room similarities
+
+With a matching private index, a manual story question can also return
+`story_neighbors.pairs`. Even one room with a literal match can seed this
+search. Each pair links an anchor and a different room's candidate. Read
+both originals and any linked correction. A pair is a lead only. Never
+infer an alias, shared identity, causal connection or chronology from it.
+At most two pairs use space left over after the original hits and trail.
+
+For a frozen database and a completed 512-dimensional incremental index,
+call `scripts.story_vectors.build(db_path, agent, index_path, directory)`
+in a private build environment. Install just the returned `story-<sha256>.bin`
+in the private release's `deploy/` directory with restricted read permissions.
+Treat it as sensitive even though it contains passage positions and sign bits
+instead of plaintext. Keep it out of source control. Rebuild after import.
+
+The reader verifies the file and visible inventory, compares up to three
+original passages by Hamming distance, then checks bounded candidates for
+shared wording, permissions, source, room and provenance. It needs no live
+encoder or API. No literal seed means no similarity search. Missing, stale
+or damaged files leave ordinary recall available. This approximate search
+can miss paraphrases and can surface unrelated passages.
+
 ## Empty manual searches
 
 For an ordinary, unscoped 4–10 character Chinese topic with no matches,

@@ -146,6 +146,7 @@ TOOLS = (
             "for an initial bounded list, then expand_record for exact original "
             "text. For a cross-room history, try '追一件事：' followed by a specific "
             "literal topic in brief mode. story_trail lists candidate mentions only. "
+            "story_neighbors offers unverified similarities. Expand both sides before use. "
             "Open the cited originals before linking events or inferring changes. "
             "detail='full' retains the existing audit response."
         ),

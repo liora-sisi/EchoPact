@@ -7,6 +7,8 @@ import sqlite3
 
 from backend.memory.event_timeline import classify_mention_types
 from backend.memory.identity import can_read_record, visible_record_rowids_query
+from . import story_neighbors
+from backend.memory.reviewed_topics import SCOPED_QUERY
 from backend.memory.quote_window import starts_correction
 from backend.memory.records_v1 import _connect_readonly, _content_phase
 from .recall_packets import MAX_RECORD_ID_CHARS, _fits_brief, content_hash, has_locator, json_bytes
@@ -160,6 +162,75 @@ def _correction(conn, agent, item):
         return dict(record_id=rid, expected_content_sha256=row["content_sha256"])
 
 
+def _related(packet, conn, db_path, agent, topic, source, group, rows, limit):
+    """Keep similarity outside the literal timeline, including when only one room matched."""
+    if len(topic) < 3 or SCOPED_QUERY.search(topic) or not group:
+        return
+    path = story_neighbors.configured()
+    if not path:
+        return
+    indexed = {r["record_id"]: r for r in rows}
+    anchors = {}
+    for _, room, item in group:
+        row = indexed[item["expand"]["record_id"]]
+        if item["phase"] not in (None, "final_answer") or len(item["preview"]) < 10:
+            continue
+        offset = item["preview"].casefold().find(topic.casefold())
+        if offset < 0:
+            continue
+        start = item["expand"]["offset"] + offset
+        anchors[row["id"]] = (start, start + len(topic), room, item)
+    if not anchors:
+        return
+    keys = list(anchors)
+    seeds = {k: anchors[k] for k in (keys[0], keys[len(keys)//2], keys[-1])}
+    neighbors = story_neighbors.nearest(path, db_path, agent, seeds)
+    occupied = {r["conversation_id"] for r in rows if r["source_kind"] == source}
+    seen = {r["content_sha256"] for r in rows}
+    excluded = {m["record_id"] for m in packet["memories"]}
+    hints = dict(status="similarity_only", same_person_confirmed=False, same_event_confirmed=False,
+                 source_kind=source, pairs=[], notice="Separate rooms. Check both originals and corrections. "
+                 "Similarity cannot establish an alias, identity, chronology or event.")
+    for _, key, start, end, anchor in neighbors:
+        if not can_read_record(conn, agent, key):
+            continue
+        r = conn.execute("SELECT * FROM records_v1 WHERE id=?", (key,)).fetchone()
+        if (not r or r["source_kind"] != source or r["conversation_id"] in occupied
+                or r["record_id"] in excluded or r["content_sha256"] in seen
+                or not has_locator(dict(r)) or r["conflict_group_id"] or r["role"] not in ("user", "assistant")
+                or _content_phase(source, r["source_ref"]) not in (None, "final_answer")
+                or not 0 < len(r["record_id"]) <= MAX_RECORD_ID_CHARS or json_bytes(r["record_id"]) > 512):
+            continue
+        text = r["content"]
+        if (not 0 <= start < end <= len(text) or topic.casefold() in text.casefold()
+                or content_hash(text) != r["content_sha256"]
+                or not conn.execute("SELECT 1 FROM records_v1_branch_memberships WHERE record_rowid=? AND branch_id=?",
+                                    (key, r["branch_id"])).fetchone()):
+            continue
+        seed = anchors[anchor][3]
+        preview = text[start:min(end, start + 96)]
+        if not story_neighbors.shared_detail(seed["preview"], preview, topic):
+            continue
+        hit = dict(mentioned_at=r["created_at"], role=r["role"], preview=preview,
+                   expand=dict(record_id=r["record_id"], expected_content_sha256=r["content_sha256"],
+                               offset=start, length=len(preview)))
+        pair = dict(anchor=dict(seed), candidate=hit)
+        for side in pair.values():
+            correction = _correction(conn, agent, side)
+            if correction:
+                side["possible_correction"] = correction
+        hints["pairs"].append(pair)
+        if not _fits_brief({**packet, "story_neighbors": hints}):
+            hints["pairs"].pop()
+            break
+        seen.add(r["content_sha256"])
+        occupied.add(r["conversation_id"])
+        if len(hints["pairs"]) >= min(2, limit - 1):
+            break
+    if hints["pairs"]:
+        packet["story_neighbors"] = hints
+
+
 def add_story_trail(packet, query, db_path, agent_id, limit, *, whole_group=False):
     if (limit < 2 or packet.get("metadata_incomplete")
             or packet.get("temporal_scope", {}).get("status") != "not_requested"
@@ -185,9 +256,9 @@ def add_story_trail(packet, query, db_path, agent_id, limit, *, whole_group=Fals
                 if _fits_brief({**packet, "story_trail": hint}):
                     packet["story_trail"] = hint
                 return
-            groups = list(_candidates(conn, rows, topic))
+            groups = sorted(_candidates(conn, rows, topic), key=lambda pair: -len({x[1] for x in pair[1]}))
             # One source only. Do not count cross-source mirrors as corroboration.
-            for source, group in sorted(groups, key=lambda pair: -len({x[1] for x in pair[1]})):
+            for source, group in groups:
                 mentions = _pick(group, min(limit, 5), origin=origin)
                 if not mentions:
                     continue
@@ -206,6 +277,10 @@ def add_story_trail(packet, query, db_path, agent_id, limit, *, whole_group=Fals
                                     "Leave uncertain links unresolved for human review.")
                 if _fits_brief({**packet, "story_trail": trail}):
                     packet["story_trail"] = trail
+                    if not whole_group:
+                        _related(packet, conn, db_path, agent_id, topic, source, group, rows, limit)
                 return
-    except (sqlite3.Error, ValueError, OSError, RuntimeError):
+            if not whole_group and len(groups) == 1:
+                _related(packet, conn, db_path, agent_id, topic, *groups[0], rows, limit)
+    except (sqlite3.Error, ValueError, OSError, RuntimeError, KeyError, TypeError, OverflowError):
         return  # Optional evidence must never take down ordinary recall.
