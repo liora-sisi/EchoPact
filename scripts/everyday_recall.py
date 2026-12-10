@@ -60,11 +60,12 @@ def main(argv=None):
     parser.add_argument("--ask", action="store_true", help="Deliberate lookup, preserving the original shortlist.")
     parser.add_argument("--show-originals", action="store_true", help="Print private excerpts and pointers locally.")
     parser.add_argument("--host", action="store_true", help="Local JSONL delivery with explicit receipts.")
+    parser.add_argument("--story-turns", action="store_true", help="Try small cross-room groups during local dialogue.")
     args = parser.parse_args(argv)
     if args.host and (args.ask or not args.show_originals):
         parser.error("--host requires --show-originals and cannot be combined with --ask")
     gateway = ReadonlyGateway.from_environment()
-    chat = EverydayRecall.local(gateway, args.index, LocalEncoder(args.model_directory))
+    chat = EverydayRecall.local(gateway, args.index, LocalEncoder(args.model_directory), story_turns=args.story_turns)
     stream = host_lines(chat, sys.stdin) if args.host else read_lines(
         chat, sys.stdin, originals=args.show_originals, ask=args.ask)
     for result in stream:

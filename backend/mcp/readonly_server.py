@@ -29,6 +29,7 @@ from backend.mcp.recall_packets import (
 )
 from backend.memory.adaptive_recall import adaptive_recall
 from backend.mcp.phrase_hints import add_phrase_hints
+from backend.mcp.story_trail import add_story_trail
 from backend.memory.event_timeline import (
     CHENGDU_TIMEZONE_NAME,
     query_uses_relative_time,
@@ -143,7 +144,10 @@ TOOLS = (
             "for several related events, or named_collection when it asks for "
             "the count and names of a category of things. Prefer detail='brief' "
             "for an initial bounded list, then expand_record for exact original "
-            "text. detail='full' retains the existing audit response."
+            "text. For a cross-room history, try '追一件事：' followed by a specific "
+            "literal topic in brief mode. story_trail lists candidate mentions only. "
+            "Open the cited originals before linking events or inferring changes. "
+            "detail='full' retains the existing audit response."
         ),
         "inputSchema": {
             "type": "object",
@@ -418,6 +422,8 @@ class ReadonlyGateway:
                 packet["reviewed_topic"] = pair
         if manual and as_of is None and not result.get("memories") and not result.get("event_recall"):
             add_phrase_hints(packet, query, self.db_path, self.agent_id, limit)
+        if manual and as_of is None:
+            add_story_trail(packet, query, self.db_path, self.agent_id, limit)
         return packet
 
     def expand(self, arguments: Mapping[str, Any], *, with_links=False) -> Dict[str, Any]:

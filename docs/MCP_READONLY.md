@@ -3,6 +3,30 @@
 M6-01 exposes the existing identity-filtered SQLite recall as a local MCP
 server.  It is an adapter, not a second memory database.
 
+## Cross-room story trails
+
+For a specific subject, try `{"query":"海风画册后来怎么样了？","detail":"brief"}`
+or `{"query":"追一件事：海风画册","detail":"brief"}`. The optional `story_trail`
+adds 2–5 candidate mentions spanning multiple rooms within a single source.
+Its cap is also bounded by `limit`. Existing hits, order and correction links
+keep their original budget. A trail that cannot fit is omitted as a unit.
+
+Read each mention's `expand` and any `possible_correction` via `expand_record`.
+Use the full record and its same-turn links for context. Room numbers are
+temporary labels for this answer. `mentioned_at` dates a message. Ties do
+not establish sequence. Shared wording alone cannot establish a single event,
+a cause, an absolute first occurrence or the current state. A status of
+`needs_narrower_topic` asks for a more specific name before linking anything.
+
+Recognized Chinese history questions use literal trigram search under the
+caller's existing visibility scope. Two-character topics can only reuse
+regular hits. The reader samples at most 32 matching messages across time,
+favoring early evidence for origin questions. It skips rooms with conflicting
+or incompatible sampled branches, preserves speaker and phase, collapses
+identical text and checks for an immediately following visible self-correction.
+A later change without the topic can still be missed. No model is called.
+Full, date-scoped and unsolicited queries keep their previous behavior.
+
 ## Empty manual searches
 
 For an ordinary, unscoped 4–10 character Chinese topic with no matches,

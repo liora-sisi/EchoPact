@@ -9,11 +9,25 @@ import subprocess
 from pathlib import Path
 
 from test_active_dialogue import pair, pilot, MENTION
+from test_story_trail import line, setup_archive
 from backend.mcp.everyday_recall import EverydayRecall
 from scripts.everyday_recall import host_lines
 
 
 def test_synthetic_home_request_and_failed_delivery(pair):
+    _exercise(EverydayRecall(pair[0]), MENTION)
+
+
+def test_cross_room_story_delivery(tmp_path):
+    gateway = setup_archive(tmp_path, [
+        line("A", 1, "周五去取海风画册。"),
+        line("B", 2, "因为书店盘点，海风画册改到周六取。"),
+        line("C", 3, "海风画册已经拿回来了。"),
+    ])
+    _exercise(EverydayRecall(gateway, story_turns=True), "海风画册后来怎么样了？")
+
+
+def _exercise(reader, question):
     module = Path(os.environ["ECHO_HOME_CONTEXT_MODULE"]).resolve(strict=True)
     program = """
 import assert from 'node:assert/strict';
@@ -32,7 +46,8 @@ for(const model of ROOM_MODELS){
  const orig=JSON.parse(user.content);
  const attach=(r,max)=>{
    const out=structuredClone(r);
-   (out.input??out.messages).at(-1).content=JSON.stringify({...orig,echo_evidence:bundle});
+   (out.input??out.messages).at(-1).content=JSON.stringify({...orig,echo_evidence:bundle,
+     echo_use:offer.use,same_event_confirmed:offer.audit.same_event_confirmed});
    return Buffer.byteLength(JSON.stringify(out))<=max?out:r;
  };
  const result=attach(request,MAX_BYTES);
@@ -40,6 +55,8 @@ for(const model of ROOM_MODELS){
  assert.equal(msg.question,q);
  assert.deepEqual(msg.evidence,orig.evidence);
  assert.deepEqual(msg.echo_evidence,bundle);
+ assert.equal(msg.echo_use,'prior_words_only');
+ if(offer.reason==='story_mentions') assert.equal(msg.same_event_confirmed,false);
  assert(!JSON.stringify(result).includes(offer.receipt));
  assert(!JSON.stringify(result).includes('record_id'));
  assert(!JSON.stringify(result).includes('expected_content_sha256'));
@@ -51,14 +68,14 @@ console.log(ROOM_MODELS.length);
     pending=[]
     def lines():
         for n in range(1,4):
-            yield json.dumps(dict(text=MENTION,room="demo",branch="a",turn=n))
+            yield json.dumps(dict(text=question,room="demo",branch="a",turn=n))
             if pending:
                 yield json.dumps(pending.pop())
-    pipe=host_lines(EverydayRecall(pair[0]),lines())
+    pipe=host_lines(reader,lines())
     for ok in (False, True):
         offer=next(pipe)
         run=subprocess.run(["node","--permission","--allow-fs-read="+str(module),"--input-type=module","-e",program,module.as_uri()],
-                           input=json.dumps(dict(offer=offer,q=MENTION)),capture_output=True,text=True,timeout=12)
+                           input=json.dumps(dict(offer=offer,q=question)),capture_output=True,text=True,timeout=12)
         assert run.returncode==0,run.stderr[:450]
         assert run.stdout.strip()=="3"
         pending.append(dict(receipt=offer["receipt"],delivered=ok))

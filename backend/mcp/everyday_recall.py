@@ -15,6 +15,7 @@ from backend.memory.query_caretaker import validate_question
 from backend.memory.recent_handoff import NO_LOOKUP, FORGOT
 from backend.memory.semantic_passages import PassageSearch
 from . import brief_dialogue as dialogue, semantic_notice, topic_notice
+from .story_trail import add_story_trail, story_topic
 
 
 MAX_QUOTES = 3
@@ -62,7 +63,8 @@ def _reviewed(gateway, hint):
 class EverydayRecall:
     """One conversation. Local only unless the host explicitly supplies a reviewer."""
 
-    def __init__(self, gateway, *, search=None, semantic=None, reviewer=None):
+    def __init__(self, gateway, *, search=None, semantic=None, reviewer=None, story_turns=False):
+        self.story_turns = story_turns
         self.gateway = gateway
         self.chat = dialogue.BriefDialogue(gateway, semantic=semantic)
         self.search = search
@@ -70,7 +72,7 @@ class EverydayRecall:
         self._last = None
 
     @classmethod
-    def local(cls, gateway, index, encoder, *, reviewer=None):
+    def local(cls, gateway, index, encoder, *, reviewer=None, story_turns=False):
         search = PassageSearch(gateway.db_path, gateway.agent_id, index, encoder)
         semantic = None
         if gateway.reviewed_topic_index:
@@ -78,7 +80,34 @@ class EverydayRecall:
                 semantic = semantic_notice.ReviewedExchanges(gateway, encoder, complete_index=index)
             except _ERRORS:
                 pass  # A stale optional shelf cannot disable original searches.
-        return cls(gateway, search=search, semantic=semantic, reviewer=reviewer)
+        return cls(gateway, search=search, semantic=semantic, reviewer=reviewer, story_turns=story_turns)
+
+    def _story_turn(self, text):
+        """Local opt-in. Keep the whole set or let the speaker open the originals."""
+        held = _result("open_originals", reason_for_hold="story_needs_review")
+        if self.reviewer is not None or question_guard(text, None)["decision"] != "eligible":
+            return held
+        packet = self.gateway.recall(dict(query=text, detail="brief", limit=MAX_QUOTES), manual=False)
+        if packet.get("reviewed_topic") or any(m.get("possible_corrections") for m in packet["memories"]):
+            return held
+        add_story_trail(packet, text, self.gateway.db_path, self.gateway.agent_id, MAX_QUOTES, whole_group=True)
+        items = packet.get("story_trail", {}).get("mentions", [])
+        if not items or any(m.get("possible_correction") for m in items):
+            return held
+        path = self.gateway.reviewed_topic_index
+        index = topics.load_index(path, self.gateway.agent_id, strict_corrections=True) if path else None
+        if path and (not index or not topic_notice.qualifies(index, [m["expand"] for m in items])):
+            return held
+        quotes = []
+        for item in items:
+            pointer = item["expand"]
+            quote = _read(self.gateway, pointer, item["role"])
+            if (quote["excerpt"] or SECRET_MARKER.search(quote["text"])
+                    or self.gateway.expand(pointer, with_links=True).get("same_turn")):
+                return held
+            check_visible(quote["text"])
+            quotes.append(quote)
+        return _result("story_mentions", quotes, same_event_confirmed=False, exhaustive=False)
 
     def _review(self, text, result):
         """Filter only new leads. No model prose, IDs or offsets are trusted."""
@@ -216,6 +245,11 @@ class EverydayRecall:
             if last and last[3] < dialogue.MAX_ASIDES:
                 self._last = scope, turn, last[2], last[3] + 1, last[4]
             return _result("quiet")
+        if self.story_turns and story_topic(text):
+            try:
+                return self._story_turn(text)
+            except _ERRORS:
+                return _result("open_originals", reason_for_hold="story_unavailable")
         follow = dialogue._BACK.fullmatch(dialogue._PAUSES.sub("", dialogue._followup_text(text)))
         if last and follow and not follow["later"]:
             try:

@@ -37,7 +37,7 @@ python -m scripts.recent_handoff_demo
 | [追查一次漏搜](docs/RECALL_DEBUG_CLI.md) | 本机可以看候选和筛选过程。选装的 [Telegram Bot](docs/TELEGRAM_READONLY_BOT.md) 有独立的查询和错题记录入口。 |
 | [换个说法找](docs/SEMANTIC_RECALL_SHADOW.md) | 本机可用原文向量补找，也能用[已核对的摘要标题](docs/SUMMARY_FIRST_INTEGRATION_PLAN.md)指向原话。摘要覆盖不全时仍可查原文。 |
 | [聊天里自然想起](docs/EXTERNAL_BRAIN_CONTINUITY_REVIEW.md#主动浮现与递交确认) | 已做本机连续对话回放和归家离线演练。确认送达后才暂时避开重复提示。手机和官方聊天入口尚未开启逐句自动提示。 |
-| [跨房间追一件事](docs/CARETAKER_ROADMAP.md) | 取书演示能串起原约、改口和完成。更广泛的日常场景还在验证。 |
+| [跨房间追一件事](docs/MCP_READONLY.md#cross-room-story-trails) | 试问“海风画册后来怎么样了？”短清单可以另附来自不同房间的原话线索，按发言时间排列。同名话题和后续改口要展开核实。 |
 
 ## 接入自己的记录
 
