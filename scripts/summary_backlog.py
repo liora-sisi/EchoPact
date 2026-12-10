@@ -231,7 +231,7 @@ def _verify_selection(staged, cases):
         raise SummaryError("previous_window_in_summary_batch")
 
 
-def inventory_plan(gateway, cabinet, *, edition=sparse.WHOLE_REPLY, progress=None):
+def inventory_plan(gateway, cabinet, *, edition=sparse.SPEAKER, progress=None):
     """Price and bind the remaining archive without claiming windows or funding calls."""
     if edition not in sparse.EDITIONS:
         raise SummaryError("unknown_batch_writer_edition")
@@ -411,6 +411,7 @@ def main(argv=None):
     whole.add_argument("--expected-batch")
     whole.add_argument("--concise", action="store_true")
     whole.add_argument("--whole-reply", action="store_true")
+    whole.add_argument("--speaker", action="store_true", help="Use the speaker-aware whole-reply writer.")
     plan = actions.add_parser("plan", help="Offline. Default is inventory only.")
     plan.add_argument("--previous-db", type=Path)
     plan.add_argument("--max-records", type=int, default=0)
@@ -457,7 +458,8 @@ def main(argv=None):
                                expected_batch=args.expected_batch)
     elif args.action == "whole-room":
         result = whole_room(gateway, cabinet, args.room, expected_batch=args.expected_batch,
-                            edition=sparse.WHOLE_REPLY if args.whole_reply else
+                            edition=sparse.SPEAKER if args.speaker else
+                            sparse.WHOLE_REPLY if args.whole_reply else
                             sparse.CONCISE if args.concise else trial.EDITION)
     elif args.action == "plan":
         previous = (ReadonlyGateway(str(args.previous_db.resolve(strict=True)), gateway.agent_id)

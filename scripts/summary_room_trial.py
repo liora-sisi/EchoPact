@@ -125,7 +125,7 @@ def _window_counts(rows, source, edition, *, closed_end):
     turns = edition in trial.TURN_EDITIONS and source == 'chatgpt-official-export-v1'
     regular = trial.MAX_WINDOW_RECORDS
     maximum = trial.MAX_TURN_RECORDS if turns else regular
-    if turns and edition == sparse.WHOLE_REPLY:
+    if turns and edition in sparse.WHOLE_EDITIONS:
         maximum = trial.MAX_SINGLE_REPLY_RECORDS
     n = len(rows)
     protected = set()

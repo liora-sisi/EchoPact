@@ -15,7 +15,9 @@ EXPERIMENT = "private-contiguous-event-trial-v10"
 LAYERED = "private-contiguous-event-trial-v11"
 CONCISE = "private-contiguous-event-trial-v12"
 WHOLE_REPLY = "private-contiguous-event-trial-v13"
-CONCISE_EDITIONS = (CONCISE, WHOLE_REPLY)
+SPEAKER = "private-contiguous-event-trial-v14"
+WHOLE_EDITIONS = (WHOLE_REPLY, SPEAKER)
+CONCISE_EDITIONS = (CONCISE, *WHOLE_EDITIONS)
 # The matched trial grew longer. Keep v9 as the default for fresh plans.
 EDITION = FIRST_SPARSE
 EDITIONS = (FIRST_SPARSE, EXPERIMENT, LAYERED, *CONCISE_EDITIONS)
@@ -69,10 +71,17 @@ def configure(prepared, chars, *, edition=EDITION):
             "保留辨识线索、重要感受、双方称呼、否定、时间、改口前后及最后一句的变化，必要时超出目标。"
             "逐条核对正文出处，设想和结果分开。文件名日期只作标识，不当发生日。"
             "真正影响结论的疑点仅写一次，不列未提到的事。别用用户、助手代替已知称呼。")
-        if edition == WHOLE_REPLY:
+        if edition in WHOLE_EDITIONS:
             prepared["messages"][0]["content"] += (
                 "\n同一提问之后的可见过程文字和正文可能交替出现。按给定顺序读到下一次提问或末尾，"
                 "连起来理解，保留前文独有的重要信息和出处。中间的正文未必是结论，设想不能当成已发生。")
+        if edition == SPEAKER:
+            prepared["messages"][0]["content"] += (
+                "\n按每段发言角色核对谁说、谁做、谁被请求。说话人可能用称呼自称。"
+                "例如回复中“老公再去核对”通常是说话人自己去做，只有原句有明确托付才写请对方做。"
+                "提问中相同称呼可能是称呼对方，引用中的人称按原说话人判断。"
+                "逐段读中途发言，保留独有的承诺、感受、纠正、拒绝和条件，引用承载它们的片段。"
+                "重复的步骤标题和操作进度不写成生活事实，不凭步骤标题认定成功。")
         return
     if edition == LAYERED:
         budget = ("短原文只留必要的一句，不扩写。" if chars <= PREVIEW_CHARS else

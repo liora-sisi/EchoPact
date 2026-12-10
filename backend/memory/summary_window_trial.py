@@ -20,6 +20,7 @@ from . import summary_event_author_v4 as date_author
 from . import summary_event_author_v5 as author
 from . import summary_event_booklet as book
 from . import summary_sparse as sparse
+from . import summary_speaker
 from .caretaker_summary import SummaryError
 from .caretaker_summary_v2 import _explicit_dates
 from .identity import IdentityError, can_read_record
@@ -257,7 +258,7 @@ def room_snapshot(gateway):
 
 def closes_reply(rows, source, *, edition=EDITION):
     """Keep legacy cuts. Only the whole-reply edition can extend a single long exchange."""
-    if edition == sparse.WHOLE_REPLY and len(rows) > MAX_TURN_RECORDS:
+    if edition in sparse.WHOLE_EDITIONS and len(rows) > MAX_TURN_RECORDS:
         # The extra positions are for a single interleaved exchange only.
         if (source != "chatgpt-official-export-v1" or len(rows) > MAX_SINGLE_REPLY_RECORDS
                 or rows[0]["role"] != "user" or any(r["role"] != "assistant" for r in rows[1:])):
@@ -284,7 +285,7 @@ def load_window(gateway, selector, *, edition=EDITION, snapshot=None):
     source, room, branch, start, count = (selector[k] for k in ("source", "room", "branch", "start", "count"))
     max_count = MAX_WINDOW_RECORDS * MAX_JOINED_WINDOWS if edition in JOINED_EDITIONS else MAX_WINDOW_RECORDS
     if edition in TURN_EDITIONS:
-        max_count = MAX_SINGLE_REPLY_RECORDS if edition == sparse.WHOLE_REPLY else MAX_TURN_RECORDS
+        max_count = MAX_SINGLE_REPLY_RECORDS if edition in sparse.WHOLE_EDITIONS else MAX_TURN_RECORDS
     if (source not in SOURCE_KINDS or any(not isinstance(x, str) or not 1 <= len(x) <= 300 for x in (room, branch))
             or type(count) is not int or not 1 <= count <= max_count
             or type(start) is not int or not 0 <= start <= min(2**63-9, 2**63-count)):
@@ -337,13 +338,15 @@ def load_window(gateway, selector, *, edition=EDITION, snapshot=None):
     author.bind_timeline(prepared)
     prepared = _with_cutoffs(prepared, cutoffs)
     if edition in BRIEF_EDITIONS:
+        process_rule = ("逐条读 process_text，有独有信息才写入并引用，纯操作标题留在原文"
+                        if edition == sparse.SPEAKER else "逐条引 process_text")
         prepared["messages"][0]["content"] += (
             "\nrecorded_at、leading_clock 和落款另存，不要把它们的日期抄到事实或 uncertainties。"
             "事件日期只看正文，未说明就留空。"
             + ("每项必填 time_evidence 和 history_time_evidence，无则各填 []。" if edition == TABLE_EDITION else "")
             + "疑点分开写，各引1至5个 s。insufficient 时 gaps=[]。"
             "标题核主语，写明谁转述谁，问候非姓名，问句未定。"
-            "activity_label、elapsed_time 另存，逐条引 process_text，设想和工具标题不证明完成，结果引正文。")
+            f"activity_label、elapsed_time 另存，{process_rule}，设想和工具标题不证明完成，结果引正文。")
     elif edition != FIRST_EDITION:
         prepared["messages"][0]["content"] += (
             "\n单独成行的消息落款只表示发言时间。原文说“你说过”时，保留谁在转述谁；"
@@ -625,6 +628,9 @@ def _assess(window, receipt):
         if _event_uses_clock(body, entry["date_start"]):
             diagnostics["date"].append({"code": "message_clock_used_as_event_date",
                                         "item_id": entry["item_id"], "date_ref": entry["date_ref"]})
+    if manifest["edition"] == sparse.SPEAKER:
+        diagnostics["speaker"] = summary_speaker.warnings(
+            receipt["answer"], records, prepared["catalog"], process_record_kind)
     eligible = projected["status"] == "ok" and not any(diagnostics.values())
     return receipt, audit, booklet, diagnostics, eligible
 

@@ -415,6 +415,15 @@ def _disposition(case, window):
 def lookup_route(case, window, revised, assessment):
     """Split uncited process originals only for local lookup. Never clear audit gaps."""
     receipt, audit, _, diagnostics, eligible = assessment
+    # Keep historical receipts reproducible, but recheck old whole-reply hints
+    # against their own sources before allowing them into today's shortlist.
+    if window[0]["edition"] in trial.sparse.WHOLE_EDITIONS:
+        flags = diagnostics.get("speaker")
+        if flags is None:
+            flags = trial.summary_speaker.warnings(
+                receipt["answer"], window[1], window[2]["catalog"], trial.process_record_kind)
+        if flags:
+            return "original", flags[0]["code"], []
     supplement = []
     if not eligible:
         if all(trial.process_record_kind(r) for r in window[1]):
