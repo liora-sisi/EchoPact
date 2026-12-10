@@ -1,0 +1,231 @@
+"""Optional local dialogue input. Only checked original quotations leave the reader."""
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+import re
+import sqlite3
+
+from backend.memory import linked_reply, reviewed_topics as topics
+from backend.memory.passage_caretaker import question_guard
+from backend.memory.quote_window import starts_correction
+from backend.memory.query_caretaker import validate_question
+from backend.memory.recent_handoff import NO_LOOKUP, FORGOT
+from backend.memory.semantic_passages import PassageSearch
+from . import brief_dialogue as dialogue, semantic_notice, topic_notice
+
+
+MAX_QUOTES = 3
+MAX_TEXT = 480
+_ERRORS = (OSError, ValueError, TypeError, KeyError, IndexError, RuntimeError, sqlite3.Error, ImportError)
+_FILLER = semantic_notice._GENERIC | topics._cues(
+    "我又 又想 想起 起了 起来 那趟 记不 记得 还记 以前 上次 那次 来着 说起 说过 讨论 怎么 应该 还在")
+
+
+def _result(reason, quotes=(), **audit):
+    use = "context_only" if reason in ("lexical_and_vector", "resume_original", "search") else "prior_words_only"
+    return dict(reason=reason, quotes=list(quotes), audit=audit, use=use)
+
+
+def _read(gateway, pointer, role=None):
+    if not pointer.get("expected_content_sha256") or not 0 < pointer["length"] <= MAX_TEXT:
+        raise ValueError("unsafe excerpt")
+    page = gateway.expand(pointer)
+    row = page["record"]
+    if (row["role"] not in ("user", "assistant") or role and role != row["role"]
+            or row.get("conflict_group_id") or row.get("content_phase") not in (None, "final_answer")
+            or len(page["content"]) != pointer["length"]
+            or page["content_sha256"] != pointer["expected_content_sha256"]):
+        raise ValueError("unsupported evidence")
+    return dict(role=row["role"], recorded_at=row.get("created_at"), source=row["source_kind"],
+                excerpt=bool(pointer["offset"] or page["content_chars"] > len(page["content"])),
+                text=page["content"], expand=dict(pointer))
+
+
+def _reviewed(gateway, hint):
+    refs = hint["originals"]
+    # Never clip the end of an update, even if the older statement fits.
+    if not 1 <= len(refs) <= MAX_QUOTES or sum(p["expand"]["length"] for p in refs) > MAX_TEXT:
+        return _result("open_originals", reason_for_hold="whole_change_exceeds_budget")
+    quotes = [_read(gateway, p["expand"], p["role"]) for p in refs]
+    return _result(hint["reason"], quotes, relation=hint.get("relation"))
+
+
+class EverydayRecall:
+    """One in-memory conversation. No writes, hosted models or automatic delivery."""
+
+    def __init__(self, gateway, *, search=None, semantic=None):
+        self.gateway = gateway
+        self.chat = dialogue.BriefDialogue(gateway, semantic=semantic)
+        self.search = search
+        self._last = None
+
+    @classmethod
+    def local(cls, gateway, index, encoder):
+        search = PassageSearch(gateway.db_path, gateway.agent_id, index, encoder)
+        semantic = None
+        if gateway.reviewed_topic_index:
+            try:
+                semantic = semantic_notice.ReviewedExchanges(gateway, encoder, complete_index=index)
+            except _ERRORS:
+                pass  # A stale optional shelf cannot disable original searches.
+        return cls(gateway, search=search, semantic=semantic)
+
+    def open_turn(self, pointer):
+        """Explicit local expansion only. Recheck access to the whole interleaved reply."""
+        _read(self.gateway, pointer)
+        return linked_reply.read_turn(self.gateway, pointer)
+
+    def ask(self, text, *, room, branch, turn, limit=5):
+        """Deliberate search. Keep the independent brief intact, add at most two original leads."""
+        self._last = None
+        compact = re.sub(r"\s+", "", text)
+        if not compact or NO_LOOKUP.search(compact) or topic_notice._STOP.search(compact):
+            self.chat.clear()
+            return _result("quiet")
+        packet = self.chat.ask(text, room=room, branch=branch, turn=turn, limit=limit)
+        if packet is None:
+            return _result("quiet")
+        result = dict(_result("search"), original=packet)
+        try:
+            if not self.search or question_guard(text, None)["decision"] != "eligible":
+                return result
+            path = self.gateway.reviewed_topic_index
+            index = topics.load_index(path, self.gateway.agent_id, strict_corrections=True) if path else None
+            if path and not index:
+                return result
+            vectors = self.search.compare_many(text, (), 5, reviewed_index=path)
+            result["audit"].update(titles=vectors["topics"], vector_checked=bool(vectors["lanes"]))
+            seen = {m["record_id"] for m in packet["memories"]}
+            seen.update(p["record_id"] for m in packet["memories"] for p in m.get("possible_corrections", ()))
+            seen.update(p["expand"]["record_id"] for p in packet.get("reviewed_topic", {}).get("originals", ()))
+            signals = topics._cues(text) - _FILLER
+            candidates = [(group["pointers"][group["anchor"]], "title") for group in vectors["extra"]]
+            if vectors["focus"]:
+                candidates.append((vectors["focus"]["pointer"], "title"))
+            candidates.extend((group["pointers"][group["anchor"]], "vector") for group in vectors["original"])
+            remaining = MAX_TEXT
+            for p, via in candidates:
+                if p["record_id"] in seen or p["length"] > remaining or index and not topic_notice.qualifies(index, [p]):
+                    continue
+                quote = _read(self.gateway, p)
+                matches = signals & topics._cues(quote["text"])
+                if not any(set(a).isdisjoint(b) for a in matches for b in matches):
+                    continue
+                result["quotes"].append(dict(quote, via=via))
+                seen.add(p["record_id"])
+                remaining -= p["length"]
+                if len(result["quotes"]) == 2:
+                    break
+        except _ERRORS:
+            result.update(quotes=[], audit={"supplement": "unavailable"})
+        return result
+
+    def turn(self, text, *, room, branch, turn):
+        """The host supplies every user utterance, including asides and topic changes."""
+        scope = room, branch, self.gateway.agent_id, self.gateway.db_path, self.gateway.reviewed_topic_index
+        last, self._last = self._last, None
+        if last and (scope != last[0] or turn != last[1] + 1):
+            last = None
+        text = re.sub(r"[\r\n\t]+", " ", text).strip()
+        compact = re.sub(r"\s+", "", text)
+        if (NO_LOOKUP.search(compact) or topic_notice._STOP.search(compact) or starts_correction(text)
+                or len(text) > dialogue.MAX_CHARS or not compact):
+            self.chat.clear()
+            return _result("quiet")
+        if not dialogue._aside(text):
+            try:
+                validate_question(text)
+            except ValueError:
+                self.chat.clear()
+                return _result("quiet")
+        notice = self.chat.listen(text, room=room, branch=branch, turn=turn)
+        if notice:
+            try:
+                return _reviewed(self.gateway, notice)
+            except _ERRORS:
+                self.chat.clear()
+                return _result("open_originals")
+        if dialogue._aside(text):
+            if last and last[3] < dialogue.MAX_ASIDES:
+                self._last = scope, turn, last[2], last[3] + 1
+            return _result("quiet")
+        follow = dialogue._BACK.fullmatch(dialogue._PAUSES.sub("", dialogue._followup_text(text)))
+        if last and follow and not follow["later"]:
+            try:
+                return _result("resume_original", [_read(self.gateway, last[2])])
+            except _ERRORS:
+                return _result("open_originals")
+        if not (semantic_notice.LOOK_BACK.search(text) or FORGOT.search(text)
+                or re.search("上次|上回|记不记得|说过|来着", text)):
+            return _result("quiet")
+        if question_guard(text, None)["decision"] != "eligible":
+            return _result("open_originals", reason_for_hold="scoped_question")
+        signals = topics._cues(text) - _FILLER
+        if not any(set(a).isdisjoint(b) for a in signals for b in signals):
+            return _result("quiet")
+        # Do not undo an ambiguous, vetoed or deliberately suppressed reviewed notice.
+        path = self.gateway.reviewed_topic_index
+        index = topics.load_index(path, self.gateway.agent_id, strict_corrections=True) if path else None
+        if path and not index:
+            return _result("open_originals", reason_for_hold="stale_shelf")
+        if index and any(topic_notice._distinct(signals & topics._cues(e["topic"]))
+                         for w in index["windows"] for e in w["events"]):
+            return _result("quiet")
+        try:
+            outcome = self._find(text, signals, index)
+        except _ERRORS:
+            return _result("open_originals", reason_for_hold="unavailable")
+        if outcome["quotes"]:
+            pointer = outcome["quotes"][0]["expand"]
+            self._last = scope, turn, pointer, 0
+            if last and last[2] == pointer:
+                return _result("quiet")
+        return outcome
+
+    def _find(self, text, signals, index):
+        gateway = self.gateway
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(gateway.recall, dict(query=text, detail="brief", limit=10))
+            vectors = None
+            if self.search is not None:
+                try:
+                    vectors = self.search.compare_many(text, (), 5, reviewed_index=gateway.reviewed_topic_index)
+                except _ERRORS:
+                    pass
+            packet = future.result()
+        items = packet["memories"]
+        lexical = {m["record_id"]: m for m in items}
+        audit = dict(lexical_count=len(lexical), vector_checked=bool(vectors and vectors["lanes"]),
+                     titles=vectors["topics"] if vectors else "unavailable")
+        if not vectors or not vectors["lanes"]:
+            return _result("open_originals", **audit)
+        choices = {}
+        focus = vectors.get("focus")
+        titles = {focus["pointer"]["record_id"]} if focus else set()
+        for extra, route in zip(vectors.get("extra", ()), vectors.get("extra_routes", ()), strict=True):
+            if route[0] == 0:
+                titles.add(extra["pointers"][extra["anchor"]]["record_id"])
+        for rank, group in enumerate(vectors["original"]):
+            for p in group["pointers"]:
+                rid = p["record_id"]
+                match = lexical.get(rid)
+                if not match or match.get("possible_corrections") or match.get("conflict_group_id"):
+                    continue
+                if match["content_sha256"] != p["expected_content_sha256"]:
+                    continue
+                if index and not topic_notice.qualifies(index, [p]):
+                    continue
+                quote = _read(gateway, p, match["role"])
+                clues = signals & topics._cues(quote["text"])
+                if not topic_notice._distinct(clues) or starts_correction(quote["text"]):
+                    continue
+                choices[rid] = (len(clues), rank, quote)
+        if not choices:
+            return _result("open_originals", **audit)
+        best = max(v[0] for v in choices.values())
+        top = [v for v in choices.values() if v[0] == best]
+        if len(top) != 1:
+            return _result("ambiguous", **audit)
+        _, rank, quote = top[0]
+        return _result("lexical_and_vector", [quote], **audit, matched_clues=best, vector_rank=rank + 1,
+                       title_agrees=quote["expand"]["record_id"] in titles)
