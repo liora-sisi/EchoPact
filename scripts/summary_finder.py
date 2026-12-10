@@ -6,6 +6,7 @@ import json
 import sys
 
 from backend.memory import summary_finder as finder, summary_window_trial as trial
+from backend.memory import linked_reply
 from backend.memory.caretaker_summary import SummaryError
 from scripts import summary_batch as batch, summary_room_trial as room
 
@@ -29,7 +30,12 @@ def main():
     gateway = room.ReadonlyGateway.from_environment()
     questions = [q.strip() for q in sys.stdin if q.strip()]
     result = inspect(gateway, cabinet, args.batch, questions)
-    if not args.show_originals:
+    if args.show_originals:
+        result["linked_turns"] = []
+        for hits in zip(result["suggestions"], result["context_pointers"], result["process_pointers"], strict=True):
+            turns = linked_reply.directory(gateway, hits)
+            result["linked_turns"].append([linked_reply.read_turn(gateway, turn[-1]) for turn in turns])
+    else:
         result["suggestions"] = [bool(item) for item in result["suggestions"]]
         result["context_pointers"] = [bool(item) for item in result["context_pointers"]]
         result["process_pointers"] = [bool(item) for item in result["process_pointers"]]

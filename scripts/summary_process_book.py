@@ -14,6 +14,7 @@ import tempfile
 
 from backend.memory import summary_window_trial as trial
 from backend.memory import summary_finder as finder
+from backend.memory import linked_reply
 from backend.memory.passage_caretaker import question_guard
 from backend.memory.caretaker_summary import SummaryError
 from backend.memory.identity import visible_record_rowids_query
@@ -152,10 +153,15 @@ def search(gateway, phrase, *, limit=5, room=None, branch=None):
             if (page["content"] != phrase or page["record"]["role"] != "assistant"
                     or page["record"]["content_phase"] != phase or phase not in trial.PROCESS_PHASES):
                 raise SummaryError("process_book_changed")
-            found.append(dict(phase=phase, pointer=pointer, evidence="process_only"))
+            found.append(dict(phase=phase, pointer=pointer, evidence="process_only", branch=branch))
     if _signature(source) != signature:
         raise SummaryError("process_source_changed")
     return found
+
+
+def read_turn(gateway, hit, *, branch=None):
+    """Read the full exchange from a process hit, retaining single-page fallback."""
+    return linked_reply.read_turn(gateway, hit["pointer"], branch=branch if branch is not None else hit.get("branch"))
 
 
 def read_page(gateway, hit, *, offset=None):

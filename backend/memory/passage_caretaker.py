@@ -8,6 +8,7 @@ from __future__ import annotations
 from . import evidence_packet as codec
 from . import evidence_selector as selection
 from . import query_caretaker as planning
+from . import linked_reply
 from .reviewed_topics import _ordinary_plan
 from .semantic_caretaker_pipeline import _seed
 from .semantic_passages import PassageSearch, _STOP
@@ -120,6 +121,9 @@ class PassageCaretaker:
                     audit["reserve"]["process"] = pointer
             except Exception:
                 audit["process_unavailable"] = True
+        points = [dict(record_id=r["record_id"], expected_content_sha256=r["observed_content_sha256"])
+                  for r in seed["local"].values()]
+        audit["linked_turns"] = linked_reply.directory(self.bridge.base.gateway, [*points, *audit["reserve"].values()])
         selected = self.bridge.run(seed, shortlister=shortlister, reviewer=reviewer)
         audit["selection"] = selected
         result["status"] = selected["status"]

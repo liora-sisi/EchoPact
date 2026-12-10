@@ -45,6 +45,7 @@ def compare(runner, questions, *, as_of, cabinet, stamp, process_book=False):
         yield dict(number=n, status=result["status"], lexical=audit.get("lexical_cards"),
                    passages=dict(Counter(audit["passages"])), summary=summary,
                    summary_new_record=distinct, reserve=list(audit["reserve"]),
+                   linked_turns=len(audit.get("linked_turns", ())),
                    cards=len(rows), chars=sum(len(r["text"]) for r in rows),
                    process_book=book_status if query in eligible else "off", production_accepted=False)
 
