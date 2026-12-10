@@ -3,6 +3,26 @@
 M6-01 exposes the existing identity-filtered SQLite recall as a local MCP
 server.  It is an adapter, not a second memory database.
 
+## Day overviews
+
+Try `{"query":"三号那天我们在干嘛？","detail":"brief","limit":5,"as_of":"2026-12-10T20:21:00+08:00"}`.
+For a standalone review question, an omitted month defaults to the Chengdu
+reference month and is flagged by `month_inferred`. If that day is still ahead,
+ask for the month. An explicit month is safer when the discussion spans months.
+Room numbers and named objects do not activate this shortcut.
+
+For one resolved day the reader rotates across six-hour periods within the
+visible archive, sampling both speakers and different rooms where possible.
+`day_overview.periods` references the final `memories` list by one-based
+position. The optional outline never replaces an original. It can be omitted
+to keep the brief within budget. Expand the selected records and check linked
+corrections and same-turn context before summarizing. Separate plans and older
+stories from events actually supported on that date. Hints can miss both.
+
+An empty period does not establish inactivity. On the archive's last day
+`latest_visible_message_local` gives the last available message time. No model
+is called and no generated diary or new memory is stored.
+
 ## Cross-room story trails
 
 For a specific subject, try `{"query":"海风画册后来怎么样了？","detail":"brief"}`

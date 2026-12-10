@@ -196,6 +196,23 @@ def _local_iso(value: datetime) -> str:
     return value.astimezone(_CHENGDU_TIMEZONE).isoformat()
 
 
+_DAY_QUESTION = re.compile(
+    r"(?:诶|哎|老公|老婆|帮我看看|帮我想想|你还记得)*(?:我们|咱们|我俩|我们俩)?"
+    r"(?P<date>(?P<month>这个月|本月|上个月|上月)?"
+    r"(?P<day>\d{1,2}|[一二三四五六七八九十]{1,3})[号日])"
+    r"(?:那一天|那天|当天|这天)?(?:我们|咱们|我俩|我们俩)?(?:都|大概)?"
+    r"(?:在干嘛|干嘛了|干了什么|在做什么|做了什么|做了些什么|做了哪些事|"
+    r"聊了什么|说了什么|发生了什么|干了啥|做了啥|聊了啥)[了呀呢啊嘛吗哟来着]*"
+)
+
+
+def short_day_question(compact: str):
+    """Only a standalone day review. Room numbers and named objects aren't dates."""
+    if re.search(r"[0-9一二三四五六七八九十][，,。？！?!～~]", compact):
+        return None
+    return _DAY_QUESTION.fullmatch(re.sub(r"[\s，,。？！?!～~]", "", compact))
+
+
 def query_uses_relative_time(query: Any) -> bool:
     """Return whether query scope needs a current Chengdu calendar anchor."""
 
@@ -208,6 +225,7 @@ def query_uses_relative_time(query: Any) -> bool:
         return False
     return bool(
         _MONTH_DAY_RE.search(compact) or _CJK_MONTH_DAY_RE.search(compact)
+        or short_day_question(compact)
     )
 
 
@@ -373,6 +391,9 @@ def resolve_query_calendar_scope(
     )
     reference_date = local_reference.date() if local_reference else None
     expressions = _calendar_expressions(compact)
+    short_day = short_day_question(compact)
+    if short_day:
+        expressions = [short_day["date"]]
 
     def unresolved(status: str, expression: Optional[str]) -> Dict[str, Any]:
         return {
@@ -396,6 +417,25 @@ def resolve_query_calendar_scope(
     absolute_date, absolute_expression = _absolute_query_date(
         compact, reference_date
     )
+    if short_day:
+        absolute_expression = short_day["date"]
+        if reference_date is None:
+            return unresolved("unresolved_missing_timezone_aware_reference", absolute_expression)
+        base = reference_date.replace(day=1)
+        if short_day["month"] in ("上个月", "上月"):
+            base -= timedelta(days=1)
+        token = short_day["day"]
+        day = int(token) if token.isdecimal() else _small_cjk_number(token)
+        if not token.isdecimal() and not re.fullmatch(
+            r"[一二三四五六七八九]|(?:十|二十)[一二三四五六七八九]?|三十一?", token
+        ):
+            return unresolved("unresolved_invalid_calendar_date", absolute_expression)
+        try:
+            absolute_date = base.replace(day=day)
+        except ValueError:
+            return unresolved("unresolved_invalid_calendar_date", absolute_expression)
+        if not short_day["month"] and absolute_date > reference_date:
+            return unresolved("unresolved_month_for_day", absolute_expression)
     named_date, named_expression = _named_calendar_date(compact, reference_date)
     if absolute_date is None and named_date is not None:
         absolute_date = named_date
@@ -522,6 +562,7 @@ def resolve_query_calendar_scope(
         ),
         "display_timezone": CHENGDU_TIMEZONE_NAME,
         "matched_expression": matched_expression,
+        **({"month_inferred": not short_day["month"]} if short_day else {}),
         "precision": precision,
         "resolved_on": resolved_on.isoformat() if resolved_on else None,
         "resolved_start_on": (
@@ -539,6 +580,51 @@ def resolve_query_calendar_scope(
             else "calendar scope is a query aid only; recalled evidence must "
             "still support the event"
         ),
+    }
+
+
+def day_overview(packet: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+    """Index the final, visible excerpts only. Positions refer to this packet."""
+    scope = packet.get("temporal_scope") or {}
+    if (packet.get("recall_mode") != "sqlite_calendar_scope_overview"
+            or not scope.get("resolved_on") or scope.get("precision") not in ("day", "named_calendar_day")
+            or not (packet.get("record_time_filter") or {}).get("applied")):
+        return None
+    labels = ("凌晨", "上午", "下午", "晚上")
+    periods = {name: [] for name in labels}
+    for n, item in enumerate(packet.get("memories") or [], 1):
+        instant = _parse_aware_instant(item.get("created_at"))
+        if not instant:
+            continue
+        local = instant.astimezone(_CHENGDU_TIMEZONE)
+        if local.date().isoformat() != scope["resolved_on"]:
+            continue
+        text = item.get("content_preview", item.get("content")) or ""
+        flags = set(classify_mention_types(text, item.get("role")))
+        hints = []
+        if "correction_or_denial" in flags or item.get("possible_corrections"):
+            hints.append("核对更正或否定")
+        if "future_plan" in flags or re.search(r"明天|后天|下周|下个月|改到|改成", text):
+            hints.append("可能是计划")
+        if flags.intersection({"historical_reference", "retelling_or_recollection"}) or re.search(
+            r"昨天|前天|上次|上周|上个月|去年", text
+        ):
+            hints.append("可能是回顾")
+        node = {"memory": n, "time": local.strftime("%H:%M")}
+        if hints:
+            node["check"] = hints
+        periods[labels[local.hour // 6]].append(node)
+    if not any(periods.values()):
+        return None
+    latest = _parse_aware_instant((packet.get("coverage") or {}).get("latest_imported_record_at"))
+    last_day = latest and latest.astimezone(_CHENGDU_TIMEZONE).date().isoformat() == scope["resolved_on"]
+    return {
+        "date": scope["resolved_on"], "month_inferred": bool(scope.get("month_inferred")),
+        **({"latest_visible_message_local": _local_iso(latest),
+            "coverage_note": "这是当前可见记录的最后一天，之后的时段未知。"} if last_day else {}),
+        "exhaustive": False,
+        "notice": "成都发言时间，序号从1起对应本次原话。仅为抽样，区分当天经历、计划和回顾，核对更正后再归纳。",
+        "periods": {p: sorted(rows, key=lambda x: x["time"]) for p, rows in periods.items() if rows},
     }
 
 

@@ -26,8 +26,10 @@ from .event_collection import (
 )
 from .event_timeline import (
     build_event_timeline,
+    day_overview,
     query_uses_relative_time,
     resolve_query_calendar_scope,
+    short_day_question,
     suppress_event_timeline_for_coverage_gap,
 )
 from .named_collection import (
@@ -305,7 +307,12 @@ def _calendar_overview_requested(
     ):
         return False
     compact = re.sub(r"\s+", "", _normalize(query))
-    return _contains_any(compact, _CALENDAR_OVERVIEW_MARKERS)
+    return bool(short_day_question(compact)) or _contains_any(
+        compact, _CALENDAR_OVERVIEW_MARKERS + (
+            "我们都做了什么", "我们都干了什么", "我们做了些什么", "我们聊了什么",
+            "我们都在干嘛", "我们做了啥", "我们干了啥", "我们都聊了什么",
+        )
+    )
 
 
 def _unique_passes(passes: Sequence[tuple[str, str]]) -> List[tuple[str, str]]:
@@ -958,6 +965,9 @@ def _apply_temporal_coverage_guard(
     """Fail closed when a dated event is newer than the imported archive."""
 
     requested_date = _explicit_query_date(query)
+    scope = response.get("temporal_scope") or {}
+    if "month_inferred" in scope:
+        requested_date = scope["resolved_on"]
     if requested_date is None:
         return response
     coverage = response.get("coverage")
@@ -976,7 +986,7 @@ def _apply_temporal_coverage_guard(
     outside = bool(latest_date and requested_date > latest_date)
     response["temporal_coverage"] = {
         "schema_version": TEMPORAL_COVERAGE_SCHEMA_VERSION,
-        "date_source": "explicit_query_date",
+        "date_source": "reference_month" if scope.get("month_inferred") else "explicit_query_date",
         "requested_date": requested_date,
         "latest_imported_record_at": latest,
         "status": (
@@ -1621,4 +1631,8 @@ def adaptive_recall(
         ),
         "outside_scope_retellings": outside_retellings,
     }
-    return _apply_temporal_coverage_guard(query, merged)
+    merged = _apply_temporal_coverage_guard(query, merged)
+    overview = day_overview(merged)
+    if overview:
+        merged["day_overview"] = overview
+    return merged

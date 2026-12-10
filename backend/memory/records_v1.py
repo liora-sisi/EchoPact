@@ -14,7 +14,7 @@ import sqlite3
 import unicodedata
 from contextlib import closing
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence
 
@@ -4124,12 +4124,17 @@ def recall_records(
             )
         scope_where = vis_where
         scope_params: List[Any] = list(vis_params)
+        # UTC text has optional fractional seconds. ".123Z" sorts before "Z"
+        # within the same second, so compare against a fixed-width boundary.
+        def boundary(value):
+            return value if "." in value else value[:-1] + ".000000Z"
+
         if normalized_created_at_start:
             scope_where += "\nAND r.created_at >= ?"
-            scope_params.append(normalized_created_at_start)
+            scope_params.append(boundary(normalized_created_at_start))
         if normalized_created_at_end:
             scope_where += "\nAND r.created_at < ?"
-            scope_params.append(normalized_created_at_end)
+            scope_params.append(boundary(normalized_created_at_end))
         conn.execute("PRAGMA query_only = ON")
         query_plan = _recall_query_plan(query)
         content_phase_priority_sql = _content_phase_priority_sql(
@@ -4191,6 +4196,46 @@ def recall_records(
             view of what the in-range conversations contain.
             """
 
+            start = datetime.fromisoformat(normalized_created_at_start.replace("Z", "+00:00"))
+            end = datetime.fromisoformat(normalized_created_at_end.replace("Z", "+00:00"))
+            if end - start == timedelta(days=1) and start.hour == 16 and not (
+                start.minute or start.second or start.microsecond
+            ):
+                # Chengdu midnight is 16:00 UTC. Use the stored hour rather than
+                # rounding fractional seconds through SQLite's Julian clock.
+                # Rank narrow rows first, then fetch only the selected bodies.
+                return conn.execute(
+                    f"""
+                    WITH slots AS (
+                        SELECT r.id, r.source_kind, r.conversation_id, r.created_at, r.role,
+                               ((CAST(substr(r.created_at,12,2) AS INTEGER)+8)%24)/6 AS period,
+                               CASE WHEN r.role='user' AND length(trim(r.content)) >= 10
+                                    THEN 3 ELSE {content_phase_priority_sql} END AS phase,
+                               min(length(r.content), 240) AS size
+                        FROM records_v1 r WHERE r.role IN ('user','assistant')
+                        {scope_where}
+                    ), per_room AS (
+                        SELECT *, ROW_NUMBER() OVER (
+                            PARTITION BY period, source_kind, conversation_id
+                            ORDER BY phase DESC, size DESC, created_at, id
+                        ) AS room_round FROM slots
+                    ), per_voice AS (
+                        SELECT *, ROW_NUMBER() OVER (
+                            PARTITION BY period, role
+                            ORDER BY room_round, phase DESC, size DESC, created_at, id
+                        ) AS voice_round FROM per_room
+                    ), per_period AS (
+                        SELECT *, ROW_NUMBER() OVER (
+                            PARTITION BY period
+                            ORDER BY voice_round, phase DESC, room_round, size DESC, created_at, id
+                        ) AS period_round FROM per_voice
+                    )
+                    SELECT r.*, 0.0 AS lexical_rank
+                    FROM per_period p JOIN records_v1 r ON r.id=p.id
+                    ORDER BY p.period_round, (p.period+3)%4, p.id LIMIT ?
+                    """,
+                    [*scope_params, sql_result_limit],
+                ).fetchall()
             return conn.execute(
                 f"""
                 WITH overview_rows AS (

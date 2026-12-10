@@ -12,7 +12,7 @@ import json
 from datetime import datetime
 from typing import Any, Mapping
 
-from backend.memory.event_timeline import explicit_event_clock
+from backend.memory.event_timeline import day_overview, explicit_event_clock
 from backend.memory.quote_window import query_cues, quote_start, starts_correction
 from backend.memory.records_v1 import _content_phase
 from backend.memory.source_provenance import source_channel_for_kind
@@ -148,7 +148,7 @@ SECTION_FIELDS = {
     "temporal_scope": (
         "status", "used_for_record_filtering", "filter_start_at", "filter_end_at_exclusive",
         "resolved_on", "resolved_start_on", "resolved_end_on", "precision",
-        "reference_at", "reference_source", "display_timezone",
+        "reference_at", "reference_source", "display_timezone", "month_inferred",
     ),
     "temporal_coverage": (
         "coverage_gap", "status", "requested_date", "latest_imported_record_at", "date_source",
@@ -301,6 +301,9 @@ def brief_result(raw: Mapping[str, Any]) -> dict:
         packet["omitted"]["memory_count"] += 1
     if not _fits_brief(packet):
         raise ValueError("brief metadata exceeds its output budget")
+    outline = day_overview(packet)
+    if outline and _fits_brief({**packet, "day_overview": outline}):
+        packet["day_overview"] = outline
     return packet
 
 
