@@ -18,6 +18,12 @@ not establish sequence. Shared wording alone cannot establish a single event,
 a cause, an absolute first occurrence or the current state. A status of
 `needs_narrower_topic` asks for a more specific name before linking anything.
 
+**Evidence, not identity.** Both `same_person_confirmed` and
+`same_event_confirmed` stay false. Leave uncertain links for human review.
+Expansion prioritizes the source, room, branch, message and role under the
+metadata budget. Untraceable rooms are excluded. If an attached correction
+cannot be traced, the trail is withheld and regular hits remain available.
+
 Recognized Chinese history questions use literal trigram search under the
 caller's existing visibility scope. Two-character topics can only reuse
 regular hits. The reader samples at most 32 matching messages across time,

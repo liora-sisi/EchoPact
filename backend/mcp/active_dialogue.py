@@ -1,7 +1,9 @@
 """One serial host conversation. Only host-confirmed evidence enters cooldown."""
 from __future__ import annotations
 
+from copy import deepcopy
 from secrets import token_hex
+import sqlite3
 
 
 COOLDOWN_TURNS = 6
@@ -18,8 +20,10 @@ def _evidence(quotes):
 class ActiveDialogue:
     """Own an EverydayRecall exclusively. No database writes or cross-session state."""
 
-    def __init__(self, reader):
+    def __init__(self, reader, *, rehearsal=False):
         self.reader = reader
+        self._binding = reader.delivery
+        self._rehearsal = rehearsal is True and self._binding is None and not reader.story_turns
         self.reset()
 
     def reset(self):
@@ -27,13 +31,35 @@ class ActiveDialogue:
         self._scope = self._pending = self._last_turn = None
         self._recent = {}
 
+    def _bound(self, room, branch):
+        return (self.reader.delivery == self._binding and (self._binding is not None or self._rehearsal)
+                and self.reader.accepts(room, branch))
+
+    def confirm_target(self, receipt, *, room, branch, turn):
+        """Trusted host checks its actual destination again just before assembling a request."""
+        if not self._pending or type(receipt) is not str or receipt != self._pending[0]:
+            return False
+        _, _, scope, quotes = self._pending
+        try:
+            if (self._binding and type(turn) is int and turn == self._last_turn
+                    and (room, branch) == scope[:2] and self._bound(room, branch)
+                    and self._binding.permits(self.reader.gateway, quotes)):
+                return True
+        except (ValueError, TypeError, OSError, sqlite3.Error, KeyError, RuntimeError):
+            pass
+        self.reset()
+        return False
+
     def finish(self, receipt, *, delivered):
         """Accept a single matching receipt. A late response cannot acknowledge a new turn."""
         if (not self._pending or type(receipt) is not str or type(delivered) is not bool
                 or receipt != self._pending[0]):
             return False
-        _, evidence = self._pending
+        _, evidence, scope, _ = self._pending
         self._pending = None
+        if self._scope != scope or not self._bound(*scope[:2]):
+            self.reset()
+            return False
         if delivered:
             self._recent[evidence] = self._last_turn
         else:
@@ -46,7 +72,11 @@ class ActiveDialogue:
                 or type(turn) is not int or turn < 0 or type(ask) is not bool):
             raise ValueError("invalid dialogue turn")
         g = self.reader.gateway
-        scope = (room, branch, g.agent_id, g.db_path, g.reviewed_topic_index)
+        if not self._bound(room, branch):
+            self.reset()
+            return dict(reason="quiet", quotes=[], audit={"reason_for_hold": "destination_not_bound"},
+                        use="prior_words_only")
+        scope = (room, branch, g.agent_id, g.db_path, g.reviewed_topic_index, self.reader.delivery)
         if self._scope != scope:
             self.reset()
             self._scope = scope
@@ -70,6 +100,6 @@ class ActiveDialogue:
             result.update(reason="quiet", quotes=[])
             return result
         receipt = token_hex(16)
-        self._pending = receipt, evidence
+        self._pending = receipt, evidence, scope, deepcopy(result["quotes"])
         result["receipt"] = receipt
         return result

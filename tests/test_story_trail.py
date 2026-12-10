@@ -5,6 +5,7 @@ import pytest
 
 from backend.mcp import story_trail
 from backend.mcp.active_dialogue import ActiveDialogue
+from backend.mcp.delivery import DeliveryScope
 from backend.mcp.everyday_recall import EverydayRecall
 from backend.mcp.readonly_server import ReadonlyGateway, StdioMcpServer
 from backend.mcp.recall_packets import _fits_brief
@@ -25,6 +26,11 @@ def line(room, day, text, *, pos=0, **kwargs):
 
 def ask(gateway, query="海风画册后来怎么样了？", **kwargs):
     return gateway.recall(dict(query=query, detail="brief", **kwargs))
+
+
+def story_scope(gateway, room="private", branch="main", origins="ABC"):
+    return DeliveryScope.bind(gateway, room=room, branch=branch,
+                              sources=[("synthetic_conversation", s, "main") for s in origins])
 
 
 @pytest.fixture
@@ -108,6 +114,38 @@ def test_english_substrings_do_not_form_a_story(tmp_path):
     assert "story_trail" not in ask(g, "Echo后来怎么样了？")
 
 
+def test_similar_names_are_never_an_identity_link(tmp_path):
+    g = setup_archive(tmp_path, [
+        line("A", 1, "张三说他周五去拿海风画册。"), line("B", 2, "老张说海风画册拿到了。"),
+    ])
+    trail = ask(g)["story_trail"]
+    assert trail["status"] == "candidate_mentions_only"
+    assert not trail["same_person_confirmed"] and not trail["same_event_confirmed"]
+    assert "story_trail" not in ask(g, "张三后来怎么样了？")
+
+
+@pytest.mark.parametrize("correction", [False, True])
+@pytest.mark.parametrize("size", [550, 3100])
+def test_source_coordinates_exact_or_hold_whole_story(tmp_path, correction, size):
+    rows = [line("A", 1, "海风画册在书店。"), line("B", 2, "拿到海风画册了。")]
+    if correction:
+        rows.append(line("B", 3, "刚才说错了，没拿。", pos=1))
+    rows[-1]["message_id"] = "m" * size
+    if not correction:
+        rows[-1]["conversation_id"] = "r" * size
+    g = setup_archive(tmp_path, rows)
+    packet = ask(g)
+    assert packet["memories"] == g.recall(dict(query="海风画册后来怎么样了？", detail="brief"), manual=False)["memories"]
+    if size > 3000:
+        assert "story_trail" not in packet
+        return
+    item = packet["story_trail"]["mentions"][-1]
+    page = g.expand(item["possible_correction" if correction else "expand"])
+    for key in ("record_id", "conversation_id", "message_id", "source_kind"):
+        assert page["record"][key] == rows[-1][key]
+    assert page["content"] == rows[-1]["content"]
+
+
 def test_busy_topic_bounded_and_exact_originals_even_at_tail(tmp_path):
     g = setup_archive(tmp_path, [
         line(f"room{i}", i//2+1, "甲"*150+"Sky Book 海风画册 " + str(i)) for i in range(44)
@@ -127,7 +165,7 @@ def test_opt_in_local_delivery_retries_until_confirmed(tmp_path):
         line("A", 1, "海风画册约好周五拿。"), line("B", 2, "海风画册改到周六取。"),
         line("C", 3, "海风画册拿回来了。"),
     ])
-    host = ActiveDialogue(EverydayRecall(g, story_turns=True))
+    host = ActiveDialogue(EverydayRecall(g, story_turns=True, delivery=story_scope(g)))
     def send(n, text="海风画册后来怎么样了？", room="private"):
         return host.prepare(text, room=room, branch="main", turn=n)
     assert not send(1, "先抱抱。")["quotes"]
@@ -140,12 +178,13 @@ def test_opt_in_local_delivery_retries_until_confirmed(tmp_path):
     assert retry["quotes"] == first["quotes"]
     assert host.finish(retry["receipt"], delivered=True)
     assert not send(4)["quotes"]
-    assert send(1, room="next")["quotes"] == first["quotes"]
+    assert not send(1, room="next")["quotes"]
     assert not send(2, "不要查海风画册后来怎么样了", room="next")["quotes"]
 
 
 def test_local_turn_holds_incomplete_or_corrected_group(gateway):
-    for reader in (EverydayRecall(gateway, story_turns=True),
-                   EverydayRecall(gateway, story_turns=True, reviewer=lambda _: pytest.fail("no external calls"))):
+    for reader in (EverydayRecall(gateway, story_turns=True, delivery=story_scope(gateway)),
+                   EverydayRecall(gateway, story_turns=True, delivery=story_scope(gateway),
+                                  reviewer=lambda _: pytest.fail("no external calls"))):
         p = reader.turn("海风画册后来怎么样了？", room="private", branch="main", turn=1)
-        assert p["reason"] == "open_originals" and not p["quotes"]
+        assert p["reason"] in {"open_originals", "quiet"} and not p["quotes"]

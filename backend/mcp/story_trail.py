@@ -9,7 +9,7 @@ from backend.memory.event_timeline import classify_mention_types
 from backend.memory.identity import can_read_record, visible_record_rowids_query
 from backend.memory.quote_window import starts_correction
 from backend.memory.records_v1 import _connect_readonly, _content_phase
-from .recall_packets import MAX_RECORD_ID_CHARS, _fits_brief, content_hash, json_bytes
+from .recall_packets import MAX_RECORD_ID_CHARS, _fits_brief, content_hash, has_locator, json_bytes
 
 
 _TOPIC = r'[\u3400-\u9fffA-Za-z0-9][\u3400-\u9fffA-Za-z0-9 _·-]{1,31}'
@@ -56,8 +56,7 @@ def _rows(conn, agent, topic, primary, origin):
             FROM records_v1 r WHERE {match} AND r.id IN ({scope})
             AND r.role IN ('user','assistant')
         )
-        SELECT h.total, r.id, r.record_id, r.content, r.created_at, r.role, r.source_kind,
-               r.source_ref, r.conversation_id, r.conflict_group_id, r.content_sha256
+        SELECT h.total, r.*
         FROM ranked h JOIN records_v1 r ON r.id=h.id
         WHERE CASE WHEN ? THEN h.n<=32
                    ELSE h.n<=8 OR h.n>h.total-8 OR h.n % max(1,(h.total+15)/16)=0 END
@@ -76,7 +75,7 @@ def _candidates(conn, rows, topic):
     for row in rows:
         source, room = row["source_kind"], row["conversation_id"]
         key = source, room
-        if row["conflict_group_id"]:
+        if row["conflict_group_id"] or not has_locator(dict(row)):
             blocked.add(key)
             continue
         memberships = {m[0] for m in conn.execute(
@@ -142,7 +141,7 @@ def _pick(group, cap, *, origin=False):
 def _correction(conn, agent, item):
     """A self-correction need not repeat the topic. Only point at an unambiguous next turn."""
     rows = conn.execute("""
-        SELECT DISTINCT b.id, b.record_id, b.content, b.content_sha256, b.role, b.conflict_group_id
+        SELECT DISTINCT b.*
         FROM records_v1 a JOIN records_v1_branch_memberships x ON x.record_rowid=a.id
         JOIN records_v1_branch_memberships y ON y.branch_id=x.branch_id AND y.position=x.position+1
         JOIN records_v1 b ON b.id=y.record_rowid AND b.conversation_id=a.conversation_id
@@ -154,8 +153,10 @@ def _correction(conn, agent, item):
     row = rows[0]
     rid = row["record_id"]
     if (row["role"] == item["role"] and not row["conflict_group_id"]
-            and starts_correction(row["content"]) and len(rid) <= MAX_RECORD_ID_CHARS
-            and json_bytes(rid) <= 512 and content_hash(row["content"]) == row["content_sha256"]):
+            and starts_correction(row["content"])):
+        if (not has_locator(dict(row)) or not 0 < len(rid) <= MAX_RECORD_ID_CHARS
+                or json_bytes(rid) > 512 or content_hash(row["content"]) != row["content_sha256"]):
+            raise ValueError("cannot trace the correction")
         return dict(record_id=rid, expected_content_sha256=row["content_sha256"])
 
 
@@ -198,9 +199,11 @@ def add_story_trail(packet, query, db_path, agent_id, limit, *, whole_group=Fals
                     if follow and follow["record_id"] not in ids:
                         item["possible_correction"] = follow
                 trail = dict(topic=topic, source_kind=source, status="candidate_mentions_only",
-                             exhaustive=False, same_event_confirmed=False, mentions=mentions,
+                             exhaustive=False, same_event_confirmed=False, same_person_confirmed=False,
+                             mentions=mentions,
                              notice="Message times only. Equal times are unordered. Room numbers are local aliases. "
-                                    "Check originals and corrections before linking events or inferring current status.")
+                                    "Shared names or topics do not establish identity. Check originals and corrections. "
+                                    "Leave uncertain links unresolved for human review.")
                 if _fits_brief({**packet, "story_trail": trail}):
                     packet["story_trail"] = trail
                 return

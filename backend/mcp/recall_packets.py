@@ -46,7 +46,8 @@ def content_hash(content: str) -> str:
     return hashlib.sha256(content.encode("utf-8")).hexdigest()
 
 
-def _fields(source: Mapping, names: tuple[str, ...], *, budget: int = 1_200) -> dict:
+def _fields(source: Mapping, names: tuple[str, ...], *, budget: int = 1_200,
+            field_budget: int = 512) -> dict:
     """Never silently shorten a provenance value into a different identifier."""
     result: dict = {}
     omitted = []
@@ -58,7 +59,7 @@ def _fields(source: Mapping, names: tuple[str, ...], *, budget: int = 1_200) -> 
             omitted.append(name)
             continue
         try:
-            fits = json_bytes(value) <= 512 and json_bytes({**result, name: value}) <= budget
+            fits = json_bytes(value) <= field_budget and json_bytes({**result, name: value}) <= budget
         except (ValueError, UnicodeError):
             fits = False
         if fits:
@@ -81,13 +82,27 @@ BRIEF_RECORD_FIELDS = (
 )
 
 
+LOCATOR_FIELDS = ("record_id", "source_kind", "conversation_id", "message_id", "branch_id")
+
+
 def record_metadata(record: Mapping) -> dict:
     result = _fields(record, RECORD_FIELDS, budget=3_000)
+    if any(key in record and key not in result for key in LOCATOR_FIELDS):
+        # Spend space on exact source coordinates before optional display fields.
+        # Never slice or hash a room/message ID into a different identifier.
+        ordered = LOCATOR_FIELDS + tuple(k for k in RECORD_FIELDS if k not in LOCATOR_FIELDS)
+        result = _fields(record, ordered, budget=3_000, field_budget=3_000)
     if "verified" in result:
         result["verified"] = bool(result["verified"])
     result["source_channel"] = source_channel_for_kind(record.get("source_kind"))
     result["content_phase"] = _content_phase(record.get("source_kind"), record.get("source_ref"))
     return result
+
+
+def has_locator(record: Mapping) -> bool:
+    metadata = record_metadata(record)
+    return all(isinstance(metadata.get(k), str) and metadata[k].strip()
+               and metadata[k] == record[k] for k in LOCATOR_FIELDS)
 
 
 def _preview(item, content, cues, width):

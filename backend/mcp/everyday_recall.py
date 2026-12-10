@@ -16,6 +16,7 @@ from backend.memory.recent_handoff import NO_LOOKUP, FORGOT
 from backend.memory.semantic_passages import PassageSearch
 from . import brief_dialogue as dialogue, semantic_notice, topic_notice
 from .story_trail import add_story_trail, story_topic
+from .delivery import DeliveryScope
 
 
 MAX_QUOTES = 3
@@ -63,7 +64,10 @@ def _reviewed(gateway, hint):
 class EverydayRecall:
     """One conversation. Local only unless the host explicitly supplies a reviewer."""
 
-    def __init__(self, gateway, *, search=None, semantic=None, reviewer=None, story_turns=False):
+    def __init__(self, gateway, *, search=None, semantic=None, reviewer=None, story_turns=False, delivery=None):
+        if delivery is not None and not isinstance(delivery, DeliveryScope):
+            raise ValueError("invalid delivery scope")
+        self.delivery = delivery
         self.story_turns = story_turns
         self.gateway = gateway
         self.chat = dialogue.BriefDialogue(gateway, semantic=semantic)
@@ -72,7 +76,7 @@ class EverydayRecall:
         self._last = None
 
     @classmethod
-    def local(cls, gateway, index, encoder, *, reviewer=None, story_turns=False):
+    def local(cls, gateway, index, encoder, *, reviewer=None, story_turns=False, delivery=None):
         search = PassageSearch(gateway.db_path, gateway.agent_id, index, encoder)
         semantic = None
         if gateway.reviewed_topic_index:
@@ -80,7 +84,13 @@ class EverydayRecall:
                 semantic = semantic_notice.ReviewedExchanges(gateway, encoder, complete_index=index)
             except _ERRORS:
                 pass  # A stale optional shelf cannot disable original searches.
-        return cls(gateway, search=search, semantic=semantic, reviewer=reviewer, story_turns=story_turns)
+        return cls(gateway, search=search, semantic=semantic, reviewer=reviewer,
+                   story_turns=story_turns, delivery=delivery)
+
+    def accepts(self, room, branch):
+        if self.delivery is None:
+            return not self.story_turns  # Legacy standalone rehearsal only. The host pipe requires binding.
+        return self.delivery.accepts(self.gateway, room, branch)
 
     def _story_turn(self, text):
         """Local opt-in. Keep the whole set or let the speaker open the originals."""
@@ -107,7 +117,8 @@ class EverydayRecall:
                 return held
             check_visible(quote["text"])
             quotes.append(quote)
-        return _result("story_mentions", quotes, same_event_confirmed=False, exhaustive=False)
+        return _result("story_mentions", quotes, same_event_confirmed=False, same_person_confirmed=False,
+                       exhaustive=False)
 
     def _review(self, text, result):
         """Filter only new leads. No model prose, IDs or offsets are trusted."""
@@ -173,6 +184,10 @@ class EverydayRecall:
 
     def ask(self, text, *, room, branch, turn, limit=5):
         """Deliberate search. Keep the independent brief intact, add at most two original leads."""
+        # A restricted host must not bypass its source list by requesting the raw manual brief.
+        if self.delivery is not None or not self.accepts(room, branch):
+            self.clear()
+            return _result("quiet", reason_for_hold="manual_search_separate")
         self._last = None
         compact = re.sub(r"\s+", "", text)
         if not compact or NO_LOOKUP.search(compact) or topic_notice._STOP.search(compact):
@@ -217,6 +232,23 @@ class EverydayRecall:
         return self._review(text, result)
 
     def turn(self, text, *, room, branch, turn, suppress_repeat=True):
+        if not self.accepts(room, branch):
+            self.clear()
+            return _result("quiet", reason_for_hold="destination_not_bound")
+        if self.delivery is None:
+            return self._turn(text, room=room, branch=branch, turn=turn, suppress_repeat=suppress_repeat)
+        # Never send snippets to a reviewer before checking source-room permissions.
+        if self.reviewer is None:
+            try:
+                result = self._turn(text, room=room, branch=branch, turn=turn, suppress_repeat=suppress_repeat)
+                if self.delivery.permits(self.gateway, result["quotes"]):
+                    return result
+            except _ERRORS:
+                pass
+        self.clear()
+        return _result("quiet", reason_for_hold="delivery_unavailable")
+
+    def _turn(self, text, *, room, branch, turn, suppress_repeat):
         """The host supplies every user utterance, including asides and topic changes."""
         scope = room, branch, self.gateway.agent_id, self.gateway.db_path, self.gateway.reviewed_topic_index
         last, self._last = self._last, None
