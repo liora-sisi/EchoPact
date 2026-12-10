@@ -25,6 +25,15 @@ def hint(text=NEW, **changes):
     return {**point, **changes}
 
 
+def test_partial_draft_retains_local_pointer_without_injecting_fragment(tmp_path):
+    run = runner(tmp_path)
+    result = run.run(QUERY, as_of=AS_OF, limit=1, summary_lookup=lambda q: hint(whole_turn_required=True))
+    audit = result["audit"]
+    assert audit["summary"] == "read_whole_turn"
+    assert audit["reserve"]["summary"] == core._pointer(hint())
+    assert [r["text"] for r in audit["selection"]["audit"]["seed"]["request"]["candidates"]] == [OLD]
+
+
 def test_summary_reopens_only_real_authorized_text_and_preserves_prefix(tmp_path):
     run = runner(tmp_path)
     before = run.run(QUERY, as_of=AS_OF, limit=1)

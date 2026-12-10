@@ -97,6 +97,10 @@ class PassageCaretaker:
                 point = summary_lookup(query)
                 if point is None:
                     audit["summary"] = "no_hint"
+                elif point.get("whole_turn_required"):
+                    _reopen(self.bridge.base.gateway, point, "summary", 1)
+                    audit["reserve"]["summary"] = _pointer(point)
+                    audit["summary"] = "read_whole_turn"
                 else:
                     seed, audit["summary"] = _append(self.bridge, seed, point, "summary")
                     if audit["summary"] == "full":

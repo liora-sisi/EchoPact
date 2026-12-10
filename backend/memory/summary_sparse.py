@@ -14,9 +14,11 @@ FIRST_SPARSE = "private-contiguous-event-trial-v9"
 EXPERIMENT = "private-contiguous-event-trial-v10"
 LAYERED = "private-contiguous-event-trial-v11"
 CONCISE = "private-contiguous-event-trial-v12"
+WHOLE_REPLY = "private-contiguous-event-trial-v13"
+CONCISE_EDITIONS = (CONCISE, WHOLE_REPLY)
 # The matched trial grew longer. Keep v9 as the default for fresh plans.
 EDITION = FIRST_SPARSE
-EDITIONS = (FIRST_SPARSE, EXPERIMENT, LAYERED, CONCISE)
+EDITIONS = (FIRST_SPARSE, EXPERIMENT, LAYERED, *CONCISE_EDITIONS)
 LINK = "echo-first-from-response-v1"
 PREVIEW_CHARS = 120
 SHORT = {
@@ -55,7 +57,7 @@ def configure(prepared, chars, *, edition=EDITION):
 
     visit(schema)
     prepared["sparse_schema"] = schema
-    if edition == CONCISE:
+    if edition in CONCISE_EDITIONS:
         # Give the writer a sentence-level target without changing the evidence
         # schema or truncating longer facts that need their qualifiers.
         budget = max(40, chars // 5)
@@ -67,6 +69,10 @@ def configure(prepared, chars, *, edition=EDITION):
             "保留辨识线索、重要感受、双方称呼、否定、时间、改口前后及最后一句的变化，必要时超出目标。"
             "逐条核对正文出处，设想和结果分开。文件名日期只作标识，不当发生日。"
             "真正影响结论的疑点仅写一次，不列未提到的事。别用用户、助手代替已知称呼。")
+        if edition == WHOLE_REPLY:
+            prepared["messages"][0]["content"] += (
+                "\n同一提问之后的可见过程文字和正文可能交替出现。按给定顺序读到下一次提问或末尾，"
+                "连起来理解，保留前文独有的重要信息和出处。中间的正文未必是结论，设想不能当成已发生。")
         return
     if edition == LAYERED:
         budget = ("短原文只留必要的一句，不扩写。" if chars <= PREVIEW_CHARS else

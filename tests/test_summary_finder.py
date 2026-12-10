@@ -25,6 +25,18 @@ def example(pilot, *, name="one", start=5, text="小鹿给雨伞画上星河，�
     return case
 
 
+def test_legacy_partial_hint_points_back_to_full_exchange(pilot):
+    gateway = pilot[0]
+    add_row(Path(gateway.db_path), 5, "今天画了什么？", role="user")
+    add_row(Path(gateway.db_path), 6, "下面是我猜的，等她确认。", phase="thoughts")
+    case = example(pilot, start=7)
+    with trial.room_snapshot(gateway) as view:
+        hit, = finder.compare(view, [case], ["小鹿雨伞的名字"])["suggestions"]
+        assert hit["whole_turn_required"]
+        assert [r["record_id"] for r in finder.linked_reply._read(view, hit, None)] == [
+            "fiction-5", "fiction-6", "fiction-7"]
+
+
 def test_only_originals_can_support_a_hint(pilot):
     gateway = pilot[0]
     case = example(pilot)

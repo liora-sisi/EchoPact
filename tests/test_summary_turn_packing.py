@@ -149,3 +149,31 @@ def test_private_break_and_legacy_preview_replay(tmp_path, monkeypatch):
         return [x["position"] for _, ms in stages for m in ms for x in m["links"].values()]
     assert select(True) == [*range(5), *range(10, 15)]
     assert select(False) == [i for i in range(15) if i != 7]
+
+
+def test_long_reply_has_its_own_window_and_keeps_old_cuts_replayable(tmp_path):
+    long = "u" + "fa" * 12
+    gateway = archive(tmp_path, TURN + long + TURN)
+    with trial.room_snapshot(gateway) as view:
+        row = dict(room=ROOM, history=dict(pending=35))
+        staged = backlog._select(view, [(row, None, set())], 35, ("history",), edition=trial.sparse.WHOLE_REPLY)
+    assert not row["exceptions"]
+    assert [m["selector"]["count"] for _, ms in staged for m in ms] == [5, 25, 5]
+    cabinet = tmp_path / "rooms"
+    stamp = batch.freeze(cabinet, gateway.agent_id, staged)
+    assert batch._preflight(gateway, cabinet, stamp)[0]["records"] == 35
+    selector = dict(source=SOURCE, room=ROOM, branch=BRANCH, start=5, count=25)
+    with pytest.raises(SummaryError, match="invalid_window_selector"):
+        trial.load_window(gateway, selector, edition=trial.sparse.CONCISE)
+    for start, count in [(0, 30), (5, 23), (6, 24)]:
+        with pytest.raises(SummaryError, match="extended_window_must_finish_reply"):
+            trial.load_window(gateway, dict(selector, start=start, count=count), edition=trial.sparse.WHOLE_REPLY)
+
+
+def test_whole_reply_still_respects_character_and_record_limit():
+    long = rows("u" + "fa" * 32)
+    assert not trial.closes_reply(long, SOURCE, edition=trial.sparse.WHOLE_REPLY)
+    long = long[:13]
+    long[4]["chars"] = trial.MAX_SOURCE_CHARS
+    counts = list(room._window_counts(long, SOURCE, trial.sparse.WHOLE_REPLY, closed_end=True))
+    assert sum(counts) == 13 and len(counts) > 1

@@ -45,6 +45,7 @@ JOINED_EDITION = "private-contiguous-event-trial-joined-v2"
 JOINED_EDITIONS = {FIRST_JOINED_EDITION, JOINED_EDITION}
 MAX_WINDOW_RECORDS = 8
 MAX_TURN_RECORDS = MAX_WINDOW_RECORDS + 2
+MAX_SINGLE_REPLY_RECORDS = 64
 MAX_JOINED_WINDOWS = 3
 SOURCE_KINDS = {"chatgpt-official-export-v1", "codex-app-server-v1"}
 MAX_SOURCE_CHARS = 8000
@@ -254,8 +255,16 @@ def room_snapshot(gateway):
         yield _RoomSnapshot(gateway, conn)
 
 
-def closes_reply(rows, source):
-    """Allow up to two folds to make room for the end of an already started reply."""
+def closes_reply(rows, source, *, edition=EDITION):
+    """Keep legacy cuts. Only the whole-reply edition can extend a single long exchange."""
+    if edition == sparse.WHOLE_REPLY and len(rows) > MAX_TURN_RECORDS:
+        # The extra positions are for a single interleaved exchange only.
+        if (source != "chatgpt-official-export-v1" or len(rows) > MAX_SINGLE_REPLY_RECORDS
+                or rows[0]["role"] != "user" or any(r["role"] != "assistant" for r in rows[1:])):
+            return False
+        phases = {_content_phase(source, r["source_ref"]) for r in rows[1:]}
+        return (phases <= PROCESS_PHASES | {"final_answer"} and bool(phases & PROCESS_PHASES)
+                and _content_phase(source, rows[-1]["source_ref"]) == "final_answer")
     if (source != "chatgpt-official-export-v1" or not MAX_WINDOW_RECORDS < len(rows) <= MAX_TURN_RECORDS
             or any(r["role"] != "assistant" for r in rows[MAX_WINDOW_RECORDS:])):
         return False
@@ -275,7 +284,7 @@ def load_window(gateway, selector, *, edition=EDITION, snapshot=None):
     source, room, branch, start, count = (selector[k] for k in ("source", "room", "branch", "start", "count"))
     max_count = MAX_WINDOW_RECORDS * MAX_JOINED_WINDOWS if edition in JOINED_EDITIONS else MAX_WINDOW_RECORDS
     if edition in TURN_EDITIONS:
-        max_count = MAX_TURN_RECORDS
+        max_count = MAX_SINGLE_REPLY_RECORDS if edition == sparse.WHOLE_REPLY else MAX_TURN_RECORDS
     if (source not in SOURCE_KINDS or any(not isinstance(x, str) or not 1 <= len(x) <= 300 for x in (room, branch))
             or type(count) is not int or not 1 <= count <= max_count
             or type(start) is not int or not 0 <= start <= min(2**63-9, 2**63-count)):
@@ -293,7 +302,7 @@ def load_window(gateway, selector, *, edition=EDITION, snapshot=None):
                     or not all(can_read_record(conn, gateway.agent_id, r["id"]) for r in rows)):
                 raise SummaryError("original_window_unavailable")
             if edition in TURN_EDITIONS and count > MAX_WINDOW_RECORDS and (
-                    not closes_reply(rows, source)
+                    not closes_reply(rows, source, edition=edition)
                     or not ends_turn(conn, gateway.agent_id, (branch, room, source), start + count - 1)):
                 raise SummaryError("extended_window_must_finish_reply")
         except IdentityError:

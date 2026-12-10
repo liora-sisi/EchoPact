@@ -664,6 +664,6 @@ def execute(gateway, cabinet, stamp, *, cumulative_limit, batch_limit, workers=3
         results.update(status["windows"])
         if progress:
             progress(dict(results))
-    if all(p["continuation"].get("writer_edition") == trial.sparse.CONCISE for p in plans):
+    if all(p["continuation"].get("writer_edition") in trial.sparse.CONCISE_EDITIONS for p in plans):
         return dict(windows=dict(results), disposition=_finish(gateway, cabinet, stamp, info, plans))
     return _screen(gateway, cabinet, stamp, info, plans)

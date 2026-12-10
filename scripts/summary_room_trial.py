@@ -125,6 +125,8 @@ def _window_counts(rows, source, edition, *, closed_end):
     turns = edition in trial.TURN_EDITIONS and source == 'chatgpt-official-export-v1'
     regular = trial.MAX_WINDOW_RECORDS
     maximum = trial.MAX_TURN_RECORDS if turns else regular
+    if turns and edition == sparse.WHOLE_REPLY:
+        maximum = trial.MAX_SINGLE_REPLY_RECORDS
     n = len(rows)
     protected = set()
     if turns:
@@ -139,7 +141,7 @@ def _window_counts(rows, source, edition, *, closed_end):
             if end - start > maximum or sum(r['chars'] for r in rows[start:end]) > trial.MAX_SOURCE_CHARS:
                 continue
             closed = closed_end if end == n else rows[end]['role'] == 'user'
-            if end - start <= regular or (closed and trial.closes_reply(rows[start:end], source)):
+            if end - start <= regular or (closed and trial.closes_reply(rows[start:end], source, edition=edition)):
                 protected.update(range(start + 1, end))
 
     offset = 0
@@ -154,7 +156,7 @@ def _window_counts(rows, source, edition, *, closed_end):
             if end - offset > regular:
                 if not (closed_end if end == n else rows[end]['role'] == 'user'):
                     continue
-                if not trial.closes_reply(rows[offset:end], source):
+                if not trial.closes_reply(rows[offset:end], source, edition=edition):
                     continue
             count = end - offset
         if not count:
@@ -647,7 +649,7 @@ def _inspect_room(gateway, directory, plan, *, observe=None, snapshot=None, assi
                 response = trial._read(case_dir / 'deepseek-final.json')['final']['final_content']
                 dialogue = (r['content'] for r in window[1] if trial.process_record_kind(r) is None)
                 sizes = sparse.measure(receipt['answer'], window[0]['source_chars'], len(response), dialogue=dialogue)
-                if window[0]['edition'] == sparse.CONCISE:
+                if window[0]['edition'] in sparse.CONCISE_EDITIONS:
                     # A hypothetical local layout is not a discount on the wire budget.
                     sizes.update(sparse.table_measure(receipt['answer']))
                     sizes.update(source_bytes=sum(len(r['content'].encode('utf-8')) for r in window[1]),

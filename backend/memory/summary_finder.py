@@ -6,6 +6,7 @@ from math import log
 import re
 
 from . import summary_window_trial as trial
+from . import linked_reply
 from .caretaker_summary import SummaryError
 from .quote_window import query_cues, quote_start, starts_correction
 from .reviewed_topics import _cues, _ordinary_plan
@@ -198,7 +199,9 @@ def compare(snapshot, cases, queries, *, include_draft=None, lookup_route=None):
             if distinctive:
                 clauses.append(distinctive)
         requirements.append((anchors, clauses))
+    sources = {}
     for window, receipt in inventory:
+        sources[receipt["window"]] = {link["record_id"] for link in window[0]["links"].values()}
         for terms, hits, (anchors, clauses) in zip(cues, matches, requirements, strict=True):
             if not _distinct(terms):
                 continue
@@ -229,7 +232,14 @@ def compare(snapshot, cases, queries, *, include_draft=None, lookup_route=None):
             by_record = {p["record_id"]: p for p in anchors.values()}
             context.append(next(iter(by_record.values())) if len(by_record) == 1 else None)
         else:
-            results.append(order[0][1])
+            point = order[0][1]
+            # A historical draft may know only the middle of an interleaved
+            # exchange. Keep the match as a local route back to the full turn.
+            turn = linked_reply._read(snapshot, point, None)
+            if turn and (turn[-1].get("ending") or
+                         any(r["record_id"] not in sources[point["window"]] for r in turn)):
+                point = dict(point, whole_turn_required=True)
+            results.append(point)
             context.append(None)
     return dict(checked=checked, skipped=skipped, suggestions=results, context_pointers=context,
                 split_groups=split_groups,
