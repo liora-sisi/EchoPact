@@ -7,12 +7,53 @@ import json
 import os
 import subprocess
 from pathlib import Path
+from threading import Timer
 
 from test_active_dialogue import pair, pilot, MENTION
 from test_story_trail import line, setup_archive, story_scope
 from backend.mcp.delivery import DeliveryScope
 from backend.mcp.everyday_recall import EverydayRecall
 from scripts.everyday_recall import host_lines
+
+
+def test_host_preview_and_save(pair, tmp_path):
+    scope = DeliveryScope.bind(pair[0], room="demo", branch="a",
+                               sources=[("chatgpt-official-export-v1", "fiction-room", "fiction-branch")])
+    _host(EverydayRecall(pair[0], delivery=scope), MENTION, tmp_path)
+
+
+def test_host_three_origins_and_save(tmp_path):
+    gateway = setup_archive(tmp_path, [
+        line("A", 1, "周五去取海风画册。"),
+        line("B", 2, "因为书店盘点，海风画册改到周六取。"),
+        line("C", 3, "海风画册已经拿回来了。"),
+    ])
+    _host(EverydayRecall(gateway, story_turns=True, delivery=story_scope(gateway, "demo", "a")),
+          "海风画册后来怎么样了？", tmp_path)
+
+
+def _host(reader, question, tmp_path):
+    """Private duplex pipe. Only the checked-in synthetic trials can enter this driver."""
+    module = Path(os.environ["ECHO_HOME_CONTEXT_MODULE"]).resolve(strict=True)
+    lab = Path(__file__).with_name("home_delivery_lab.mjs").resolve()
+    bridge = lab.parents[1] / "scripts" / "home_delivery.mjs"
+    files = [lab, bridge, module, module.with_name("turn.mjs"), module.with_name("vault.mjs"), tmp_path]
+    cmd = ["node", "--permission", *("--allow-fs-read=" + str(p) for p in files),
+           "--allow-fs-write=" + str(tmp_path), str(lab), module.as_uri(), question, "3", str(tmp_path / "lab-")]
+    with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=True, encoding="utf-8", cwd=tmp_path) as proc:
+        timeout = Timer(30, proc.kill)
+        timeout.start()
+        try:
+            for reply in host_lines(reader, proc.stdout):
+                proc.stdin.write(json.dumps(reply) + "\n")
+                proc.stdin.flush()
+            errors = proc.stderr.read()
+            assert proc.wait() == 0, errors[:1500]
+        finally:
+            timeout.cancel()
+            if proc.poll() is None:
+                proc.kill()
 
 
 def test_synthetic_home_request_and_failed_delivery(pair):

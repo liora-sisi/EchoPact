@@ -39,6 +39,7 @@ def host_lines(chat, lines):
         raise ValueError("a trusted delivery scope is required")
     host = ActiveDialogue(chat)
     pending = released = None
+    checked = False
     for line in lines:
         try:
             message = json.loads(line)
@@ -52,6 +53,18 @@ def host_lines(chat, lines):
                 if accepted:
                     pending = released = None
                 yield {"accepted": accepted}
+            elif set(message) == {"receipt", "room", "branch", "turn", "recheck"}:
+                # A preview was shown. Reopen the evidence just before dispatch,
+                # without disclosing a second copy or authorizing another send.
+                if (message.pop("recheck") is not True or not released
+                        or message["receipt"] != released or checked):
+                    yield {"permitted": False}
+                    continue
+                checked = True
+                allowed = host.confirm_target(**message)
+                if not allowed:
+                    released = None
+                yield {"permitted": allowed}
             elif set(message) == {"receipt", "room", "branch", "turn"}:
                 if not pending or pending["receipt"] != message["receipt"]:
                     yield {"permitted": False}
@@ -59,6 +72,7 @@ def host_lines(chat, lines):
                 offer, pending = pending, None
                 if host.confirm_target(**message):
                     released = offer["receipt"]
+                    checked = False
                     yield {"permitted": True, "offer": offer}
                 else:
                     yield {"permitted": False}

@@ -157,3 +157,24 @@ def test_disconnect_or_reset_prevents_late_release(reader):
     assert next(stream) == {"reset": True}
     assert next(stream) == {"permitted": False}
     assert list(host_lines(reader, [json.dumps(dict(receipt=token, **TARGET))])) == [{"permitted": False}]
+
+
+@pytest.mark.parametrize("change", ["none", "revoked", "room", "turn"])
+def test_preview_recheck_is_one_shot_and_never_repeats_quotes(reader, change):
+    def messages():
+        yield json.dumps(dict(text=QUERY, **TARGET))
+        yield json.dumps(dict(receipt=token, **TARGET))
+        target = dict(TARGET)
+        if change == "revoked":
+            reader.delivery = replace(reader.delivery, sources=frozenset({("synthetic_conversation", "A", "main")}))
+        elif change != "none":
+            target[change] = "another" if change == "room" else 2
+        for key in ("wrong", token, token):
+            yield json.dumps(dict(receipt=key, recheck=True, **target))
+        yield json.dumps(dict(receipt=token, delivered=True))
+
+    stream = host_lines(reader, messages())
+    token = next(stream)["receipt"]
+    assert len(next(stream)["offer"]["quotes"]) == 2
+    assert list(stream) == [{"permitted": False}, {"permitted": change == "none"},
+                            {"permitted": False}, {"accepted": change == "none"}]
