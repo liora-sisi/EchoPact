@@ -81,6 +81,10 @@ def _read(view, point, branch):
             return None
         row.update(content=text, source_kind=anchor["source_kind"])
         row["kind"] = trial.process_record_kind(row) or row["role"]
+    if rows[-1].get("ending"):
+        last = next((r for r in reversed(rows) if r["kind"] != "elapsed_time"), None)
+        if last and last["phase"] == "final_answer":
+            rows[-1].pop("ending")
     return rows
 
 

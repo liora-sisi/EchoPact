@@ -27,9 +27,9 @@ def test_transfer_rejected_even_on_legacy_readback(pilot, edition):
     assert batch.lookup_route(pilot[1], window, False, assessment) == ("original", "possible_actor_transfer", [])
     request = cli._request(window[2], "deepseek", "fixture")
     prompt = request["messages"][0]["content"]
-    assert ("只有原句有明确托付" in prompt) == (edition == trial.sparse.SPEAKER)
+    assert ("只有原句有明确托付" in prompt) == (edition in trial.sparse.SPEAKER_EDITIONS)
     assert ("逐条引 process_text" in prompt) == (edition == trial.sparse.WHOLE_REPLY)
-    assert ("speaker" in assessment[3]) == (edition == trial.sparse.SPEAKER)
+    assert ("speaker" in assessment[3]) == (edition in trial.sparse.SPEAKER_EDITIONS)
 
 
 @pytest.mark.parametrize("body,fact", [

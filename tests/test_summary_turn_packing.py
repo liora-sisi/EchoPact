@@ -26,7 +26,7 @@ def rows(pattern):
                  source_ref=f"fixture://{i}?phase={PHASES[kind]}") for i, kind in enumerate(pattern)]
 
 
-def archive(tmp_path, pattern):
+def archive(tmp_path, pattern, *, overrides=None):
     db = str(tmp_path / "exhibit.sqlite3")
     for agent in ("agt-owner", "agt-peer"):
         register_agent(agent, agent, actor="test", db_path=db)
@@ -34,7 +34,7 @@ def archive(tmp_path, pattern):
     for i, row in enumerate(rows(pattern)):
         records.append(dict(record_id=f"r{i}", source_kind=SOURCE, source_ref=row["source_ref"],
                             conversation_id=ROOM, role=row["role"], message_id=f"m{i}",
-                            content=f"展厅试用内容第{i}段。", verified=True, authority="official",
+                            content=(overrides or {}).get(i, f"展厅试用内容第{i}段。"), verified=True, authority="official",
                             created_at="2040-03-25T02:00:00Z", source_cutoff_at="2040-04-01T00:00:00Z",
                             conflict_group_id=None, branch_memberships=[dict(branch_id=BRANCH, position=i)]))
     package = tmp_path / "fiction.json"

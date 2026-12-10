@@ -120,7 +120,7 @@ def _prepare(snapshot, directory, source, room, rows, start, count, *, continuat
     return _publish_plan(directory, plan, manifests)
 
 
-def _window_counts(rows, source, edition, *, closed_end):
+def _window_counts(rows, source, edition, *, closed_end, view=None):
     """Plan within this disjoint range. Already frozen editions retain their exact cuts."""
     turns = edition in trial.TURN_EDITIONS and source == 'chatgpt-official-export-v1'
     regular = trial.MAX_WINDOW_RECORDS
@@ -141,7 +141,7 @@ def _window_counts(rows, source, edition, *, closed_end):
             if end - start > maximum or sum(r['chars'] for r in rows[start:end]) > trial.MAX_SOURCE_CHARS:
                 continue
             closed = closed_end if end == n else rows[end]['role'] == 'user'
-            if end - start <= regular or (closed and trial.closes_reply(rows[start:end], source, edition=edition)):
+            if end - start <= regular or (closed and trial.closes_reply(rows[start:end], source, edition=edition, view=view)):
                 protected.update(range(start + 1, end))
 
     offset = 0
@@ -156,7 +156,7 @@ def _window_counts(rows, source, edition, *, closed_end):
             if end - offset > regular:
                 if not (closed_end if end == n else rows[end]['role'] == 'user'):
                     continue
-                if not trial.closes_reply(rows[offset:end], source, edition=edition):
+                if not trial.closes_reply(rows[offset:end], source, edition=edition, view=view):
                     continue
             count = end - offset
         if not count:
@@ -172,7 +172,7 @@ def _stage(snapshot, source, room, rows, selection, *, edition=trial.EDITION, co
     closed_end = (len(rows) > trial.MAX_WINDOW_RECORDS and edition in trial.TURN_EDITIONS
                   and source == 'chatgpt-official-export-v1'
                   and ends_turn(snapshot.conn, snapshot.gateway.agent_id, (branch, room, source), rows[-1]['position']))
-    for window_count in _window_counts(rows, source, edition, closed_end=closed_end):
+    for window_count in _window_counts(rows, source, edition, closed_end=closed_end, view=snapshot):
         window_start = first + offset
         selector = dict(source=source, room=room, branch=branch, start=window_start, count=window_count)
         manifest, _, prepared = trial.load_window(snapshot.gateway, selector, edition=edition, snapshot=snapshot)

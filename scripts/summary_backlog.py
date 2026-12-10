@@ -110,7 +110,7 @@ def _count(view, past, cases):
     return rows, tasks, len(old.keys() - current.keys())
 
 
-def _fold_bounds(tree):
+def _fold_bounds(tree, *, view=None, edition=trial.EDITION):
     """Inclusive positions of each exchange with visible process text, per source branch."""
     bounds = {}
     for bid, path in tree.paths.items():
@@ -122,7 +122,7 @@ def _fold_bounds(tree):
             if (path[start]["role"] == "user" and
                     any(tree.identities[r["record_id"]][4] in trial.PROCESS_PHASES for r in path[start:end])):
                 # Keep a trailing aside local until the response has a confirmed ending.
-                complete = tree.identities[path[end - 1]["record_id"]][4] == "final_answer" and end > start + 1
+                complete = trial.ends_in_body(path[start:end], branch.SOURCE, edition=edition, view=view)
                 for pos in range(start, end):
                     bounds[bid, pos] = (start, end - 1) if complete else (-1, end - 1)
             start = end
@@ -192,14 +192,14 @@ def _select(view, tasks, limit, groups, *, skip_short=False, edition=trial.EDITI
             if len(wanted) != row[group]["pending"]:
                 raise SummaryError("summary_inventory_mismatch")
             revision = tree.revision()
-            bounds = _fold_bounds(tree) if whole_turns and edition in sparse.EDITIONS else None
+            bounds = _fold_bounds(tree, view=view, edition=edition) if whole_turns and edition in sparse.EDITIONS else None
             holds = row.setdefault("exceptions", [])
             for _, path in branch._segments(tree, wanted):
                 pos = 0
                 while limit and pos < len(path):
                     part = path[pos:pos+limit]
                     pos += len(part)
-                    for private, span in groupby(part, key=lambda r: batch.private_reference(view, r)):
+                    for private, span in groupby(part, key=lambda r: batch.hold_reference(view, r, edition)):
                         if private:
                             holds.extend(dict(branch=r["branch_id"], position=r["position"],
                                               reason="private_reference") for r in span)
@@ -231,7 +231,7 @@ def _verify_selection(staged, cases):
         raise SummaryError("previous_window_in_summary_batch")
 
 
-def inventory_plan(gateway, cabinet, *, edition=sparse.SPEAKER, progress=None):
+def inventory_plan(gateway, cabinet, *, edition=sparse.MASKED, progress=None):
     """Price and bind the remaining archive without claiming windows or funding calls."""
     if edition not in sparse.EDITIONS:
         raise SummaryError("unknown_batch_writer_edition")
@@ -412,6 +412,7 @@ def main(argv=None):
     whole.add_argument("--concise", action="store_true")
     whole.add_argument("--whole-reply", action="store_true")
     whole.add_argument("--speaker", action="store_true", help="Use the speaker-aware whole-reply writer.")
+    whole.add_argument("--masked", action="store_true", help="Mask links and email in the writer input.")
     plan = actions.add_parser("plan", help="Offline. Default is inventory only.")
     plan.add_argument("--previous-db", type=Path)
     plan.add_argument("--max-records", type=int, default=0)
@@ -458,7 +459,8 @@ def main(argv=None):
                                expected_batch=args.expected_batch)
     elif args.action == "whole-room":
         result = whole_room(gateway, cabinet, args.room, expected_batch=args.expected_batch,
-                            edition=sparse.SPEAKER if args.speaker else
+                            edition=sparse.MASKED if args.masked else
+                            sparse.SPEAKER if args.speaker else
                             sparse.WHOLE_REPLY if args.whole_reply else
                             sparse.CONCISE if args.concise else trial.EDITION)
     elif args.action == "plan":

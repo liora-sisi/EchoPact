@@ -16,13 +16,27 @@ from scripts import summary_review_sweep as sweep
 from scripts import summary_room_trial as room
 
 
-LOCAL_ONLY = re.compile(r"https?://|www\.|libfile_|file-[a-z0-9]{10,}|[\w.%+-]{1,64}@[\w.-]+\.[a-z]{2,}"
-                        r"|(?<!\d)1[3-9]\d{9}(?!\d)", re.I)
+LOCAL_ONLY = trial.summary_redaction.LOCAL_ONLY
 
 
 def private_reference(view, row):
     body = view.conn.execute("SELECT content FROM records_v1 WHERE id=?", (row["id"],)).fetchone()[0]
     return bool(LOCAL_ONLY.search(body))
+
+
+def hold_reference(view, row, edition):
+    if edition != trial.sparse.MASKED:
+        return private_reference(view, row)
+    text = view.conn.execute("SELECT content FROM records_v1 WHERE id=?", (row["id"],)).fetchone()[0]
+    if trial.SECRET_MARKER.search(text):
+        return True
+    try:
+        for start, end, kind in trial.summary_redaction.pieces(text):
+            if not kind:
+                trial.summary_redaction.check_visible(text[start:end])
+    except SummaryError:
+        return True
+    return False
 
 
 # Local inspection only. Never substitute this projection into a frozen writer request.
@@ -206,9 +220,9 @@ def _preflight(gateway, cabinet, stamp, *, for_run=False):
                 previous = key
             start, count = plan["selection"]["start"], plan["records"]
             rows = tree.paths.get(plan["branch"], [])[start:start+count]
-            if len(rows) != count or not rows or any(private_reference(view, row) for row in rows):
-                raise SummaryError("summary_batch_sources_changed")
             edition = plan["continuation"].get("writer_edition", trial.DISPLAY_EDITION)
+            if len(rows) != count or not rows or any(hold_reference(view, row, edition) for row in rows):
+                raise SummaryError("summary_batch_sources_changed")
             expected, manifests = segment(view, key, tree, rows, revision, edition=edition)
             if expected != plan:
                 raise SummaryError("summary_batch_sources_changed")

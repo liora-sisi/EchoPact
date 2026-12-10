@@ -21,6 +21,7 @@ from . import summary_event_author_v5 as author
 from . import summary_event_booklet as book
 from . import summary_sparse as sparse
 from . import summary_speaker
+from . import summary_redaction
 from .caretaker_summary import SummaryError
 from .caretaker_summary_v2 import _explicit_dates
 from .identity import IdentityError, can_read_record
@@ -256,7 +257,23 @@ def room_snapshot(gateway):
         yield _RoomSnapshot(gateway, conn)
 
 
-def closes_reply(rows, source, *, edition=EDITION):
+def ends_in_body(rows, source, *, edition=EDITION, view=None):
+    """Ignore only verified duration badges immediately following a real answer."""
+    for row in reversed(rows):
+        phase = _content_phase(source, row["source_ref"])
+        if row["role"] != "assistant":
+            return False
+        if phase == "final_answer":
+            return True
+        if edition != sparse.MASKED or view is None or phase != "reasoning_recap":
+            return False
+        body = view.conn.execute("SELECT content FROM records_v1 WHERE id=?", (row["id"],)).fetchone()[0]
+        if process_record_kind(dict(source_kind=source, role="assistant", phase=phase, content=body)) != "elapsed_time":
+            return False
+    return False
+
+
+def closes_reply(rows, source, *, edition=EDITION, view=None):
     """Keep legacy cuts. Only the whole-reply edition can extend a single long exchange."""
     if edition in sparse.WHOLE_EDITIONS and len(rows) > MAX_TURN_RECORDS:
         # The extra positions are for a single interleaved exchange only.
@@ -265,7 +282,7 @@ def closes_reply(rows, source, *, edition=EDITION):
             return False
         phases = {_content_phase(source, r["source_ref"]) for r in rows[1:]}
         return (phases <= PROCESS_PHASES | {"final_answer"} and bool(phases & PROCESS_PHASES)
-                and _content_phase(source, rows[-1]["source_ref"]) == "final_answer")
+                and ends_in_body(rows, source, edition=edition, view=view))
     if (source != "chatgpt-official-export-v1" or not MAX_WINDOW_RECORDS < len(rows) <= MAX_TURN_RECORDS
             or any(r["role"] != "assistant" for r in rows[MAX_WINDOW_RECORDS:])):
         return False
@@ -274,7 +291,7 @@ def closes_reply(rows, source, *, edition=EDITION):
         return False
     phases = [_content_phase(source, r["source_ref"]) for r in rows if r["role"] == "assistant"]
     folds = sum(p in ("thoughts", "reasoning_recap") for p in phases)
-    return phases[-1] in (None, "final_answer") and len(rows) - folds <= MAX_WINDOW_RECORDS
+    return (phases[-1] is None or ends_in_body(rows, source, edition=edition, view=view)) and len(rows) - folds <= MAX_WINDOW_RECORDS
 
 
 def load_window(gateway, selector, *, edition=EDITION, snapshot=None):
@@ -303,7 +320,7 @@ def load_window(gateway, selector, *, edition=EDITION, snapshot=None):
                     or not all(can_read_record(conn, gateway.agent_id, r["id"]) for r in rows)):
                 raise SummaryError("original_window_unavailable")
             if edition in TURN_EDITIONS and count > MAX_WINDOW_RECORDS and (
-                    not closes_reply(rows, source, edition=edition)
+                    not closes_reply(rows, source, edition=edition, view=view)
                     or not ends_turn(conn, gateway.agent_id, (branch, room, source), start + count - 1)):
                 raise SummaryError("extended_window_must_finish_reply")
         except IdentityError:
@@ -327,9 +344,10 @@ def load_window(gateway, selector, *, edition=EDITION, snapshot=None):
             links[alias] = {"record_id": row["record_id"], "sha256": row["content_sha256"],
                             "position": row["position"], "role": row["role"], "phase": phase}
     prepared = book._encode_window(records)
+    date_rows = summary_redaction.redact(prepared, records) if edition == sparse.MASKED else records
     evidence_author.bind_evidence(prepared, records)
-    dates = date_author.date_catalog(records, prepared["catalog"])
-    cutoffs = _coverage_dates(records, prepared["catalog"], dates) if edition in {CUTOFF_EDITION, *TURN_EDITIONS} else {}
+    dates = date_author.date_catalog(date_rows, prepared["catalog"])
+    cutoffs = _coverage_dates(date_rows, prepared["catalog"], dates) if edition in {CUTOFF_EDITION, *TURN_EDITIONS} else {}
     if edition != FIRST_EDITION:
         bodies = {row["record_id"]: row["content"] for row in records}
         dates = {tid: entry for tid, entry in dates.items()
@@ -339,7 +357,7 @@ def load_window(gateway, selector, *, edition=EDITION, snapshot=None):
     prepared = _with_cutoffs(prepared, cutoffs)
     if edition in BRIEF_EDITIONS:
         process_rule = ("逐条读 process_text，有独有信息才写入并引用，纯操作标题留在原文"
-                        if edition == sparse.SPEAKER else "逐条引 process_text")
+                        if edition in sparse.SPEAKER_EDITIONS else "逐条引 process_text")
         prepared["messages"][0]["content"] += (
             "\nrecorded_at、leading_clock 和落款另存，不要把它们的日期抄到事实或 uncertainties。"
             "事件日期只看正文，未说明就留空。"
@@ -410,6 +428,8 @@ def load_window(gateway, selector, *, edition=EDITION, snapshot=None):
     for entry in payload["date_catalog"].values():
         del entry["quote"]
     prepared["messages"][1]["content"] = json.dumps(payload, ensure_ascii=False)
+    if edition == sparse.MASKED:
+        summary_redaction.check_visible(prepared["messages"][1]["content"])
     if edition in sparse.EDITIONS:
         sparse.configure(prepared, sum(r["chars"] for r in rows), edition=edition)
     manifest = {"edition": edition, "selector": selector, "principal": gateway.agent_id,
@@ -628,7 +648,7 @@ def _assess(window, receipt):
         if _event_uses_clock(body, entry["date_start"]):
             diagnostics["date"].append({"code": "message_clock_used_as_event_date",
                                         "item_id": entry["item_id"], "date_ref": entry["date_ref"]})
-    if manifest["edition"] == sparse.SPEAKER:
+    if manifest["edition"] in sparse.SPEAKER_EDITIONS:
         diagnostics["speaker"] = summary_speaker.warnings(
             receipt["answer"], records, prepared["catalog"], process_record_kind)
     eligible = projected["status"] == "ok" and not any(diagnostics.values())
