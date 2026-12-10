@@ -1,0 +1,2 @@
+# Preserve the exact bytes of each historical Git blob on every platform.
+*.txt -text whitespace=-blank-at-eol

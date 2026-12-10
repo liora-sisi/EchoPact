@@ -1,16 +1,17 @@
 # Echo Pact 当前文档导航
 
-更新于 2026-12-03。生产链是原始记录与 SQLite FTS5 的只读、有界召回。
-根 README 中保留的情感坐标、向量和主动浮现描述属于 legacy 原型，不能据此
-推断当前 records-v1 已经具备语义小管家。records-v2 是交换包格式，生产表名
-和召回协议仍沿用 records-v1，两者不是互斥版本。
+入口说明更新于 2026-12-10。正式只读查询以原始记录和 SQLite FTS5 为基础。
+本机另有向量补查、摘要标题和自然召回试验，各入口的实际进度见[当前路线图](CARETAKER_ROADMAP.md)。
+records-v2 是交换包格式，生产表名和召回协议仍沿用 records-v1。
+下方各专题保留了阶段记录，复现旧版本时留意日期。
 
 ## 先看什么
 
 | 目的 | 入口 |
 |---|---|
 | 当前架构与运行方式 | [根 README](../README.md) |
-| 外置大脑下一段先做什么，换房怎样试用 | [12 月 3 日施工顺序](EXTERNAL_BRAIN_CONTINUITY_REVIEW.md#12-月-3-日排定的施工顺序) |
+| 聊天中自然想起、换房试用与递交确认 | [外置大脑的连续性](EXTERNAL_BRAIN_CONTINUITY_REVIEW.md#主动浮现与递交确认) |
+| 保长的原稿、早期蓝图和换页前的两份长稿 | [历版首页](history/README.md) |
 | 小管家、派生记忆的阶段与验收门 | [CARETAKER_ROADMAP.md](CARETAKER_ROADMAP.md) |
 | 摘要怎样帮忙查找、展开和核对原文 | [SUMMARY_FIRST_INTEGRATION_PLAN.md](SUMMARY_FIRST_INTEGRATION_PLAN.md) |
 | 摘要门牌、事实和原话分层；生活/工程差异、模型同题验收 | [SUMMARY_CONTRACT.md](SUMMARY_CONTRACT.md) |
