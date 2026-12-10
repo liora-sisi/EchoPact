@@ -102,14 +102,14 @@ def test_deepseek_parent_raise_preserves_old_reservations_and_child_ceiling(tmp_
                prior_reserved_usd="19", reservations=[dict(run_id="before", reserved_usd="1")])
     trial._publish(path, old)
     digest = trial.fingerprint(plan)
-    for cap, amount in (("90.01", "1"), ("90", "20.01")):
+    for cap, amount in (("110.01", "1"), ("110", "20.01")):
         with pytest.raises(SummaryError, match="room_exceeds"):
             room.fund(folder, digest, path, cumulative_limit=Decimal(cap), room_limit=Decimal(amount))
     assert trial._read(path) == old
     for _ in range(2):
-        room.fund(folder, digest, path, cumulative_limit=Decimal(90), room_limit=Decimal(1))
+        room.fund(folder, digest, path, cumulative_limit=Decimal(110), room_limit=Decimal(1))
     with room.DeepSeekRoomLedger(path) as ledger:
-        assert ledger.limit == 90 and ledger.total == 20 + Decimal(plan["reserved_usd"])
+        assert ledger.limit == 110 and ledger.total == 20 + Decimal(plan["reserved_usd"])
         assert ledger.data["reservations"][:-1] == old["reservations"]
     other = tmp_path / "other.json"
     trial._publish(other, {**old, "provider": "openai"})

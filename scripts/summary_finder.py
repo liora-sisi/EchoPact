@@ -17,10 +17,7 @@ def inspect(gateway, cabinet, stamp, questions):
     cases = [room.window_dir(cabinet / ref["trial"], job["start"])
              for ref, plan in zip(info["segments"], plans, strict=True) for job in plan["jobs"]]
     with trial.room_snapshot(gateway) as view:
-        def include(case, window, revised, receipt):
-            return batch.eligible_route(case, window, revised, receipt)[0] != "original"
-
-        return finder.compare(view, cases, questions, include_draft=include)
+        return finder.compare(view, cases, questions, lookup_route=batch.lookup_route)
 
 
 def main():
@@ -35,6 +32,7 @@ def main():
     if not args.show_originals:
         result["suggestions"] = [bool(item) for item in result["suggestions"]]
         result["context_pointers"] = [bool(item) for item in result["context_pointers"]]
+        result["process_pointers"] = [bool(item) for item in result["process_pointers"]]
     print(json.dumps(result, ensure_ascii=False))
 
 

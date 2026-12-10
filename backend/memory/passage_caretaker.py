@@ -13,6 +13,7 @@ from .semantic_caretaker_pipeline import _seed
 from .semantic_passages import PassageSearch, _STOP
 from .semantic_shadow import SemanticError, file_digest
 from .semantic_shortlist import ShortlistBridge
+from .summary_window_trial import PROCESS_PHASES
 
 
 def question_guard(query, as_of):
@@ -64,7 +65,8 @@ class PassageCaretaker:
         self.bridge = ShortlistBridge(db_path, agent_id, source_sha256=file_digest(db_path))
         self.search = PassageSearch(db_path, agent_id, index_path, encoder)
 
-    def run(self, query, *, as_of, limit=10, summary_lookup=None, shortlister=None, reviewer=None):
+    def run(self, query, *, as_of, limit=10, summary_lookup=None, process_lookup=None,
+            shortlister=None, reviewer=None):
         if type(limit) is not int or not 1 <= limit <= 10:
             raise SemanticError("invalid_passage_limit")
         guard = question_guard(query, as_of)
@@ -102,6 +104,22 @@ class PassageCaretaker:
                             audit["reserve"]["summary"] = pointer
             except Exception:
                 audit["summary"] = "unavailable"
+        # An aside is an independent reading path, never a body card or a
+        # model judgment. A match may also exist in a whole-group fallback.
+        if process_lookup is not None:
+            try:
+                point = process_lookup(query)
+                if point is not None:
+                    pointer = _pointer(point)
+                    if not pointer["expected_content_sha256"] or not 4 <= pointer["length"] <= 120:
+                        raise SemanticError("invalid_process_pointer")
+                    page = self.bridge.base.gateway.expand(pointer)
+                    if (page["record"]["role"] != "assistant" or page["record"]["content_phase"] not in PROCESS_PHASES
+                            or len(page["content"]) != pointer["length"] or page["content"] not in query):
+                        raise SemanticError("invalid_process_pointer")
+                    audit["reserve"]["process"] = pointer
+            except Exception:
+                audit["process_unavailable"] = True
         selected = self.bridge.run(seed, shortlister=shortlister, reviewer=reviewer)
         audit["selection"] = selected
         result["status"] = selected["status"]

@@ -97,7 +97,29 @@ def _rank(window, answer, cues, frequency, count, required, clauses):
                                  expected_content_sha256=link["sha256"], offset=start, length=len(preview))
 
 
-def compare(snapshot, cases, queries, *, include_draft=None):
+def _process_targets(queries, cues):
+    targets = _phrase_targets(queries, cues)
+    for i, (query, terms) in enumerate(zip(queries, cues, strict=True)):
+        # A literal fragment may contain common words suppressed by the cue
+        # tokenizer. Check the complete string before considering loose pieces.
+        if terms and re.fullmatch(r"[\u3400-\u9fff]{6,120}", query):
+            targets.setdefault(query[:4], set()).add((i, query))
+    return targets
+
+
+def _process_pointer(query, hits):
+    """Only an unambiguous literal location, never a claim about an event."""
+    if query in hits:
+        hits = {query: hits[query]}
+    unique = [next(iter(refs.values())) for refs in hits.values() if len(refs) == 1]
+    if not unique:
+        return None
+    best = max(score for score, _ in unique)
+    records = {p["record_id"]: p for score, p in unique if score == best}
+    return next(iter(records.values())) if len(records) == 1 else None
+
+
+def compare(snapshot, cases, queries, *, include_draft=None, lookup_route=None):
     """Evaluate a bounded set in one read transaction. Never return draft prose as proof."""
     if not 1 <= len(queries) <= 64 or any(not isinstance(q, str) or not 1 <= len(q) <= 500 for q in queries):
         raise SummaryError("invalid_summary_questions")
@@ -107,7 +129,10 @@ def compare(snapshot, cases, queries, *, include_draft=None):
             else set() for q in queries]
     matches = [{} for _ in queries]
     phrases = _phrase_targets(queries, cues)
+    process_phrases = _process_targets(queries, cues)
     original_hits = [{} for _ in queries]
+    process_hits = [{} for _ in queries]
+    split_groups = 0
     checked = 0
     skipped = 0
     inventory = []
@@ -120,7 +145,11 @@ def compare(snapshot, cases, queries, *, include_draft=None):
         window = trial.current(snapshot.gateway, case, snapshot=snapshot)
         relevant = False
         for r in window[1]:
-            if trial.process_record_kind(r) is not None:
+            kind = trial.process_record_kind(r)
+            if kind is not None:
+                if kind == "process_text" and process_phrases:
+                    link = window[0]["links"][r["record_id"]]
+                    _index_original(r["content"], link, process_phrases, cues, process_hits)
                 continue
             link = window[0]["links"][r["record_id"]]
             if phrases:
@@ -136,13 +165,19 @@ def compare(snapshot, cases, queries, *, include_draft=None):
             skipped += 1
             continue
         try:
-            receipt, _, _, _, ok = trial.checked_answer(case, window, revised=revised)
+            assessment = trial.checked_answer(case, window, revised=revised)
+            receipt, _, _, _, ok = assessment
+            partial = False
+            if lookup_route is not None:
+                route, _, aliases = lookup_route(case, window, revised, assessment)
+                ok, partial = route != "original", bool(aliases)
         except SummaryError:
             ok = False
         if not ok or (include_draft and not include_draft(case, window, revised, receipt)):
             skipped += 1
             continue
         checked += 1
+        split_groups += int(partial)
         if relevant:
             # Do not keep prompts, schemas, or attachments for the ranking pass.
             slim = ({"links": window[0]["links"]}, window[1], {"catalog": window[2]["catalog"]})
@@ -197,4 +232,6 @@ def compare(snapshot, cases, queries, *, include_draft=None):
             results.append(order[0][1])
             context.append(None)
     return dict(checked=checked, skipped=skipped, suggestions=results, context_pointers=context,
+                split_groups=split_groups,
+                process_pointers=[_process_pointer(q, hits) for q, hits in zip(queries, process_hits)],
                 original_recall_required=True, semantic_approval_granted=False)

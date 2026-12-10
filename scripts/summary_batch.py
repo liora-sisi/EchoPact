@@ -404,26 +404,45 @@ def _disposition(case, window):
     """Decide whether to keep an isolated candidate. Never issue a review."""
     revised = (case / "revised-answer.json").is_file()
     if not revised and not (case / "first-answer.json").is_file():
-        return "original", "no_draft"
+        return "original", "no_draft", []
     try:
-        receipt, _, _, diagnostics, eligible = trial.checked_answer(case, window, revised=revised)
+        assessment = trial.checked_answer(case, window, revised=revised)
     except SummaryError:
-        return "original", "invalid_draft"
+        return "original", "invalid_draft", []
+    return lookup_route(case, window, revised, assessment)
+
+
+def lookup_route(case, window, revised, assessment):
+    """Split uncited process originals only for local lookup. Never clear audit gaps."""
+    receipt, audit, _, diagnostics, eligible = assessment
+    supplement = []
     if not eligible:
         if all(trial.process_record_kind(r) for r in window[1]):
-            return "original", "process_only"
+            return "original", "process_only", []
         if any(v for k, v in diagnostics.items() if k != "uncited_records"):
-            return "original", "fact_or_structure"
-        return "original", "missing_source" if diagnostics["uncited_records"] else "insufficient"
-    return eligible_route(case, window, revised, receipt)
+            return "original", "fact_or_structure", []
+        missing = diagnostics["uncited_records"]
+        if not missing or audit["draft"]["status"] != "ok":
+            return "original", "insufficient", []
+        supplement = [r for r in window[1] if r["record_id"] in missing
+                      and trial.process_record_kind(r) == "process_text"]
+        if len(supplement) != len(missing):
+            return "original", "missing_source", []
+    # A long aside must not make an overlong body appear to save space.
+    chars = window[0]["source_chars"] - sum(len(r["content"]) for r in supplement)
+    route, reason = eligible_route(case, window, revised, receipt, chars=chars)
+    if route == "original":
+        return route, reason, []
+    return ("candidate" if supplement else route), reason, [r["record_id"] for r in supplement]
 
 
-def eligible_route(case, window, revised, receipt):
+def eligible_route(case, window, revised, receipt, *, chars=None):
     """Apply review and length policy after the mechanical checks pass."""
     review = case / ("revision-review.json" if revised else "review.json")
     if review.exists() and not room.review_queue._credit(case, window):
         return "original", "failed_review"
-    chars = window[0]["source_chars"]
+    if chars is None:
+        chars = window[0]["source_chars"]
     sizes = trial.sparse.measure(receipt["answer"], chars, 0)
     if chars <= trial.sparse.PREVIEW_CHARS:
         return "original", "short_source"
@@ -436,16 +455,17 @@ def eligible_route(case, window, revised, receipt):
             "over_40" if check["band"] == "over_40" else None)
 
 
-def _finish(gateway, cabinet, stamp, info, plans):
+def _finish(gateway, cabinet, stamp, info, plans, *, replay=False):
     """One local pass. Terminal quality failures never enqueue another model call."""
     groups, records, reasons = Counter(), Counter(), Counter()
-    exceptions, advisories = [], []
+    exceptions, advisories, supplements = [], [], []
     with trial.room_snapshot(gateway) as view:
         for ref, plan in zip(info["segments"], plans, strict=True):
             child = cabinet / ref["trial"]
             for job in plan["jobs"]:
                 case, window = room._current_job(gateway, child, plan, job, snapshot=view)
                 result = case / "room-result.json"
+                supplement = []
                 if not result.is_file():
                     route, reason = "unfinished", "attempt_only" if attempted(case) else "pending"
                 else:
@@ -454,10 +474,15 @@ def _finish(gateway, cabinet, stamp, info, plans):
                         raise SummaryError("room_result_mismatch")
                     if saved["state"] not in {"needs_source_review", "requires_repair", "attempt_without_answer"}:
                         raise SummaryError("unknown_room_result")
-                    _triage_one(case, window, save=True)
-                    route, reason = _disposition(case, window)
+                    if not replay:
+                        _triage_one(case, window, save=True)
+                    route, reason, supplement = _disposition(case, window)
                 groups[route] += 1
-                records[route] += job["count"]
+                records[route] += job["count"] - len(supplement)
+                if supplement:
+                    records["process_original"] += len(supplement)
+                    supplements.append(dict(trial=ref["trial"], start=job["start"], count=job["count"],
+                                            window=job["window"], aliases=supplement))
                 if route in {"reviewed", "candidate"} and reason:
                     advisories.append(dict(trial=ref["trial"], start=job["start"], count=job["count"],
                                            window=job["window"], route=route, reason=reason))
@@ -472,6 +497,9 @@ def _finish(gateway, cabinet, stamp, info, plans):
     totals["advisories"] = dict(Counter(x["reason"] for x in advisories))
     report = dict(schema="echo-summary-disposition-v2", batch=stamp, totals=totals,
                   exceptions=exceptions, advisories=advisories)
+    if supplements:
+        totals["split_groups"] = len(supplements)
+        report.update(schema="echo-summary-disposition-v3", supplements=supplements)
     digest = trial.fingerprint(report)
     path = cabinet / f"disposition-{digest}.json"
     if not trial._publish(path, report) and trial._read(path) != report:
@@ -479,21 +507,23 @@ def _finish(gateway, cabinet, stamp, info, plans):
     return dict(totals, report=digest)
 
 
-def finish(gateway, cabinet, stamp):
-    return _finish(gateway, cabinet, stamp, *_preflight(gateway, cabinet, stamp))
+def finish(gateway, cabinet, stamp, *, replay=False):
+    """Replay publishes a new immutable report only, never revises an existing draft."""
+    return _finish(gateway, cabinet, stamp, *_preflight(gateway, cabinet, stamp), replay=replay)
 
 
-def original_from_report(gateway, cabinet, digest, position):
+def original_from_report(gateway, cabinet, digest, position, *, process=False):
     """Reopen one fallback group from the authenticated archive, never from a draft."""
     if not re.fullmatch("[a-f0-9]{64}", digest):
         raise SummaryError("invalid_disposition")
     report = trial._read(cabinet / f"disposition-{digest}.json")
+    entries = report.get("supplements" if process else "exceptions", [])
     if (trial.fingerprint(report) != digest or report["schema"] not in {
-            "echo-summary-disposition-v1", "echo-summary-disposition-v2"}
-            or type(position) is not int or not 0 <= position < len(report["exceptions"])):
+            "echo-summary-disposition-v1", "echo-summary-disposition-v2", "echo-summary-disposition-v3"}
+            or type(position) is not int or not 0 <= position < len(entries)):
         raise SummaryError("invalid_disposition")
-    row = report["exceptions"][position]
-    if row["route"] != "original":
+    row = entries[position]
+    if not process and row["route"] != "original":
         raise SummaryError("not_an_original_fallback")
     stamp = report["batch"]
     if not re.fullmatch("[a-f0-9]{64}", stamp):
@@ -511,6 +541,12 @@ def original_from_report(gateway, cabinet, digest, position):
         for job in plan["jobs"]:
             if all(row[key] == job[key] for key in ("start", "count", "window")):
                 _, window = room._current_job(gateway, child, plan, job)
+                if process:
+                    rows = [r for r in window[1] if r["record_id"] in row["aliases"]
+                            and trial.process_record_kind(r) == "process_text"]
+                    if not rows or [r["record_id"] for r in rows] != row["aliases"]:
+                        raise SummaryError("invalid_disposition")
+                    return rows
                 return window[1]
     raise SummaryError("invalid_disposition")
 
