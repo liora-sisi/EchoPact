@@ -193,7 +193,7 @@ def locate(gateway, questions, *, as_of):
         raise SummaryError("invalid_question_count")
     cues = [finder.query_cues(q) if question_guard(q, as_of)["decision"] == "eligible" else set()
             for q in questions]
-    wanted = finder._process_targets(questions, cues)
+    wanted = finder._literal_targets(questions, cues)
     hits = [{} for _ in questions]
     if not wanted:
         return [None] * len(questions)

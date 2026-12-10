@@ -48,7 +48,7 @@ def test_book_keeps_whole_original_once_across_branches_and_checks_authority(pri
 def test_literal_tail_beats_repeated_prefix_but_does_not_choose_between_duplicates():
     q = "蓝莓花店有新想法"
     cues = [{"蓝莓", "花店", "想法"}]
-    targets = lookup._process_targets([q], cues)
+    targets = lookup._literal_targets([q], cues)
     hits = [{}]
     for rid, text in [("a", "蓝莓花店却在装修"), ("b", "别处" + q)]:
         lookup._index_original(text, dict(record_id=rid, sha256="a"*64), targets, cues, hits)

@@ -98,7 +98,7 @@ def _rank(window, answer, cues, frequency, count, required, clauses):
                                  expected_content_sha256=link["sha256"], offset=start, length=len(preview))
 
 
-def _process_targets(queries, cues):
+def _literal_targets(queries, cues):
     targets = _phrase_targets(queries, cues)
     for i, (query, terms) in enumerate(zip(queries, cues, strict=True)):
         # A literal fragment may contain common words suppressed by the cue
@@ -129,8 +129,8 @@ def compare(snapshot, cases, queries, *, include_draft=None, lookup_route=None):
     cues = [query_cues(q) if _ordinary_plan(q) and not re.search(r"还是|或者|究竟哪|到底哪", q)
             else set() for q in queries]
     matches = [{} for _ in queries]
-    phrases = _phrase_targets(queries, cues)
-    process_phrases = _process_targets(queries, cues)
+    # Both halves need the same literal fallback, but keep their matches separate.
+    phrases = _literal_targets(queries, cues)
     original_hits = [{} for _ in queries]
     process_hits = [{} for _ in queries]
     split_groups = 0
@@ -148,9 +148,9 @@ def compare(snapshot, cases, queries, *, include_draft=None, lookup_route=None):
         for r in window[1]:
             kind = trial.process_record_kind(r)
             if kind is not None:
-                if kind == "process_text" and process_phrases:
+                if kind == "process_text" and phrases:
                     link = window[0]["links"][r["record_id"]]
-                    _index_original(r["content"], link, process_phrases, cues, process_hits)
+                    _index_original(r["content"], link, phrases, cues, process_hits)
                 continue
             link = window[0]["links"][r["record_id"]]
             if phrases:

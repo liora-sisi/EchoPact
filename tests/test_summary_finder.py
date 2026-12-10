@@ -37,6 +37,27 @@ def test_legacy_partial_hint_points_back_to_full_exchange(pilot):
             "fiction-5", "fiction-6", "fiction-7"]
 
 
+def test_body_and_fold_keep_literal_clues_even_when_common_words_are_filtered(pilot):
+    gateway, root, scope = pilot
+    text = "你说我画的雨伞"
+    add_row(Path(gateway.db_path), 5, "画好了吗？", role="user")
+    add_row(Path(gateway.db_path), 6, text + "有颜色了吗？", phase="thoughts")
+    add_row(Path(gateway.db_path), 7, "后来" + text + "很好看。")
+    add_row(Path(gateway.db_path), 8, text + "收起来了吗？", role="user")
+    first, next_case = root.parent / "first-turn", root.parent / "next-turn"
+    trial.freeze(gateway, first, dict(scope, start=5, count=3))
+    trial.freeze(gateway, next_case, dict(scope, start=8, count=1))
+    with trial.room_snapshot(gateway) as view:
+        found = finder.compare(view, [first], [text])
+        body, process = found["context_pointers"][0], found["process_pointers"][0]
+        assert found["suggestions"] == [None]
+        assert (body["record_id"], body["offset"], body["length"]) == ("fiction-7", 2, len(text))
+        assert process["record_id"] == "fiction-6"
+        assert finder.linked_reply._read(view, body, None) == finder.linked_reply._read(view, process, None)
+        repeated = finder.compare(view, [first, next_case], [text])
+        assert repeated["context_pointers"] == [None] and repeated["process_pointers"] == [process]
+
+
 def test_only_originals_can_support_a_hint(pilot):
     gateway = pilot[0]
     case = example(pilot)
