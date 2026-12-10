@@ -39,7 +39,7 @@ def stack(pilot):
 
 def test_reviewed_update_keeps_both_sides_and_skips_search(pair, monkeypatch):
     gateway = pair[0]
-    chat = EverydayRecall(gateway)
+    chat = EverydayRecall(gateway, reviewer=lambda _: pytest.fail("do not split a reviewed change"))
     monkeypatch.setattr(type(gateway), "recall", lambda *a: pytest.fail("unnecessary full search"))
     result = send(chat, "我又路过展厅了，突然想起那两本相册。")
     assert result["audit"]["relation"] == "updates"
@@ -136,3 +136,94 @@ def test_read_only_expansion_from_spoken_body_includes_interleaved_text(pilot):
     search = Search(gateway, "fiction-7")
     chat = EverydayRecall(gateway, search=search)
     assert [r["record_id"] for r in chat.open_turn(search.points[0])] == ["fiction-5", "fiction-6", "fiction-7"]
+
+
+def verdict(quote="", relation="context"):
+    return dict(judgments=[dict(candidate_id="c1", relation=relation, quote=quote)],
+                sufficiency="sufficient" if quote else "insufficient", gap="none" if quote else "missing_answer")
+
+
+def test_review_is_question_specific_and_does_not_carry_a_rejected_lead(stack):
+    calls = []
+
+    def review(request):
+        calls.append(request)
+        return verdict("放进柜子里了", "answers") if len(calls) == 1 else verdict()
+
+    chat = EverydayRecall(stack.gateway, search=stack.search, reviewer=review)
+    first = send(chat)
+    q, = first["quotes"]
+    assert first["use"] == "context_only" and first["audit"]["review"] == "sufficient"
+    assert q["text"] == ORIGINAL
+    span = q["support"]
+    assert ORIGINAL[span["offset"]:span["offset"] + span["length"]] == "放进柜子里了"
+    assert calls == [dict(question=TEXT, candidates=[dict(candidate_id="c1", role="user",
+                     source_kind=q["source"], text=ORIGINAL, excerpt_incomplete=False)])]
+    assert send(chat, turn=2)["reason"] == "quiet"
+    held = send(chat, "我又想起蓝莓花店那把折叠雨伞的颜色了。", 3)
+    assert not held["quotes"] and held["audit"]["gap"] == "missing_answer"
+    assert not send(chat, "就那个呀", 4)["quotes"]
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("failure", ["invented", "error", "revoked", "omitted", "partial"])
+def test_review_failures_do_not_publish_or_expose_private_errors(stack, failure):
+    def review(request):
+        if failure == "error":
+            raise RuntimeError("private source")
+        if failure == "revoked":
+            set_owner("fiction-5", "agt-peer", actor="test", db_path=stack.gateway.db_path)
+        if failure == "omitted":
+            return dict(verdict(), judgments=[])
+        if failure == "partial":
+            return dict(verdict(ORIGINAL, "answers"), sufficiency="partial", gap="missing_answer")
+        request["candidates"][0]["text"] = "private source"
+        return verdict("private source" if failure == "invented" else ORIGINAL, "answers")
+
+    stack.reviewer = review
+    held = send(stack)
+    assert not held["quotes"] and held["reason"] == "open_originals"
+    assert held["audit"]["review"] == ("partial" if failure == "partial" else "unavailable")
+    assert "private source" not in json.dumps(held)
+    assert not send(stack, "就那个呀", 2)["quotes"]
+
+
+def test_explicit_review_preserves_original_and_selects_in_source_order(stack, monkeypatch):
+    gateway = stack.gateway
+    original = gateway.recall(dict(query=TEXT, detail="brief", limit=1))
+    monkeypatch.setattr(type(gateway), "recall", lambda *args: original)
+    for n in (6, 7):
+        add_row(Path(gateway.db_path), n, f"蓝莓花店的雨伞在第{n}个柜子。")
+    search = Search(gateway, "fiction-6", "fiction-7")
+    monkeypatch.setattr(search, "compare_many", lambda *a, **kw: dict(
+        lanes=1, topics="off", original=[dict(pointers=[p], anchor=0) for p in search.points], extra=[], focus=None))
+    def review(request):
+        assert len(request["candidates"]) == 2
+        return dict(judgments=[dict(candidate_id="c2", relation="answers", quote="第7个柜子"),
+                               dict(candidate_id="c1", relation="context", quote="")],
+                    sufficiency="sufficient", gap="none")
+    chat = EverydayRecall(gateway, search=search, reviewer=review)
+    result = chat.ask(TEXT, room="room", branch="main", turn=1)
+    assert result["original"] is original and result["audit"]["relations"] == ["context", "answers"]
+    assert [q["expand"]["record_id"] for q in result["quotes"]] == ["fiction-7"]
+    chat.reviewer = lambda _: None
+    failed = chat.ask(TEXT, room="room", branch="main", turn=2)
+    assert failed["original"] is original and not failed["quotes"]
+
+
+def test_private_links_and_asides_never_reach_review(stack):
+    stack.reviewer = lambda _: pytest.fail("unexpected review")
+    assert not send(stack, "嘿嘿")["quotes"]
+    assert not send(stack, TEXT + " https://example.org", 2)["quotes"]
+    add_row(Path(stack.gateway.db_path), 6, ORIGINAL + " https://example.org", role="user")
+    stack.search = Search(stack.gateway, "fiction-6")
+    assert send(stack, turn=3)["audit"]["review"] == "unavailable"
+
+
+@pytest.mark.parametrize("phrase", ["明确说", "明确地说", "明说", "亲口说", "明确写", "明确提到"])
+def test_explicit_attribution_requires_originals_even_if_the_topic_matches(stack, phrase):
+    stack.reviewer = lambda _: pytest.fail("inference cannot establish explicit attribution")
+    question = f"还记得她{phrase}蓝莓花店那把折叠雨伞是借的还是买的吗？"
+    assert send(stack, question)["audit"]["reason_for_hold"] == "scoped_question"
+    packet = stack.ask(question, room="A", branch="one", turn=2)
+    assert "original" in packet and not packet["quotes"]

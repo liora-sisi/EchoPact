@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 from decimal import Decimal
 import json
+from threading import Lock
 
 from . import evidence_selector as contract
 from . import openai_summary_trial as openai
@@ -12,6 +13,28 @@ from .caretaker_summary import SummaryError
 
 MISTRAL = "mistral-small-3-2-24b-instruct"
 MAX_OUTPUT_TOKENS = 1800
+
+
+class FrozenOpenAIReview:
+    """One pre-approved payload, scoped to a host with a durable reserve-and-send hook."""
+
+    def __init__(self, payload_sha256, reserve_and_send):
+        self._expected = payload_sha256
+        self._send = reserve_and_send
+        self._lock = Lock()
+        self.usage = None
+
+    def __call__(self, request):
+        payload = request_payload(request, "openai")
+        digest = contract.digest(contract.encoded(payload).decode())
+        with self._lock:
+            if not self._send or digest != self._expected:
+                raise SummaryError("unapproved_or_consumed_review")
+            send, self._send = self._send, None
+        # A failed or timed-out attempt may already have been billed.
+        parsed = parse_response(send(payload), "openai")
+        self.usage = parsed["usage"]
+        return parsed["draft"]
 
 
 def model(provider):

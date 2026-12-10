@@ -9,6 +9,39 @@ from scripts import evidence_selection_trial as cli
 from backend.memory.summary_trial_budget import BudgetLedger
 
 
+@pytest.mark.parametrize("timeout", [True, False])
+def test_frozen_review_rejects_changes_and_cannot_retry_even_on_timeout(timeout):
+    api = cli.api
+    request = dict(question="是哪本书？", candidates=[dict(candidate_id="c1", role="user",
+                   source_kind="synthetic", text="是那本蓝色的。", excerpt_incomplete=False)])
+    payload = api.request_payload(request, "openai")
+    digest = api.contract.digest(api.contract.encoded(payload).decode())
+    calls = []
+
+    def send(bound):
+        calls.append(bound)
+        if timeout:
+            raise TimeoutError
+        return dict(model=api.openai.MODEL, status="completed",
+                    output=[dict(type="message", role="assistant", status="completed",
+                                 content=[dict(type="output_text", text='{"reviewed":true}')])],
+                    usage=dict(input_tokens=10, output_tokens=2))
+
+    review = api.FrozenOpenAIReview(digest, send)
+    with pytest.raises(SummaryError):
+        review(dict(request, question="改成另一个问题"))
+    assert not calls
+    if timeout:
+        with pytest.raises(TimeoutError):
+            review(request)
+    else:
+        assert review(request) == {"reviewed": True}
+        assert review.usage == {"input_tokens": 10, "output_tokens": 2}
+    with pytest.raises(SummaryError):
+        review(request)
+    assert calls == [payload] and payload["store"] is False
+
+
 def environment(tmp_path, monkeypatch):
     ledger = tmp_path / "budget.json"
     ledger.write_text(json.dumps({"schema": "echo-summary-budget-v1", "provider": "venice",

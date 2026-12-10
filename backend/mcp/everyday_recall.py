@@ -2,10 +2,13 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 import re
 import sqlite3
 
-from backend.memory import linked_reply, reviewed_topics as topics
+from backend.memory import evidence_selector, linked_reply, reviewed_topics as topics
+from backend.memory.summary_redaction import check_visible
+from backend.memory.summary_window_trial import SECRET_MARKER
 from backend.memory.passage_caretaker import question_guard
 from backend.memory.quote_window import starts_correction
 from backend.memory.query_caretaker import validate_question
@@ -51,16 +54,17 @@ def _reviewed(gateway, hint):
 
 
 class EverydayRecall:
-    """One in-memory conversation. No writes, hosted models or automatic delivery."""
+    """One conversation. Local only unless the host explicitly supplies a reviewer."""
 
-    def __init__(self, gateway, *, search=None, semantic=None):
+    def __init__(self, gateway, *, search=None, semantic=None, reviewer=None):
         self.gateway = gateway
         self.chat = dialogue.BriefDialogue(gateway, semantic=semantic)
         self.search = search
+        self.reviewer = reviewer
         self._last = None
 
     @classmethod
-    def local(cls, gateway, index, encoder):
+    def local(cls, gateway, index, encoder, *, reviewer=None):
         search = PassageSearch(gateway.db_path, gateway.agent_id, index, encoder)
         semantic = None
         if gateway.reviewed_topic_index:
@@ -68,7 +72,59 @@ class EverydayRecall:
                 semantic = semantic_notice.ReviewedExchanges(gateway, encoder, complete_index=index)
             except _ERRORS:
                 pass  # A stale optional shelf cannot disable original searches.
-        return cls(gateway, search=search, semantic=semantic)
+        return cls(gateway, search=search, semantic=semantic, reviewer=reviewer)
+
+    def _review(self, text, result):
+        """Filter only new leads. No model prose, IDs or offsets are trusted."""
+        quotes = result["quotes"]
+        if self.reviewer is None or not quotes:
+            return result
+        result["quotes"] = []
+        audit = result["audit"]
+        if question_guard(text, None)["decision"] != "eligible":
+            audit.update(review="skipped", reason_for_hold="scoped_question")
+            if "original" not in result:
+                result.update(reason="open_originals", use="prior_words_only")
+            return result
+        try:
+            validate_question(text)
+            check_visible(text)
+            if SECRET_MARKER.search(text) or len(quotes) > 2 or sum(len(q["text"]) for q in quotes) > MAX_TEXT:
+                raise ValueError("unsafe review")
+            local, cards = {}, []
+            for n, q in enumerate(quotes, 1):
+                source = _read(self.gateway, q["expand"], q["role"])
+                if (any(q[key] != value for key, value in source.items())
+                        or len(source["text"]) > evidence_selector.MAX_EXCERPT_CHARS
+                        or SECRET_MARKER.search(source["text"])):
+                    raise ValueError("unsafe source")
+                check_visible(source["text"])
+                cid = f"c{n}"
+                local[cid] = source
+                cards.append(dict(candidate_id=cid, role=source["role"], source_kind=source["source"],
+                                  text=source["text"], excerpt_incomplete=source["excerpt"]))
+            request = dict(question=text, candidates=cards)
+            draft = self.reviewer(deepcopy(request))
+            checked = evidence_selector.validate_selection(draft, dict(request=request, local=local))
+            judgments = {j["candidate_id"]: j for j in checked["judgments"]}
+            selected = []
+            for q, (cid, source) in zip(quotes, local.items(), strict=True):
+                if _read(self.gateway, source["expand"], source["role"]) != source:
+                    raise ValueError("source changed")
+                row = judgments[cid]
+                if checked["sufficiency"] == "sufficient" and row["relation"] == "answers":
+                    exact, offset, _ = evidence_selector.resolve_quote(source["text"], row["quote"])
+                    # Keep the surrounding words, including any qualification or negation.
+                    selected.append(dict(q, support=dict(offset=offset, length=len(exact))))
+            audit.update(review=checked["sufficiency"], gap=checked["gap"],
+                         relations=[judgments[c]["relation"] for c in local])
+            result["quotes"] = selected
+        except Exception:
+            # An optional provider may raise arbitrary exceptions with private payloads.
+            audit.update(review="unavailable")
+        if not result["quotes"] and "original" not in result:
+            result.update(reason="open_originals", use="prior_words_only")
+        return result
 
     def open_turn(self, pointer):
         """Explicit local expansion only. Recheck access to the whole interleaved reply."""
@@ -118,7 +174,7 @@ class EverydayRecall:
                     break
         except _ERRORS:
             result.update(quotes=[], audit={"supplement": "unavailable"})
-        return result
+        return self._review(text, result)
 
     def turn(self, text, *, room, branch, turn):
         """The host supplies every user utterance, including asides and topic changes."""
@@ -147,7 +203,7 @@ class EverydayRecall:
                 return _result("open_originals")
         if dialogue._aside(text):
             if last and last[3] < dialogue.MAX_ASIDES:
-                self._last = scope, turn, last[2], last[3] + 1
+                self._last = scope, turn, last[2], last[3] + 1, last[4]
             return _result("quiet")
         follow = dialogue._BACK.fullmatch(dialogue._PAUSES.sub("", dialogue._followup_text(text)))
         if last and follow and not follow["later"]:
@@ -177,9 +233,12 @@ class EverydayRecall:
             return _result("open_originals", reason_for_hold="unavailable")
         if outcome["quotes"]:
             pointer = outcome["quotes"][0]["expand"]
-            self._last = scope, turn, pointer, 0
-            if last and last[2] == pointer:
+            if last and last[2] == pointer and (self.reviewer is None or last[4] == text):
+                self._last = scope, turn, pointer, 0, text
                 return _result("quiet")
+            outcome = self._review(text, outcome)
+            if outcome["quotes"]:
+                self._last = scope, turn, pointer, 0, text
         return outcome
 
     def _find(self, text, signals, index):
