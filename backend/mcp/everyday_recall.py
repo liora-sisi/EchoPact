@@ -18,6 +18,7 @@ from backend.memory.semantic_passages import PassageSearch
 from . import brief_dialogue as dialogue, semantic_notice, topic_notice
 from .story_trail import add_story_trail, story_topic
 from .delivery import DeliveryScope
+from .recall_packets import _fits_brief
 
 
 MAX_QUOTES = 3
@@ -78,6 +79,78 @@ def _read(gateway, pointer, role=None):
     return dict(role=row["role"], recorded_at=row.get("created_at"), source=row["source_kind"],
                 excerpt=bool(pointer["offset"] or page["content_chars"] > len(page["content"])),
                 text=page["content"], expand=dict(pointer))
+
+
+def _reading_cards(gateway, packet, groups, index, seen):
+    """A manual reading list. An opening question can be more useful than its reply."""
+    cards = []
+    digests = {m.get("content_sha256") for m in packet["memories"]}
+    for rank, group in enumerate(groups[:2], 1):
+        anchor = group["anchor"]
+        points = group["pointers"]
+        for i in range(anchor, -1, -1):
+            p = points[i]
+            try:
+                q = _read(gateway, p)
+                if i == anchor or q["role"] == "user":
+                    check_visible(q["text"])
+                    if (p["record_id"] not in seen and p["expected_content_sha256"] not in digests
+                            and not SECRET_MARKER.search(q["text"])
+                            and (not index or topic_notice.qualifies(index, [p]))):
+                        card = dict(status="unverified_lead", group_rank=rank, role=q["role"], source=q["source"],
+                                    recorded_at=q["recorded_at"], preview=q["text"][:80], expand=dict(p),
+                                    via="vector" if i == anchor else "nearby_prompt")
+                        if _fits_brief({**packet, "reading_candidates": [*cards, card]}):
+                            cards.append(card)
+                            seen.add(p["record_id"])
+                            digests.add(p["expected_content_sha256"])
+            except _ERRORS:
+                break
+            if len(cards) == 3:
+                return cards
+            if q["role"] == "user":
+                break
+    return cards
+
+
+def _listed_ids(packet):
+    seen = {m["record_id"] for m in packet["memories"]}
+    seen.update(p["record_id"] for m in packet["memories"] for p in m.get("possible_corrections", ()))
+    seen.update(p["expand"]["record_id"] for p in packet.get("reviewed_topic", {}).get("originals", ()))
+    return seen
+
+
+class ManualReadingIndex:
+    """Optional, process-local supplement to deliberate MCP brief requests."""
+
+    def __init__(self, gateway, index_path, model_directory):
+        self.gateway = gateway
+        self.index_path = index_path
+        self.model_directory = model_directory
+        self.search = None
+
+    def supplement(self, packet, arguments):
+        text = arguments["query"]
+        try:
+            if (arguments.get("as_of") is not None or arguments.get("include_projection") is False
+                    or packet.get("query_clarification") or packet.get("event_collection")
+                    or packet.get("named_collection") or NO_LOOKUP.search(text) or topic_notice._STOP.search(text)
+                    or question_guard(text, None)["decision"] != "eligible"):
+                return
+            path = self.gateway.reviewed_topic_index
+            index = topics.load_index(path, self.gateway.agent_id, strict_corrections=True) if path else None
+            if path and not index:
+                return
+            if self.search is None:
+                from backend.memory.semantic_shadow import LocalEncoder
+                self.search = PassageSearch(self.gateway.db_path, self.gateway.agent_id,
+                                            self.index_path, LocalEncoder(self.model_directory))
+            groups = self.search.compare_many(text, (), 5)["original"]
+            cards = _reading_cards(self.gateway, packet, groups, index, _listed_ids(packet))
+            if cards:
+                packet["reading_candidates"] = cards
+        except _ERRORS:
+            return  # The original brief is independently usable.
 
 
 def _reviewed(gateway, hint):
@@ -234,9 +307,7 @@ class EverydayRecall:
                 return result
             vectors = self.search.compare_many(text, (), 5, reviewed_index=path)
             result["audit"].update(titles=vectors["topics"], vector_checked=bool(vectors["lanes"]))
-            seen = {m["record_id"] for m in packet["memories"]}
-            seen.update(p["record_id"] for m in packet["memories"] for p in m.get("possible_corrections", ()))
-            seen.update(p["expand"]["record_id"] for p in packet.get("reviewed_topic", {}).get("originals", ()))
+            seen = _listed_ids(packet)
             signals = topics._cues(text) - _FILLER
             candidates = [(group["pointers"][group["anchor"]], "title") for group in vectors["extra"]]
             if vectors["focus"]:
@@ -255,6 +326,10 @@ class EverydayRecall:
                 remaining -= p["length"]
                 if len(result["quotes"]) == 2:
                     break
+            if self.reviewer is None:
+                cards = _reading_cards(self.gateway, packet, vectors["original"], index, seen)
+                if cards:
+                    result["reading_candidates"] = cards
         except _ERRORS:
             result.update(quotes=[], audit={"supplement": "unavailable"})
         return self._review(text, result)

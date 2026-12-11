@@ -111,6 +111,21 @@ query is skipped in the shared planner.
 
 ## Required local configuration
 
+For deliberate local searches with an installed passage index, the STDIO
+server optionally accepts `ECHO_PACT_MCP_PASSAGE_INDEX` (the verified SQLite
+index for this source and agent) and `ECHO_PACT_MCP_MODEL_DIRECTORY` (the
+matching local encoder directory). Set both at startup. The first eligible
+brief search loads the encoder on demand. The original brief still works if
+the index or model is unavailable.
+
+The optional `reading_candidates` list points to passages worth opening.
+It takes at most three entries from the leading two passage groups, including
+the preceding speaker's question when the selected passage is a reply. Each
+has a role, source, message time, preview of up to 80 characters and an
+`expand_record` pointer. Read the original before inferring what happened.
+These candidates share the brief's existing byte limit. Scoped searches
+(including dates and explicit speaker attribution) retain their ordinary route.
+
 Two environment variables are mandatory:
 
 ```text

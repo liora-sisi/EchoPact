@@ -26,6 +26,8 @@ def read_lines(chat, lines, *, originals=False, ask=False):
             if "original" in result:
                 result["original_count"] = len(result.pop("original")["memories"])
             quotes = result.pop("quotes")
+            if "reading_candidates" in result:
+                result["reading_candidate_count"] = len(result.pop("reading_candidates"))
             result.update(count=len(quotes), chars=sum(len(q["text"]) for q in quotes))
         yield result
         if receipt:

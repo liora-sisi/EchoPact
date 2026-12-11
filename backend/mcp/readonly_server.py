@@ -147,6 +147,8 @@ TOOLS = (
             "text. For a cross-room history, try '追一件事：' followed by a specific "
             "literal topic in brief mode. story_trail lists candidate mentions only. "
             "story_neighbors offers unverified similarities. Expand both sides before use. "
+            "Optional reading_candidates are local semantic leads and nearby prompts. "
+            "Expand selected originals and check the speaker and event before answering. "
             "Open the cited originals before linking events or inferring changes. "
             "detail='full' retains the existing audit response."
         ),
@@ -495,6 +497,12 @@ def _safe_error(message: str) -> Dict[str, Any]:
 class StdioMcpServer:
     def __init__(self, gateway: ReadonlyGateway):
         self.gateway = gateway
+        self.reading_index = None
+        index = os.getenv("ECHO_PACT_MCP_PASSAGE_INDEX")
+        model = os.getenv("ECHO_PACT_MCP_MODEL_DIRECTORY")
+        if index and model:
+            from .everyday_recall import ManualReadingIndex
+            self.reading_index = ManualReadingIndex(gateway, index, model)
 
     def handle(self, message: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
         request_id = message.get("id")
@@ -537,7 +545,10 @@ class StdioMcpServer:
                 if not isinstance(arguments, Mapping):
                     raise ValueError("tool arguments must be an object")
                 if name == "recall_context":
-                    result = _tool_result(self.gateway.recall(arguments))
+                    packet = self.gateway.recall(arguments)
+                    if self.reading_index is not None and arguments.get("detail") == "brief":
+                        self.reading_index.supplement(packet, arguments)
+                    result = _tool_result(packet)
                 elif name == "expand_record":
                     result = _tool_result(self.gateway.expand(arguments, with_links=True))
                 elif name == "memory_coverage":

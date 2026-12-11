@@ -4,6 +4,7 @@ from pathlib import Path
 import pytest
 
 from backend.mcp.everyday_recall import EverydayRecall
+from backend.mcp.readonly_server import StdioMcpServer
 from backend.memory.identity import set_owner
 from scripts.everyday_recall import read_lines
 from test_brief_dialogue import pair, pilot
@@ -163,6 +164,41 @@ def test_deliberate_question_with_dates_keeps_ordinary_recall(stack, monkeypatch
     result = stack.ask("2040年4月7日我们干了什么？", room="A", branch="B", turn=1)
     assert "original" in result and not result["quotes"]
     assert stack.ask("不用查那把折叠雨伞", room="A", branch="B", turn=2)["reason"] == "quiet"
+
+
+def test_mcp_reading_candidates_keep_prompt_and_expand_original(stack, monkeypatch):
+    gateway = stack.gateway
+    add_row(Path(gateway.db_path), 6, "颜色另选，折好再放进架子里。")
+    search = Search(gateway, "fiction-5", "fiction-6")
+    monkeypatch.setattr(search, "compare_many", lambda *a, **kw: dict(original=[
+        dict(pointers=search.points, anchor=1)]))
+    monkeypatch.setenv("ECHO_PACT_MCP_PASSAGE_INDEX", "fixture")
+    monkeypatch.setenv("ECHO_PACT_MCP_MODEL_DIRECTORY", "fixture")
+    server = StdioMcpServer(gateway)
+    server.reading_index.search = search
+
+    def call(name, args):
+        res = server.handle(dict(jsonrpc="2.0", id=1, method="tools/call",
+                                 params=dict(name=name, arguments=args)))["result"]
+        assert not res.get("isError")
+        return res["structuredContent"]
+
+    args = dict(query="以前聊过庭院遮阳的装备。", detail="brief")
+    baseline = gateway.recall(args)
+    packet = call("recall_context", args)
+    cards = packet.pop("reading_candidates")
+    assert packet == baseline
+    assert [(c["via"], c["role"]) for c in cards] == [("vector", "assistant"), ("nearby_prompt", "user")]
+    assert {c["group_rank"] for c in cards} == {1}
+    for c in cards:
+        assert c["status"] == "unverified_lead"
+        assert call("expand_record", c["expand"])["content"].startswith(c["preview"])
+    assert "reading_candidates" not in call("recall_context", dict(args, query="第一次借给谁？"))
+    assert "reading_candidates" not in call("recall_context", dict(args, detail="full"))
+    set_owner("fiction-5", "agt-peer", actor="test", db_path=gateway.db_path)
+    assert all(c["role"] != "user" for c in call("recall_context", args).get("reading_candidates", []))
+    server.reading_index.search = None  # Configured model directory does not exist.
+    assert call("recall_context", args) == gateway.recall(args)
 
 
 def test_read_only_expansion_from_spoken_body_includes_interleaved_text(pilot):
