@@ -8,7 +8,7 @@ from backend.mcp.readonly_server import StdioMcpServer
 from backend.memory.identity import set_owner
 from scripts.everyday_recall import read_lines
 from test_brief_dialogue import pair, pilot
-from test_summary_window_trial import add_row
+from test_summary_window_trial import add_row, correction_trial
 
 
 TEXT = "我又想起蓝莓花店那把折叠雨伞了。"
@@ -199,6 +199,39 @@ def test_mcp_reading_candidates_keep_prompt_and_expand_original(stack, monkeypat
     assert all(c["role"] != "user" for c in call("recall_context", args).get("reading_candidates", []))
     server.reading_index.search = None  # Configured model directory does not exist.
     assert call("recall_context", args) == gateway.recall(args)
+
+
+def test_vector_only_reviewed_change_is_an_atomic_reading_pair(correction_trial, monkeypatch):
+    from dataclasses import replace
+    from scripts import summary_correction_review as cr
+
+    gateway, directory, queue, path, decision = correction_trial
+    reviewed = cr.publish(directory, cr.build(gateway, directory, queue, [decision]), path)
+    gateway = replace(gateway, reviewed_topic_index=str(reviewed))
+    monkeypatch.setenv("ECHO_PACT_MCP_PASSAGE_INDEX", "fixture")
+    monkeypatch.setenv("ECHO_PACT_MCP_MODEL_DIRECTORY", "fixture")
+    server = StdioMcpServer(gateway)
+    server.reading_index.search = Search(gateway, "fiction-5")
+    request = dict(jsonrpc="2.0", id=1, method="tools/call", params=dict(
+        name="recall_context", arguments=dict(query="以前收纳照明用品的地方。", detail="brief")))
+
+    def read():
+        result = server.handle(request)["result"]
+        assert not result.get("isError")
+        return result["structuredContent"].get("reading_candidates", [])
+
+    old, later = read()
+    assert [(old["role"], old["via"]), (later["role"], later["via"])] == [
+        ("assistant", "before_change"), ("user", "later_statement")]
+    assert "蓝色纸盒" in old["preview"] and "绿色布袋" in later["preview"]
+    for card in (old, later):
+        assert card["preview"] in gateway.expand(card["expand"])["content"]
+    with monkeypatch.context() as m:
+        m.setattr("backend.mcp.everyday_recall._fits_brief",
+                  lambda p: len(p.get("reading_candidates", [])) < 2)
+        assert read() == []
+    set_owner("fiction-6", "agt-peer", actor="test", db_path=gateway.db_path)
+    assert read() == []
 
 
 def test_read_only_expansion_from_spoken_body_includes_interleaved_text(pilot):

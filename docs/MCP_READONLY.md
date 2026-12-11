@@ -126,6 +126,14 @@ has a role, source, message time, preview of up to 80 characters and an
 These candidates share the brief's existing byte limit. Scoped searches
 (including dates and explicit speaker attribution) retain their ordinary route.
 
+When a supplemental vector hit covers a previously reviewed change, the
+reader can return two consecutive cards with `via=before_change` and
+`via=later_statement`. Both count towards the three-card limit. Each
+preview is taken near its reviewed span, with its own speaker and expansion
+pointer. Read them together. The later message alone does not establish
+today's state. An ambiguous pairing, a stale branch, loss of read access or
+insufficient space withholds the pair.
+
 Two environment variables are mandatory:
 
 ```text

@@ -334,6 +334,32 @@ def _in_order(before, after):
     return (before[0], before[3] + before[4]) <= (after[0], after[3])
 
 
+def reviewed_reading_pair(index, db_path, principal, pointer):
+    """Reopen one reviewed change from a vector hit, within its original branch."""
+    review = index.get("corrections")
+    if not review or index.get("principal") != principal or not matches_review_scope(index, review):
+        return None
+    lo, hi = pointer["offset"], pointer["offset"] + pointer["length"]
+    hits = [(a, b) for a, b in review["pairs"] if a[1] == pointer["record_id"]
+            and a[3] < hi and lo < a[3] + a[4]]
+    if len(hits) != 1:
+        return None
+    before, after = hits[0]
+    if (before[2] != pointer["expected_content_sha256"] or not _in_order(before, after)
+            or not lo <= before[3] < before[3] + before[4] <= hi):
+        return None
+    scope = review["branch"], review["room"], review["source"]
+    with closing(_connect_readonly(db_path)) as conn:
+        conn.execute("BEGIN")
+        if branch_fingerprint(conn, scope) != review["branch_sha256"]:
+            return None
+        out = []
+        for point in (before, after):
+            body, role = _checked_passage(conn, principal, scope, point)
+            out.append((role, _expand_near(point, body), point[3]))
+        return out
+
+
 def literal_key(phrase):
     if 6 <= len(phrase) <= 48 and sum(ch.isalnum() for ch in phrase) >= 6:
         return hashlib.sha256(phrase.encode()).hexdigest()

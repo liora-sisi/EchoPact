@@ -81,6 +81,27 @@ def _read(gateway, pointer, role=None):
                 text=page["content"], expand=dict(pointer))
 
 
+def _reading_group(gateway, pointer, quote, rank, via, index):
+    if not index or topic_notice.qualifies(index, [pointer]):
+        parts = [(quote, 0, via)]
+    else:
+        pair = topics.reviewed_reading_pair(index, gateway.db_path, gateway.agent_id, pointer)
+        if not pair or not topic_notice.qualifies(index, [pair[1][1]]):
+            return []
+        parts = [(_read(gateway, p, role), offset - p["offset"], label)
+                 for (role, p, offset), label in zip(pair, ("before_change", "later_statement"), strict=True)]
+    cards = []
+    for q, start, label in parts:
+        check_visible(q["text"])
+        if SECRET_MARKER.search(q["text"]):
+            return []
+        start = max(0, min(start - 12, len(q["text"]) - 80))
+        cards.append(dict(status="unverified_lead", group_rank=rank, role=q["role"], source=q["source"],
+                          recorded_at=q["recorded_at"], preview=q["text"][start:start + 80],
+                          expand=dict(q["expand"]), via=label))
+    return cards
+
+
 def _reading_cards(gateway, packet, groups, index, seen):
     """A manual reading list. An opening question can be more useful than its reply."""
     cards = []
@@ -92,18 +113,14 @@ def _reading_cards(gateway, packet, groups, index, seen):
             p = points[i]
             try:
                 q = _read(gateway, p)
-                if i == anchor or q["role"] == "user":
-                    check_visible(q["text"])
-                    if (p["record_id"] not in seen and p["expected_content_sha256"] not in digests
-                            and not SECRET_MARKER.search(q["text"])
-                            and (not index or topic_notice.qualifies(index, [p]))):
-                        card = dict(status="unverified_lead", group_rank=rank, role=q["role"], source=q["source"],
-                                    recorded_at=q["recorded_at"], preview=q["text"][:80], expand=dict(p),
-                                    via="vector" if i == anchor else "nearby_prompt")
-                        if _fits_brief({**packet, "reading_candidates": [*cards, card]}):
-                            cards.append(card)
-                            seen.add(p["record_id"])
-                            digests.add(p["expected_content_sha256"])
+                if ((i == anchor or q["role"] == "user") and p["record_id"] not in seen
+                        and p["expected_content_sha256"] not in digests):
+                    group_cards = _reading_group(gateway, p, q, rank, "vector" if i == anchor else "nearby_prompt", index)
+                    if (group_cards and len(cards) + len(group_cards) <= 3
+                            and _fits_brief({**packet, "reading_candidates": [*cards, *group_cards]})):
+                        cards.extend(group_cards)
+                        seen.update(c["expand"]["record_id"] for c in group_cards)
+                        digests.update(c["expand"]["expected_content_sha256"] for c in group_cards)
             except _ERRORS:
                 break
             if len(cards) == 3:
