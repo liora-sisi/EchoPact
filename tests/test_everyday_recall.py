@@ -86,13 +86,51 @@ def test_ambiguous_sources_do_not_choose_by_rank(stack):
     assert send(chat)["reason"] == "ambiguous"
 
 
+def test_literal_retry_reopens_one_witness_for_the_full_utterance(stack, monkeypatch):
+    gateway = stack.gateway
+    raw = gateway.recall(dict(query="折叠雨伞", detail="brief", limit=10), manual=False)
+    calls = []
+
+    def recall(self, request, *, manual):
+        calls.append(request["query"])
+        assert manual is False
+        return raw if '"' in request["query"] else {"memories": []}
+
+    monkeypatch.setattr(type(gateway), "recall", recall)
+    query = "还记得蓝莓花店吗，那把折叠雨伞。"
+    result = send(stack, query)
+    assert len(calls) == 2 and result["audit"]["literal_count"]
+    assert [q["text"] for q in result["quotes"]] == [ORIGINAL]
+    assert not send(stack, query + "还有玻璃风铃。", turn=2)["quotes"]
+    # A closer lexical lookup cannot route around a correction.
+    for item in raw["memories"]:
+        item["possible_corrections"] = [{"record_id": "updated"}]
+    assert send(stack, query, turn=3)["audit"]["reason_for_hold"] == "literal_needs_review"
+
+
+def test_partial_reviewed_mention_cannot_seed_a_followup(stack, monkeypatch):
+    pointer = stack.search.points[0]
+    notice = dict(reason="reviewed_mention", originals=[dict(expand=pointer, role="user")])
+    monkeypatch.setattr(stack.chat, "listen", lambda *args, **kwargs: notice)
+    result = send(stack, "我想起蓝莓花店，还有隔壁的红砖书店。")
+    assert not result["quotes"] and result["audit"]["reason_for_hold"] == "reviewed_missing_detail"
+    monkeypatch.undo()
+    assert not send(stack, "就那个呀", turn=2)["quotes"]
+
+
 def test_bad_digest_or_unavailable_vector_preserves_baseline(stack, monkeypatch):
     stack.search.points[0]["expected_content_sha256"] = "0" * 64
-    assert not send(stack)["quotes"]
+    rejected = send(stack)
+    assert not rejected["quotes"] and rejected["audit"]["shared_records"] == 1
+    assert rejected["audit"]["reason_for_hold"] == "no_qualifying_excerpt"
+    stack.search.points.clear()
+    disjoint = send(stack, turn=2)
+    assert not disjoint["quotes"] and disjoint["audit"]["shared_records"] == 0
+    assert disjoint["audit"]["reason_for_hold"] == "no_shared_record"
     def broken(*args, **kwargs):
         raise ValueError("stale")
     monkeypatch.setattr(stack.search, "compare_many", broken)
-    assert send(stack, turn=2)["reason"] == "open_originals"
+    assert send(stack, turn=3)["audit"]["reason_for_hold"] == "no_vector_lane"
     assert stack.gateway.recall(dict(query=TEXT, detail="brief"))["memories"]
 
 

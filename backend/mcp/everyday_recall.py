@@ -11,6 +11,7 @@ from backend.memory.summary_redaction import check_visible
 from backend.memory.summary_window_trial import SECRET_MARKER
 from backend.memory.passage_caretaker import question_guard
 from backend.memory.quote_window import starts_correction
+from backend.memory.records_v1 import _focused_query_segments
 from backend.memory.query_caretaker import validate_question
 from backend.memory.recent_handoff import NO_LOOKUP, FORGOT
 from backend.memory.semantic_passages import PassageSearch
@@ -35,6 +36,33 @@ _NON_EVENT = re.compile(r"如果|假如|要是|比如|打算|计划|准备|可�
 def _result(reason, quotes=(), **audit):
     use = "context_only" if reason in ("lexical_and_vector", "resume_original", "search") else "prior_words_only"
     return dict(reason=reason, quotes=list(quotes), audit=audit, use=use)
+
+
+def _literal_terms(text):
+    # The existing parser also knows aliases. Only quote text actually spoken.
+    terms = [s for s in _focused_query_segments(text)
+             if 3 <= len(s) <= 20 and s in text and topics._cues(s) - _FILLER]
+    return terms if 2 <= len(terms) <= 5 else []
+
+
+def _independent_literals(terms, passage):
+    hits = [s for s in terms if s in passage]
+    return any(set(a).isdisjoint(b) for i, a in enumerate(hits) for b in hits[i + 1:])
+
+
+def _covers_clauses(text, quotes):
+    """A reviewed title may match one object shared by otherwise different events."""
+    clauses = []
+    for clause in re.split(r"[，,。！？!?；;]", text):
+        fragments = set()
+        for term in _focused_query_segments(clause):
+            if term in clause:
+                fragments.update(term[i:i + 3] for i in range(len(term) - 2))
+        fragments = {word for word in fragments if topics._cues(word) - _FILLER}
+        if fragments:
+            clauses.append(fragments)
+    return len(clauses) < 2 or all(any(word in q["text"] for word in words for q in quotes)
+                                   for words in clauses)
 
 
 def _read(gateway, pointer, role=None):
@@ -269,7 +297,12 @@ class EverydayRecall:
         notice = self.chat.listen(text, room=room, branch=branch, turn=turn, suppress_repeat=suppress_repeat)
         if notice:
             try:
-                return _reviewed(self.gateway, notice)
+                result = _reviewed(self.gateway, notice)
+                if (result["reason"] == "reviewed_mention" and not result["audit"].get("relation")
+                        and semantic_notice.LOOK_BACK.search(text) and not _covers_clauses(text, result["quotes"])):
+                    self.chat.clear()
+                    return _result("open_originals", reason_for_hold="reviewed_missing_detail")
+                return result
             except _ERRORS:
                 self.chat.clear()
                 return _result("open_originals")
@@ -298,8 +331,10 @@ class EverydayRecall:
             revisit = _REVISIT.fullmatch(compact)
             if not revisit or len(topics._cues(revisit["rest"]) - _FILLER - topics._cues(revisit["topic"])) < 2:
                 return _result("quiet")
-        if question_guard(text, None)["decision"] != "eligible":
-            return _result("open_originals", reason_for_hold="scoped_question")
+        guard = question_guard(text, None)
+        if guard["decision"] != "eligible":
+            return _result("open_originals", reason_for_hold="scoped_question",
+                           constraints=guard["reasons"])
         signals = topics._cues(text) - _FILLER
         if not any(set(a).isdisjoint(b) for a in signals for b in signals):
             return _result("quiet")
@@ -345,35 +380,58 @@ class EverydayRecall:
             audit["trigger"] = "repeated_experience"
             details = topics._cues(revisit["rest"]) - _FILLER - topics._cues(subject)
         if not vectors or not vectors["lanes"]:
-            return _result("open_originals", **audit)
+            return _result("open_originals", reason_for_hold="no_vector_lane", **audit)
+        vector_ids = {p["record_id"] for group in vectors["original"] for p in group["pointers"]}
+        terms = []
+        if (vector_ids and vector_ids.isdisjoint(lexical) and not revisit and self.reviewer is None
+                and not packet.get("reviewed_topic")
+                and not any(m.get("possible_corrections") or m.get("conflict_group_id") for m in items)):
+            terms = _literal_terms(text)
+            if terms:
+                lookup = " ".join(f'"{s}"' for s in terms)
+                extra = gateway.recall(dict(query=lookup, detail="brief", limit=10), manual=False)
+                extra_items = extra["memories"]
+                if extra.get("reviewed_topic") or any(m.get("possible_corrections") or m.get("conflict_group_id")
+                                                      for m in extra_items):
+                    return _result("open_originals", reason_for_hold="literal_needs_review", **audit)
+                lexical = {m["record_id"]: m for m in extra_items}
+                audit["literal_count"] = len(lexical)
         choices = {}
         focus = vectors.get("focus")
         titles = {focus["pointer"]["record_id"]} if focus else set()
         for extra, route in zip(vectors.get("extra", ()), vectors.get("extra_routes", ()), strict=True):
             if route[0] == 0:
                 titles.add(extra["pointers"][extra["anchor"]]["record_id"])
+        shared_records = set()
         for rank, group in enumerate(vectors["original"]):
             for p in group["pointers"]:
                 rid = p["record_id"]
                 match = lexical.get(rid)
-                if not match or match.get("possible_corrections") or match.get("conflict_group_id"):
+                if not match:
+                    continue
+                shared_records.add(rid)
+                if match.get("possible_corrections") or match.get("conflict_group_id"):
                     continue
                 if match["content_sha256"] != p["expected_content_sha256"]:
                     continue
                 if index and not topic_notice.qualifies(index, [p]):
                     continue
                 quote = _read(gateway, p, match["role"])
+                if terms and (not _independent_literals(terms, quote["text"]) or not _covers_clauses(text, [quote])):
+                    continue
                 clues = signals & topics._cues(quote["text"])
                 if revisit and (subject not in quote["text"] or len(clues.intersection(details)) < 2):
                     continue
                 if not topic_notice._distinct(clues) or starts_correction(quote["text"]):
                     continue
                 choices[rid] = (len(clues), rank, quote)
+        audit["shared_records"] = len(shared_records)
         if not choices:
-            return _result("open_originals", **audit)
+            reason = "no_shared_record" if not shared_records else "no_qualifying_excerpt"
+            return _result("open_originals", reason_for_hold=reason, **audit)
         best = max(v[0] for v in choices.values())
         top = [v for v in choices.values() if v[0] == best]
-        if len(top) != 1:
+        if len(top) != 1 or (terms and len(choices) != 1):
             return _result("ambiguous", **audit)
         _, rank, quote = top[0]
         return _result("lexical_and_vector", [quote], **audit, matched_clues=best, vector_rank=rank + 1,
