@@ -163,6 +163,31 @@ def test_no_full_search_when_unsafe_or_unnecessary(stack, line, monkeypatch):
     assert not send(stack, line)["quotes"]
 
 
+@pytest.mark.parametrize("decline", ["不需要再找", "不需\n要你再帮我查", "无需翻", "无须检索", "不准召回"])
+def test_declining_lookup_stops_even_private_positions_and_clears_focus(stack, monkeypatch, decline):
+    assert send(stack)["quotes"]
+
+    def unexpected(*a, **kw):
+        pytest.fail("lookup after opt-out")
+
+    monkeypatch.setattr(stack.search, "compare_many", unexpected)
+    monkeypatch.setattr(type(stack.gateway), "recall", unexpected)
+    query = f"{decline}以前说过的蓝莓花店和折叠雨伞了。"
+    with monkeypatch.context() as patch:
+        patch.setattr(stack.chat, "listen", unexpected)
+        result = send(stack, query, 2)
+    assert result["reason"] == "quiet" and not result["quotes"]
+    assert "reading_candidates" not in result and "original" not in result
+    assert not send(stack, "就那个呀", 3)["quotes"]
+    result = stack.ask(query, room="A", branch="one", turn=4)
+    assert result["reason"] == "quiet" and "original" not in result and not result["quotes"]
+
+
+def test_unrelated_no_need_is_not_a_request_to_stop(stack):
+    result = send(stack, "不用急。还记得蓝莓花店那把折叠雨伞吗？")
+    assert result.get("reading_candidates")
+
+
 def test_default_stream_never_prints_private_payload_and_resets(stack):
     out = list(read_lines(stack, [TEXT, "", "就那个呀"]))
     assert [item["count"] for item in out] == [1, 0]

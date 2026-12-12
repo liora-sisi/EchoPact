@@ -6,6 +6,17 @@ from typing import NamedTuple
 
 
 ACK = re.compile(r"(?:嗯|哦|好[的呀啊]?|我在听|我听着呢|你继续|[，,。.！!\s])+")
+# Check the request before any optional lookup, even a list of local positions.
+# Keep the connector vocabulary narrow. "不需要买了，帮我查…" starts a new request.
+NO_LOOKUP = re.compile(
+    r"(?:不用|别|不要|不必|不想|不许|不需要|无[需须]|不准|禁止|停止)"
+    r"(?:你|再|去|继续|帮我|帮忙|给我|拿|用|\s)*(?:翻|查|搜|回忆|找|提起|检索|召回|echo)", re.I)
+
+
+def declines_lookup(text):
+    return bool(NO_LOOKUP.search(re.sub(r"\s+", "", text)))
+
+
 # Only a request for the continuation. New qualifiers, dates and named scopes
 # must be resolved by normal recall, not by attaching the last available story.
 _UNIT = r"[件个枚条本只张幅份双把支套盒杯盏台款盆顶座辆家封组册]"

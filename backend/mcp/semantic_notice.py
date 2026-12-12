@@ -11,7 +11,7 @@ from backend.memory import semantic_incremental as vectors
 from backend.memory import semantic_shadow as core
 from backend.memory.query_caretaker import assess_question
 from backend.memory.quote_window import starts_correction
-from backend.memory.recent_handoff import NO_LOOKUP
+from backend.memory.dialogue_reference import declines_lookup
 from backend.memory.records_v1 import _connect_readonly, _content_phase
 from . import topic_notice
 
@@ -198,11 +198,12 @@ class ReviewedExchanges:
         # Spoken paragraphs are common. Preserve word boundaries for encoding,
         # and check the joined form too so a line break cannot split an opt-out.
         text = re.sub(r"[\r\n\t]+", " ", text).strip()
-        if (not self._pairs or not LOOK_BACK.search(text) or assess_question(text, None)["decision"] != "eligible"
+        if (not self._pairs or not LOOK_BACK.search(text) or declines_lookup(text)
+                or assess_question(text, None)["decision"] != "eligible"
                 or not topics._ordinary_plan(text) or not self.bound(gateway, index)):
             return None
         joined = text.replace(" ", "")
-        if joined != text and (NO_LOOKUP.search(joined) or topic_notice._STOP.search(joined)
+        if joined != text and (topic_notice._STOP.search(joined)
                                or starts_correction(joined) or not topics._ordinary_plan(joined)
                                or assess_question(joined, None)["decision"] != "eligible"):
             return None

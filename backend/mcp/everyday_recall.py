@@ -17,8 +17,8 @@ from backend.memory.quote_window import query_cues, starts_correction
 from backend.memory.identity import all_visible_rowids, visible_record_rowids_query
 from backend.memory.records_v1 import _connect_readonly, _focused_query_segments
 from backend.memory.query_caretaker import assess_question, validate_question
-from backend.memory.recent_handoff import DEMONSTRATIVE, NO_LOOKUP, FORGOT, LOOK_BACK
-from backend.memory.dialogue_reference import is_aside, reference
+from backend.memory.recent_handoff import DEMONSTRATIVE, FORGOT, LOOK_BACK
+from backend.memory.dialogue_reference import NO_LOOKUP, is_aside, reference
 from backend.memory.semantic_passages import LOCAL_VECTOR_MIB, PassageSearch, can_locate, comparison_terms
 from . import brief_dialogue as dialogue, semantic_notice, speaker_trace, topic_notice
 from .story_trail import add_story_trail, adjacent_correction, story_topic
@@ -203,7 +203,7 @@ def _link(point, source, via, rank=1):
 def _locatable(text, reasons):
     compact = re.sub(r"\s+", "", text)
     return (can_locate(compact, reasons) and not topics.SCOPED_QUERY.search(compact)
-            and not NO_LOOKUP.search(compact) and not topic_notice._STOP.search(compact)
+            and not topic_notice._STOP.search(compact)
             and not starts_correction(compact))
 
 

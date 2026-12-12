@@ -9,6 +9,7 @@ import re
 
 from . import semantic_incremental as inc
 from . import semantic_shadow as core
+from .dialogue_reference import declines_lookup
 from .identity import can_read_record, visible_record_rowids_query
 from .query_caretaker import PlannerError, assess_question
 from .semantic_topic_clues import compare_titles
@@ -24,7 +25,7 @@ _STOP = re.compile(r"(?:别|不要|不用|停止|禁止|不许|无需|不想|不
 
 def can_locate(query, reasons):
     """A search may locate the original without resolving its constraints."""
-    return not set(reasons) - _CHECK and not _STOP.search(query)
+    return not set(reasons) - _CHECK and not _STOP.search(query) and not declines_lookup(query)
 
 
 def comparison_terms(text):
@@ -279,7 +280,7 @@ class PassageSearch:
             except PlannerError:
                 continue
             codes = comparison_terms(text)
-            if (not codes or set(constraints) != set(reasons) or _STOP.search(text)
+            if (not codes or set(constraints) != set(reasons) or not can_locate(text, constraints)
                     or text.strip() in (s.strip() for s in questions)):
                 continue
             questions.append(text)

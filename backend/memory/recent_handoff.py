@@ -11,7 +11,7 @@ from dataclasses import replace
 from datetime import datetime
 import re
 
-from .dialogue_reference import ACK
+from .dialogue_reference import ACK, declines_lookup
 from .earlier_words import MAX_QUOTES, earlier_matches, in_range, quote
 from .event_timeline import calendar_quote, classify_mention_types, resolve_query_calendar_scope
 from .projection import _canonical_hash, _sha256_text
@@ -33,7 +33,6 @@ FOLLOW_UP = re.compile(
 )
 FILLER = re.compile(r"老公|老婆|我们|[那这][个家天次件]|到底|好像|还是|我说|我记得|来着|一下|我|你")
 SPEAKER = re.compile(r"([我你])(?:上次|上回|那次|那天|当时|之前|后来|原来|刚才)?(?:说|提到|讲|建议|回答|告诉)")
-NO_LOOKUP = re.compile(r"(?:不用|别|不要|不必|不想|不许)\s*(?:再|去|帮我|给我|拿|用|\s)*(?:翻|查|搜|回忆|找|提起|echo)", re.I)
 # In an omitted-object follow-up, keep the noun phrase before a separate
 # evaluation. The same compliment can apply to many unrelated things.
 COMMENT = re.compile(r"(?:[我你他她它们]+(?:还|也|都)?|[还也都真]?)(?:挺|很|蛮|太|特别|比较|有点|真是)")
@@ -229,7 +228,7 @@ class RecentRoom(EvidenceRoom):
         if turns:
             trace["turn"] = turns[-1]["record_id"]
         result = {"trace": trace, "receipt": None, "evidence": []}
-        if not text or NO_LOOKUP.search(text):
+        if not text or declines_lookup(text):
             return result
         follow_up = FOLLOW_UP.fullmatch(text)
         needs_history = FORGOT.search(text) or LOOK_BACK.search(text) and QUESTION.search(text)
@@ -246,7 +245,7 @@ class RecentRoom(EvidenceRoom):
                     and turns[-1]["position"] - context[-1]["position"] == 1 + int("acknowledgement" in trace)):
                 previous = self._read_body(conn, context[-1])
                 trace["antecedent"] = context[-1]["record_id"]
-            if not previous or NO_LOOKUP.search(previous):
+            if not previous or declines_lookup(previous):
                 trace.update(action="clarify", reason="这句省略了对象，前面还没有明确的话题。")
                 return result
             text = previous

@@ -9,8 +9,7 @@ from typing import NamedTuple
 from backend.mcp import topic_notice
 from backend.mcp.recall_packets import _fits_brief
 from backend.memory import reviewed_topics as topics
-from backend.memory.dialogue_reference import COUNTED, is_aside, is_closing, reference
-from backend.memory.recent_handoff import NO_LOOKUP
+from backend.memory.dialogue_reference import COUNTED, declines_lookup, is_aside, is_closing, reference
 from backend.memory.records_v1 import _connect_readonly, _focused_query_segments
 from backend.memory.room_evidence import MAX_CHARS
 
@@ -157,7 +156,7 @@ class BriefDialogue:
         if (not all(isinstance(x, str) and x.strip() for x in (room, branch, query))
                 or type(turn) is not int or turn < 0):
             raise ValueError("room, branch, turn number and query required")
-        if NO_LOOKUP.search(query) or is_closing(query):
+        if declines_lookup(query) or is_closing(query):
             return None
         gateway = self._gateway
         path = gateway.reviewed_topic_index
