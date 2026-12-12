@@ -68,6 +68,9 @@ def test_an_introductory_pause_is_not_a_fact_or_a_change_of_speaker(tmp_path, le
     ("我决定把" + OBJECT + "吗？", "你决定把" + OBJECT),
     ("我希望" + OBJECT + "。", OBJECT),
     ("我提议把" + OBJECT + "。", OBJECT),
+    ("我们只讨论过" + OBJECT + "的方案，实际没改。", OBJECT),
+    ("计划下周把" + OBJECT + "。", OBJECT),
+    ("没有把" + OBJECT + "。", OBJECT),
     ("开玩笑的，我决定把" + OBJECT + "。", "你决定把" + OBJECT),
     ("我决定换扉页。她提议把" + OBJECT + "。", "你决定把" + OBJECT),
     ("我同意。", "你决定把" + OBJECT),
@@ -135,6 +138,18 @@ def test_a_speaker_is_not_enough_to_choose_between_two_rooms(tmp_path):
     result = say(chat, "我记得你" + words[1:])
     assert not result["quotes"] and "receipt" not in result
     assert result["reason"] == "ambiguous"
+
+
+def test_a_retelling_with_more_matching_words_cannot_hide_the_actual_speaker(tmp_path):
+    rows = [line(0, "assistant", "我决定把" + OBJECT + "。"),
+            line(1, "user", "还记得你决定把" + OBJECT + "吗？")]
+    g = gateway(tmp_path, rows)
+    reader = EverydayRecall(g, search=Search(g, *(r["record_id"] for r in rows)))
+    chat = ActiveDialogue(reader, rehearsal=True)
+    result = say(chat, "我记得你决定把" + OBJECT + "了。")
+    quote, = result["quotes"]
+    assert quote["role"] == "assistant" and quote["text"] == rows[0]["content"]
+    assert result["audit"]["shared_records"] == 2
 
 
 def test_reviewed_title_does_not_hide_the_predicate_from_the_check(pilot):

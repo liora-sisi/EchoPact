@@ -352,14 +352,73 @@ def _reading_matches(gateway, text, get_groups, index, seen):
         yield from _hint_matches(gateway, hints[0], extra, seen)
 
 
+def _unfinished_phrase(text, passage):
+    """A literal phrase cut short by the vector hit, plus an independent clue."""
+    markers = [m.end() for pat in (LOOK_BACK, semantic_notice.LOOK_BACK, FORGOT) for m in pat.finditer(text)]
+    if not markers:
+        return None
+    # A look-back does not govern the whole message. Keep the phrase in the
+    # first clause. At most the immediately adjacent clause can add a detail.
+    rest = re.sub(r"^了?[\s，,：:]*", "", text[max(markers):])
+    sentence = re.split(r"[。！？!?；;]", rest, maxsplit=1)[0]
+    clauses = re.split(r"[，,\s]+", sentence, maxsplit=2)
+    hint = "，".join(clauses[:2])
+    signals = query_cues(hint) & (topics._cues(hint) - _FILLER)
+    # Voice transcription alternates spaces and punctuation at clause breaks.
+    # The parser may drop particles or suggest aliases. Only intact words from
+    # the same retrospective part of the utterance are eligible.
+    first = clauses[0]
+    terms = _focused_query_segments(first)
+    fragments = {first[i:i+4] for i in range(len(first) - 3) if first[i:i+4] in passage
+                 and topic_notice._distinct(topics._cues(first[i:i+4]) & signals)}
+    anchors = {s for s in terms if 5 <= len(s) <= 20 and s in first and s not in passage
+               and any(piece in s for piece in fragments)}
+    if len(anchors) != 1:
+        return None
+    phrase, = anchors
+    details = {hint[i:i+3] for i in range(len(hint) - 2) if set(phrase).isdisjoint(hint[i:i+3])
+               and len(topics._cues(hint[i:i+3]) & signals) == 2}
+    return (phrase, details) if details else None
+
+
+def _complete_position(gateway, text, first, index):
+    """Spend one spare reading slot, never a second embedding or a delivery."""
+    anchor = _unfinished_phrase(text, first["text"])
+    if not anchor:
+        return None
+    phrase, details = anchor
+    packet = gateway.recall(dict(query=f'"{phrase}"', detail="brief", limit=10,
+                                 include_projection=False), manual=False)
+    for m in packet["memories"]:
+        if (m["record_id"] == first["expand"]["record_id"] or m["source_kind"] != first["source"]
+                or m.get("conflict_group_id")
+                or m.get("possible_corrections") or m.get("content_phase") not in (None, "final_answer")):
+            continue
+        body = m["content_preview"]
+        if phrase not in body or not any(d in body for d in details):
+            continue
+        p = dict(record_id=m["record_id"], expected_content_sha256=m["content_sha256"],
+                 offset=m["preview_start"], length=len(body))
+        quote = _read(gateway, p, m["role"])
+        if quote["text"] != body or starts_correction(body):
+            continue
+        parts = _reading_group(gateway, p, quote, 2, "full_phrase", index)
+        if len(parts) == 1 and "possible_correction" not in parts[0]:
+            return _link(quote, quote["source"], "full_phrase", 2)
+    return None
+
+
 def _reading_positions(gateway, text, get_groups, index, packet):
     seen = _listed_ids(packet) if "memories" in packet else set()
     cards = []
+    first = None
     for rank, (quote, via) in enumerate(_reading_matches(gateway, text, get_groups, index, seen), 1):
         parts = _reading_group(gateway, quote["expand"], quote, rank, via, index)
         if not parts or len(cards) + len(parts) > MAX_QUOTES or any(
                 c["expand"]["record_id"] in seen for c in parts):
             continue
+        if not cards and via == "wording_match":
+            first = quote
         for part in parts:
             link = _link(part, part["source"], part["via"], part["group_rank"])
             if "possible_correction" in part:
@@ -368,7 +427,17 @@ def _reading_positions(gateway, text, get_groups, index, packet):
             seen.add(link["expand"]["record_id"])
         if len(cards) >= 2:
             break
-    return cards if cards and _fits_brief({**packet, "reading_candidates": cards}) else []
+    if not cards or not _fits_brief({**packet, "reading_candidates": cards}):
+        return []
+    if (first and len(cards) == 1 and "possible_correction" not in cards[0]
+            and packet.get("audit", {}).get("reason_for_hold") == "scoped_question"):
+        try:
+            extra = _complete_position(gateway, text, first, index)
+            if extra and _fits_brief({**packet, "reading_candidates": [*cards, extra]}):
+                cards.append(extra)
+        except _ERRORS:
+            pass  # This optional lookup must not erase the original position.
+    return cards
 
 
 _MIXED_DAYS = re.compile(
@@ -1006,14 +1075,15 @@ class EverydayRecall:
             if not shared_records and not revisit:
                 return self._reading_only(text, held, packet, compared=vectors["original"])
             return held
-        best = max(v[0] for v in choices.values())
-        top = [v for v in choices.values() if v[0] == best]
-        # Only break a tie on a direct, witnessed attribution. An unqualified
-        # mention or the same speaker in two rooms must remain ambiguous.
-        if len(top) > 1 and not terms and speaker_trace.action_claim(text):
-            top = [v for v in top if _covers_details(text, [v[2]])]
+        if len(choices) > 1 and not terms and speaker_trace.action_claim(text):
+            # The retelling often repeats more of the question than the
+            # speaker's own words. Only a unique direct witness can resolve it.
+            top = [v for v in choices.values() if _covers_details(text, [v[2]])]
+        else:
+            best = max(v[0] for v in choices.values())
+            top = [v for v in choices.values() if v[0] == best]
         if len(top) != 1 or (terms and len(choices) != 1):
             return _result("ambiguous", **audit)
-        _, rank, quote = top[0]
+        best, rank, quote = top[0]
         return _result("lexical_and_vector", [quote], **audit, matched_clues=best, vector_rank=rank + 1,
                        title_agrees=quote["expand"]["record_id"] in titles)

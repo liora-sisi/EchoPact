@@ -58,8 +58,8 @@ _PERSONAL_ACTION = re.compile(
 _JOKE = re.compile(r"开玩笑|闹着玩")
 _POSSIBILITY = re.compile(
     r"如果|假如|假设|(?<!主)要是|也许|说不定|可能|希望|但愿|打算|准备把|计划把|想要|"
-    r"要不|不如|还没|并未|并非|能否|是否|[？?]|(?:吗|么)[。！!]*$")
-_INTENT = re.compile(r"提议|建议|决定|安排|拍板|计划|准备把|提出|约好|打算|先把|等到|以后")
+    r"要不|不如|没|(?:尚|还|从|并)?未(?:能|曾|[把做办换改])|并非|不曾|能否|是否|[？?]|(?:吗|么)[。！!]*$")
+_INTENT = re.compile(r"讨论|商量|提议|建议|决定|安排|拍板|计划|准备把|提出|约好|打算|先把|等到|以后")
 _COMPLETED = re.compile(r"已经|做完|办完|完成|落实了|办好了|做好了")
 _PAST = re.compile(r"[了过][呀啊呢嘛吧啦哟哦~～\s]*$")
 
@@ -79,7 +79,8 @@ def needs_witness(text, quotes):
             for i in range(len(c) - 2)}
     for q in quotes:
         body = q["text"]
-        if q.get("excerpt") or _POSSIBILITY.search(body) or _INTENT.search(body) or _JOKE.search(body):
+        if (q.get("excerpt") or _POSSIBILITY.search(body) or _INTENT.search(body)
+                or _JOKE.search(body) or _REVISE.search(body)):
             if _COMPLETED.search(text) or any(term in body for term in past):
                 return True
     return False
@@ -122,7 +123,7 @@ def witnesses(clause, quote, *, remembering=False):
 
     for sentence in re.findall(r"[^。！？!?；;]+[。！？!?；;]*", body[body_start(body):]):
         sentence = sentence.strip()
-        if _POSSIBILITY.search(sentence):
+        if _POSSIBILITY.search(sentence) or _REVISE.search(sentence):
             continue
         if claim:
             if not sentence.startswith(direct) or _PERSONAL_ACTION.search(sentence, len(direct)):
