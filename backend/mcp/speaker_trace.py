@@ -19,7 +19,7 @@ from .recall_packets import MAX_RECORD_ID_CHARS, _fits_brief, content_hash, json
 MAX_TRACE_BYTES = 2_000
 MAX_GROUPS = 3
 MAX_REPLY_CHARS = 96
-_ACTION = r"(?:提议|提出|提的|建议|主意|要求|交代|安排|拍板|决定|选的|定的|同意|说的|让[你我]|做的|写的|取的)"
+_ACTION = r"(?:提议|提出|提的|建议|主意|要求|交代|安排|拍板|决定|选的|定的|同意|说的|让[你我]|做的|写的|[取起][的哒]|[取起]名)"
 _WHO = re.compile(r"(?:谁|是[你我]|我还是你|你还是我).{0,10}" + _ACTION + "|" + _ACTION + r".{0,8}谁")
 _ATTRIBUTED = re.compile(r"[你我他她](?:之前|当初|当时|先|自己|让我|让你|给我|给你){0,2}" + _ACTION)
 _QUOTE = re.compile(
@@ -38,7 +38,15 @@ _ASSENT = re.compile(_ACK + r"那?就?(?:(?:按照?|照)你说的[来办做]?|�
 _PASS = re.compile(_ACK + r"那?就?(?:交给你[啦了]?[，,。\s]*)?(?:你(?:自己|来)?(?:决定|定|安排|看着办)|由你决定)[吧啦呀啊]?|"
                    + _ACK + r"那?就?交给你[了啦吧]?")
 _SHORT = re.compile(_ACK + r"[！!~～。]*")
-_INITIATIVE = {"request", "proposal", "decision", "delegation"}
+# Naming oneself, using a name and later assigning credit are different acts.
+# This is a wording cue, never a claim of priority or an alias binding.
+_SELF_NAMING = re.compile(
+    r"我给自己[取起](?:了?(?:一个|个)?(?:外号|绰号|昵称|小名|名字)|名)"
+    r"[，,：:\s]*(?:就)?叫(?!谁|什么|啥|哪)[\u3400-\u9fffA-Za-z0-9]{1,16}(?<![吧呢])[。！!~～]*")
+_NAME_REPORT = re.compile(
+    r"(?:是|名字|绰号|昵称|外号|小名)[你我他她](?:当初|自己|给[我你他她]|给自己){0,2}"
+    r"[取起][的哒][呀啊哦啦嘛]?(?=$|[，,。！？!?~～\s]|名字|绰号|昵称|外号|小名)")
+_INITIATIVE = {"request", "proposal", "decision", "delegation", "self_naming"}
 _REPLIES = {"assent", "delegation", "acknowledgement", "dispute_or_revision",
             "decision", "intention_to_act", "completion_report"}
 _FIRST = (
@@ -153,12 +161,14 @@ def wording(content):
         return "assent"
     if _PASS.fullmatch(plain):
         return "delegation"
-    if _REPORT.search(text):
+    if _REPORT.search(text) or _NAME_REPORT.search(text):
         return "reported_or_quoted"
     if re.search(r"[？?]|如果|假如|要是|是不是|(?:吗|么)[。！!]*$", text):
         return "question_or_condition"
     if text and text[0].isalnum() and _SHORT.fullmatch(text):
         return "acknowledgement"
+    if _SELF_NAMING.fullmatch(text) and not _POSSIBILITY.search(text):
+        return "self_naming"
     return next((name for name, pattern in _FIRST if pattern.match(text)), "other")
 
 
@@ -415,7 +425,7 @@ def add_speaker_trace(packet, raw, query, gateway):
     primary = {m["record_id"] for m in packet.get("memories", ())}
     if not primary or packet.get("metadata_incomplete") or packet.get("query_clarification"):
         return
-    asked = bool(_WHO.search(query))
+    asked = bool(_WHO.search(query) or _NAME_REPORT.search(query))
     candidates = []
     for row in raw["memories"]:
         if row["record_id"] not in primary or not _eligible(row, raw):

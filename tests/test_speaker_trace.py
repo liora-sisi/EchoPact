@@ -147,6 +147,52 @@ def test_cues_never_promote_a_quotation_or_a_question(text, cue):
     assert speaker_trace.wording(text) == cue
 
 
+@pytest.mark.parametrize("first,other", [("assistant", "user"), ("user", "assistant")])
+@pytest.mark.parametrize("query", ["松果探长是谁取的？", "松果探长是谁起的？", "松果探长"])
+def test_naming_oneself_is_separate_from_using_the_name_and_assigning_credit(tmp_path, first, other, query):
+    rows = [line(0, first, "我给自己取了个外号，叫松果探长。"),
+            line(1, other, "松果探长，真可爱啊。"),
+            line(2, first, "松果探长是你给我取的。"),
+            line(3, other, "松果探长明明是你自己取哒！")]
+    g = gateway(tmp_path, rows)
+    app = StdioMcpServer(g)
+    packet = call(app, "recall_context", query=query, detail="brief")
+    trace = packet["speaker_trace"]
+    assert not trace["attribution_confirmed"] and not trace["exhaustive"]
+    assert json_bytes(trace) <= speaker_trace.MAX_TRACE_BYTES and _fits_brief(packet)
+    own = trace["groups"][0][0]
+    assert (own["role"], own["cue"]) == (first, "self_naming")
+    assert call(app, "expand_record", **own["expand"])["content"] == rows[0]["content"]
+    cues = {p["expand"]["record_id"]: p["cue"] for group in trace["groups"] for p in group}
+    assert cues.get(rows[1]["record_id"]) == "other"
+    assert [cues[r["record_id"]] for r in rows[2:]] == ["reported_or_quoted"] * 2
+    assert {m["record_id"] for m in packet["memories"]} == {r["record_id"] for r in rows}
+
+
+def test_a_claim_alone_never_invents_an_originator(tmp_path):
+    claim = "松果探长明明是你自己取哒！"
+    g = gateway(tmp_path, [line(0, "user", claim)])
+    trace = g.recall(dict(query=claim, detail="brief"))["speaker_trace"]
+    assert not trace["attribution_confirmed"]
+    assert [p["cue"] for group in trace["groups"] for p in group] == ["reported_or_quoted"]
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("我给自己起名叫海盐船长。", "self_naming"),
+    ("我给自己取了个外号，叫松果探长吗？", "question_or_condition"),
+    ("他说我给自己取了个外号，叫松果探长。", "reported_or_quoted"),
+    ("“我给自己取了个外号，叫松果探长。”", "reported_or_quoted"),
+    ("如果我给自己取了个外号，叫松果探长。", "question_or_condition"),
+    ("我给自己取的快递到了。", "other"),
+    ("松果探长是你自己取的呀。", "reported_or_quoted"),
+    ("我给自己取了个外号，叫什么好呢。", "other"),
+    ("我给自己取了个外号，叫松果探长吧。", "other"),
+    ("不是我给自己取了个外号，叫松果探长。", "dispute_or_revision"),
+])
+def test_only_a_direct_naming_statement_gets_the_cue(text, expected):
+    assert speaker_trace.wording(text) == expected
+
+
 @pytest.mark.parametrize("change", ["owner", "room", "branch", "gap", "source", "time", "date",
                                      "fork", "tie", "secret", "phase"])
 def test_no_stitching_or_disclosing_out_of_scope_replies(tmp_path, change):
