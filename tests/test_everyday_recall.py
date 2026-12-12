@@ -306,6 +306,42 @@ def test_bad_digest_or_unavailable_vector_preserves_baseline(stack, monkeypatch)
     assert stack.gateway.recall(dict(query=TEXT, detail="brief"))["memories"]
 
 
+def test_disjoint_routes_reuse_checked_positions_without_an_offer(stack, monkeypatch):
+    # Neither the first lexical query nor its literal retry returned this record.
+    monkeypatch.setattr(type(stack.gateway), "recall", lambda *a, **kw: {"memories": []})
+    calls = []
+    compare = stack.search.compare_many
+
+    def trace(*args, **kwargs):
+        calls.append(args)
+        return compare(*args, **kwargs)
+
+    monkeypatch.setattr(stack.search, "compare_many", trace)
+    host = ActiveDialogue(stack, rehearsal=True)
+    result = host.prepare(TEXT, room="A", branch="one", turn=1)
+    assert calls == [(TEXT, (), 5)]
+    assert result["audit"]["reason_for_hold"] == "no_shared_record"
+    assert not result["quotes"] and "receipt" not in result and ORIGINAL not in str(result)
+    link, = result["reading_candidates"]
+    assert link["via"] == "wording_match" and "preview" not in link
+    assert stack.gateway.expand(link["expand"])["content"] == ORIGINAL
+    assert not host.prepare("就那个呀", room="A", branch="one", turn=2)["quotes"]
+    # Re-open with current permissions even when the same search result is returned.
+    set_owner("fiction-5", "agt-peer", actor="test", db_path=stack.gateway.db_path)
+    assert "reading_candidates" not in host.prepare(TEXT, room="A", branch="one", turn=3)
+
+
+def test_disjoint_routes_do_not_forward_or_promote_a_weak_match(stack, monkeypatch):
+    monkeypatch.setattr(type(stack.gateway), "recall", lambda *a, **kw: {"memories": []})
+    scope = DeliveryScope.bind(stack.gateway, room="A", branch="one", sources=[("demo", "test", "a")])
+    for options in (dict(reviewer=lambda _: pytest.fail("no review")), dict(delivery=scope)):
+        result = send(EverydayRecall(stack.gateway, search=stack.search, **options))
+        assert "reading_candidates" not in result and not result["quotes"]
+    assert "reading_candidates" not in send(stack, "我又想起海边的玻璃灯塔了。")
+    stack.search.points[0]["expected_content_sha256"] = "0" * 64
+    assert "reading_candidates" not in send(stack, turn=2)
+
+
 def test_lost_access_stops_repeat(stack):
     assert send(stack)["quotes"]
     set_owner("fiction-5", "agt-peer", actor="test", db_path=stack.gateway.db_path)

@@ -160,6 +160,10 @@ affects supplemental positions only. Two positions are normally enough. A
 linked correction may require a third. Constraints involving a date, source
 or room do not gain a broader vector search. The local dialogue rehearsal
 also retains partial matches as positions when a separate detail is missing.
+When lexical and vector results have no record in common, the local reader
+can apply the same wording check to the existing vector groups. It does
+not run a second vector search or promote a failed identity check. These
+positions stay out of the reviewer and the host delivery channel.
 Unopened positions never authorize a send or establish conversational focus.
 
 When a supplemental vector hit covers a previously reviewed change, the

@@ -211,7 +211,7 @@ def _specific_matches(gateway, matches):
             yield quote, "wording_match"
 
 
-def _reading_matches(gateway, text, get_search, index, seen):
+def _reading_matches(gateway, text, get_groups, index, seen):
     """A reviewed mention limits the search to its own references, even when held."""
     raw = topics._cues(text) - _FILLER
     signals = query_cues(text) & raw
@@ -244,11 +244,8 @@ def _reading_matches(gateway, text, get_search, index, seen):
                if topic_notice._distinct(topics._cues(text[i:i + 4]) & signals)}
     if not phrases or not comparison_terms(text):
         return
-    search = get_search()
-    if search is None:
-        return
     matches = []
-    for group in search.compare_many(text, (), 3)["original"]:
+    for group in get_groups()[:3]:
         choices = (_read(gateway, p) for p in group["pointers"] if p["record_id"] not in seen)
         best = max(((frozenset(s for s in phrases if s in q["text"]), q) for q in choices),
                    default=None, key=lambda item: len(item[0]))
@@ -257,10 +254,10 @@ def _reading_matches(gateway, text, get_search, index, seen):
     yield from _specific_matches(gateway, matches)
 
 
-def _reading_positions(gateway, text, get_search, index, packet):
+def _reading_positions(gateway, text, get_groups, index, packet):
     seen = _listed_ids(packet) if "memories" in packet else set()
     cards = []
-    for rank, (quote, via) in enumerate(_reading_matches(gateway, text, get_search, index, seen), 1):
+    for rank, (quote, via) in enumerate(_reading_matches(gateway, text, get_groups, index, seen), 1):
         parts = _reading_group(gateway, quote["expand"], quote, rank, via, index)
         if not parts or len(cards) + len(parts) > MAX_QUOTES or any(
                 c["expand"]["record_id"] in seen for c in parts):
@@ -423,7 +420,10 @@ class ManualReadingIndex:
                     packet["reading_candidates"] = cards
                 return
             if held:
-                cards = _reading_positions(self.gateway, text, self._search, index, packet)
+                def groups():
+                    return self._search().compare_many(text, (), 3)["original"]
+
+                cards = _reading_positions(self.gateway, text, groups, index, packet)
                 if cards:
                     packet["reading_candidates"] = cards
                 return
@@ -577,7 +577,7 @@ class EverydayRecall:
         self._last = None
         self.chat.clear()
 
-    def _reading_only(self, text, result, packet=None):
+    def _reading_only(self, text, result, packet=None, *, compared=None):
         """A hold cannot authorize a model request, a send, or a follow-up."""
         if self.delivery is not None or self.reviewer is not None:
             return result
@@ -588,7 +588,13 @@ class EverydayRecall:
             index = topics.load_index(path, self.gateway.agent_id, strict_corrections=True) if path else None
             if path and not index:
                 return result
-            cards = _reading_positions(self.gateway, text, lambda: self.search, index, packet or result)
+
+            def groups():
+                if compared is not None:
+                    return compared
+                return self.search.compare_many(text, (), 3)["original"] if self.search else ()
+
+            cards = _reading_positions(self.gateway, text, groups, index, packet or result)
             if cards:
                 result["reading_candidates"] = cards
         except _ERRORS:
@@ -856,7 +862,13 @@ class EverydayRecall:
         audit["shared_records"] = len(shared_records)
         if not choices:
             reason = "no_shared_record" if not shared_records else "no_qualifying_excerpt"
-            return _result("open_originals", reason_for_hold=reason, **audit)
+            held = _result("open_originals", reason_for_hold=reason, **audit)
+            # A disagreement is not an invalid citation. Reuse the same
+            # original groups for local inspection, never a second search.
+            # Do not rehabilitate a shared record that failed verification.
+            if not shared_records and not revisit:
+                return self._reading_only(text, held, packet, compared=vectors["original"])
+            return held
         best = max(v[0] for v in choices.values())
         top = [v for v in choices.values() if v[0] == best]
         if len(top) != 1 or (terms and len(choices) != 1):
