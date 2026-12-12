@@ -21,7 +21,7 @@ from backend.memory.query_caretaker import assess_question, validate_question
 from backend.memory.recent_handoff import DEMONSTRATIVE, FORGOT, LOOK_BACK
 from backend.memory.dialogue_reference import NO_LOOKUP, is_aside, reference
 from backend.memory.semantic_passages import LOCAL_VECTOR_MIB, PassageSearch, can_locate, comparison_terms
-from . import brief_dialogue as dialogue, semantic_notice, speaker_trace, topic_notice
+from . import brief_dialogue as dialogue, reading_details, semantic_notice, speaker_trace, topic_notice
 from .story_trail import add_story_trail, adjacent_correction, story_topic
 from .delivery import DeliveryScope
 from .recall_packets import _fits_brief, has_locator
@@ -181,7 +181,30 @@ def _read(gateway, pointer, role=None):
                 text=page["content"], expand=dict(pointer))
 
 
+class _UnverifiedResponse(ValueError):
+    """The occurrence is real but a following response cannot be safely linked."""
+
+
+class _NeedsGroup(ValueError):
+    """Keep a reply and its withdrawal together or omit them both."""
+
+    def __init__(self, positions):
+        super().__init__("response group required")
+        self.positions = positions
+
+
 def _followup(gateway, item):
+    if item["source"] in speaker_trace.SOURCE_KINDS:
+        response = speaker_trace.disputed_reply(gateway, item)
+        if response is None:
+            return None
+        if not response:
+            raise _UnverifiedResponse()
+        if len(response) != 2:
+            # The one-pointer format must not choose a fork or strip the
+            # intervening agreement from an agreement-and-withdrawal group.
+            raise _NeedsGroup(response)
+        return response[1]["expand"]
     with closing(_connect_readonly(gateway.db_path)) as conn:
         conn.execute("BEGIN")
         return adjacent_correction(conn, gateway.agent_id, item)
@@ -206,7 +229,22 @@ def _reading_group(gateway, pointer, quote, rank, via, index):
                           recorded_at=q["recorded_at"], preview=q["text"][start:start + 80],
                           expand=dict(q["expand"]), via=label))
     if len(cards) == 1 and via != "day_contrast":
-        follow = _followup(gateway, cards[0])
+        try:
+            follow = _followup(gateway, quote)
+        except _NeedsGroup as group:
+            if via not in ("wording_match", "clause_match", "reviewed_reference"):
+                return []
+            return [_link(p, quote["source"], "check_reply", rank) for p in group.positions]
+        except _UnverifiedResponse:
+            # A prior wording hit remains independently readable. Its position
+            # cannot become a preview, a quote, or a corroborating anchor.
+            if via not in ("wording_match", "clause_match", "reviewed_reference"):
+                return []
+            cards[0].pop("preview")
+            cards[0]["response_unverified"] = True
+            return cards
+        except ValueError:
+            return []
         if follow:
             cards[0]["possible_correction"] = follow
     return cards
@@ -301,7 +339,8 @@ def _listed_ids(packet):
 def _link(point, source, via, rank=1):
     """A private reading position, never an offer or a dialogue anchor."""
     return dict(status="unverified_lead", via=via, group_rank=rank, role=point["role"],
-                source=source, expand=dict(point["expand"]))
+                source=source, expand=dict(point["expand"]),
+                **({"response_unverified": True} if point.get("response_unverified") else {}))
 
 
 def _locatable(text, reasons):
@@ -614,7 +653,7 @@ def _reading_positions(gateway, text, get_groups, index, packet, *, constraints=
         if not parts or len(cards) + len(parts) > MAX_QUOTES or any(
                 c["expand"]["record_id"] in seen for c in parts):
             continue
-        if not cards and via == "wording_match":
+        if not cards and len(parts) == 1 and via == "wording_match" and not parts[0].get("response_unverified"):
             first = quote
         for part in parts:
             link = _link(part, part["source"], part["via"], part["group_rank"])
@@ -639,6 +678,35 @@ def _reading_positions(gateway, text, get_groups, index, packet, *, constraints=
                 cards.append(extra)
         except _ERRORS:
             pass  # A broken supplement never erases an existing position.
+    return cards
+
+
+def _detail_positions(gateway, text, index, groups, rare):
+    """Last resort in a local rehearsal. Never widen a reviewer or host request."""
+    if (len(rare) < 2 or speaker_trace.action_claim(text)
+            or correction_cue(text, "user")[0] is not None):
+        return []
+    originals = (_read(gateway, pointer) for group in groups for pointer in group["pointers"])
+    matches = reading_details.corroborated(text, rare, _FILLER, originals)
+    cards = []
+    for rank, q in enumerate(matches, 1):
+        cue = speaker_trace.wording(q["text"])
+        if (cue == "dispute_or_revision" or correction_cue(q["text"], q["role"])[0] is not None
+                or q["excerpt"] and q["source"] not in speaker_trace.SOURCE_KINDS):
+            return []
+        parts = _reading_group(gateway, q["expand"], q, rank, "shared_details", index)
+        if len(parts) != 1 or parts[0]["via"] != "shared_details":
+            return []
+        link = _link(q, q["source"], "shared_details", rank)
+        # An old question or retelling can locate a discussion, never witness
+        # who did what. Only flag caution, not a guessed actor or status.
+        if cue in ("question_or_condition", "reported_or_quoted"):
+            link["wording_cue"] = cue
+        if q["excerpt"]:
+            link["context_incomplete"] = True
+        if "possible_correction" in parts[0]:
+            link["possible_correction"] = parts[0]["possible_correction"]
+        cards.append(link)
     return cards
 
 
@@ -921,6 +989,10 @@ class EverydayRecall:
                     selected.append(dict(q, support=dict(offset=offset, length=len(exact))))
             audit.update(review=checked["sufficiency"], gap=checked["gap"],
                          relations=[judgments[c]["relation"] for c in local])
+            # A local update during review can add a response without
+            # changing the selected record's own digest.
+            if speaker_trace.unresolved_reply(self.gateway, selected) is not None:
+                raise ValueError("response changed during review")
             result["quotes"] = selected
         except Exception:
             # An optional provider may raise arbitrary exceptions with private payloads.
@@ -958,13 +1030,27 @@ class EverydayRecall:
             if path and not index:
                 return result
 
+            reserve = None
+
             def groups():
+                nonlocal reserve
                 if compared is not None or not self.search:
                     return compared or (), (), ()
                 # Keep manual requests, reviewed references and the original
                 # ranking intact. Only the local dialogue can inspect backups.
                 hints = (_reading_hint(text, result["audit"]["constraints"])
                          if packet is None and result["audit"].get("constraints") else ())
+                local = (packet is None and result["audit"].get("reason_for_hold") == "scoped_question"
+                         and hasattr(self.search, "compare_for_reading"))
+                if local:
+                    try:
+                        data, rare = self.search.compare_for_reading(text, hints)
+                        reserve = data["original"], rare
+                        return data["original"][:3], hints, data.get("extra", ())
+                    except _ERRORS:
+                        # The extra slots or alternate clause may have been the
+                        # only failure. Retry the original first page just once.
+                        return self.search.compare_many(text, (), 3)["original"], (), ()
                 try:
                     data = self.search.compare_many(text, hints, 3)
                 except _ERRORS:
@@ -976,6 +1062,10 @@ class EverydayRecall:
 
             cards = _reading_positions(self.gateway, text, groups, index, packet or result,
                                        constraints=result["audit"].get("constraints", ()))
+            if not cards and reserve:
+                cards = _detail_positions(self.gateway, text, index, *reserve)
+                if not _fits_brief({**result, "reading_candidates": cards}):
+                    return result
             if cards:
                 result["reading_candidates"] = cards
         except _ERRORS:
@@ -994,22 +1084,17 @@ class EverydayRecall:
 
     def _check_replies(self, result):
         """An unpaired withdrawal cannot enter a review, receipt, or later reference."""
-        for quote in result["quotes"]:
-            disputed = speaker_trace.disputed_reply(self.gateway, quote)
-            if disputed is None:
-                continue
-            # A complete reviewed change may already include all the replies.
-            present = {q["expand"]["record_id"] for q in result["quotes"] if not q["excerpt"]}
-            if disputed and all(p["expand"]["record_id"] in present for p in disputed[1:]):
-                continue
-            self.clear()
-            held = _result("open_originals", reason_for_hold="reply_needs_review", **result["audit"])
-            if disputed and self.delivery is None and self.reviewer is None:
-                links = [_link(p, quote["source"], "check_reply") for p in disputed]
-                if _fits_brief({**held, "reading_candidates": links}):
-                    held["reading_candidates"] = links
-            return held
-        return result
+        pending = speaker_trace.unresolved_reply(self.gateway, result["quotes"])
+        if pending is None:
+            return result
+        quote, disputed = pending
+        self.clear()
+        held = _result("open_originals", reason_for_hold="reply_needs_review", **result["audit"])
+        if disputed and self.delivery is None and self.reviewer is None:
+            links = [_link(p, quote["source"], "check_reply") for p in disputed]
+            if _fits_brief({**held, "reading_candidates": links}):
+                held["reading_candidates"] = links
+        return held
 
     def ask(self, text, *, room, branch, turn, limit=5):
         """Deliberate search. Keep the independent brief intact, add at most two original leads."""
@@ -1059,8 +1144,9 @@ class EverydayRecall:
                 matches = signals & topics._cues(quote["text"])
                 if not any(set(a).isdisjoint(b) for a in matches for b in matches):
                     continue
-                follow = _followup(self.gateway, quote)
-                if self.reviewer is not None and speaker_trace.disputed_reply(self.gateway, quote) is not None:
+                try:
+                    follow = _followup(self.gateway, quote)
+                except ValueError:
                     continue
                 if follow:
                     if self.reviewer is not None:
@@ -1140,7 +1226,7 @@ class EverydayRecall:
             return _result("quiet")
         if self.story_turns and story_topic(text):
             try:
-                return self._story_turn(text)
+                return self._check_replies(self._story_turn(text))
             except _ERRORS:
                 return _result("open_originals", reason_for_hold="story_unavailable")
         follow = reference(text)
@@ -1152,8 +1238,7 @@ class EverydayRecall:
             except _ERRORS:
                 return _result("open_originals")
         revisit = None
-        if not (semantic_notice.LOOK_BACK.search(text) or FORGOT.search(text)
-                or re.search("上次|上回|记不记得|说过|来着", text)):
+        if not reading_details.LOOK_BACK.search(text):
             # A recurrence is not a request to run an external reviewer. A
             # concrete subject AND a second detail must survive in one source.
             if self.reviewer is not None or not self.search or _NON_EVENT.search(compact):

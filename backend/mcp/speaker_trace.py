@@ -12,7 +12,7 @@ from backend.memory.quote_window import body_start, starts_correction
 from backend.memory.records_v1 import _connect_readonly, _content_phase, _quoted_wording_anchors
 from backend.memory.reply_parts import MAX_MEMBERSHIPS, SECRET_MARKER, SOURCE_KINDS, process_record_kind
 from backend.memory.reviewed_topics import BRANCH_ROWS
-from backend.memory.summary_correction_cues import CLARIFY, reply_replaces_preview
+from backend.memory.summary_correction_cues import CLARIFY, QUOTED, locate, reply_replaces_preview
 from .recall_packets import MAX_RECORD_ID_CHARS, _fits_brief, content_hash, json_bytes
 
 
@@ -287,36 +287,97 @@ def _split_group(conn, gateway, row, cue, raw, asked):
     return reply
 
 
+def _objections(anchor, reply, following, initiative):
+    """Match the target first. Adjacency alone cannot overrule a named target."""
+    first, first_cue = following[0]
+    agreement = first_cue in {"acknowledgement", "assent", "delegation"}
+    related = []
+    for i, (row, cue) in enumerate(following):
+        body = row["content"]
+        plain = body[body_start(body):].strip()
+        replaced = reply_replaces_preview(anchor["content"], body)
+        # A later sentence can quote the replacement instead of the target.
+        opening = re.split(r"[。！？!?；;]", plain, maxsplit=1)[0]
+        terms = set(_quoted_wording_anchors(opening))
+        terms.update(m[1] for m in QUOTED.finditer(opening))
+        cited = any(len(word) >= 2 and word in anchor["content"] for word in terms)
+        cites_agreement = i and agreement and any(word in first["content"] for word in terms)
+        if terms and not (replaced or cited or cites_agreement):
+            continue
+        own = anchor["role"] == "user" and not i
+        retracts = (own and cue == "dispute_or_revision" and
+                    (_WITHDRAW.match(plain) or plain.startswith("我") and CLARIFY.match(plain)))
+        if retracts and not cited and any(label != "acknowledgement" for _, label in reply):
+            return None  # The answer may have introduced another statement.
+        direct = own and not reply and starts_correction(body)
+        responds = (initiative and not i) or (i and agreement)
+        if starts_correction(body) and not (direct or cited or replaced or retracts):
+            if own or not responds:
+                return None  # A bare objection could address either speaker.
+        if replaced or retracts or direct or (cue == "dispute_or_revision" and (cited or responds)):
+            if i and agreement:
+                related.append(first)
+            related.append(row)
+    return related
+
+
 def disputed_reply(gateway, quote):
-    """Return local pointers for a challenged reply. None permits the ordinary path."""
-    if quote.get("role") != "assistant" or quote.get("source") not in SOURCE_KINDS:
+    """None permits a quote, [] withholds it, a list links the disputed words.
+
+    Either speaker can be the source of an obsolete statement. An intervening
+    assistant reply, even a long one, is not proof the user stood by it.
+    """
+    if quote.get("source") not in SOURCE_KINDS:
         return None
-    initiative = wording(quote["text"]) in _INITIATIVE
     with closing(_connect_readonly(gateway.db_path)) as conn:
         conn.execute("BEGIN")
-        exchange = _exchange(conn, gateway, quote["expand"], {})
-    if exchange is None:
-        return [] if initiative else None
-    reply, following = exchange
-    anchor = next(i for i, (r, _) in enumerate(reply) if r["record_id"] == quote["expand"]["record_id"])
-    if initiative and reply[anchor][1] not in _INITIATIVE:
+        rows = linked_reply.response_window(conn, gateway, quote["expand"])
+    if (not rows or rows[0]["role"] != quote["role"]
+            or any(not _eligible(dict(r, created_at=r["recorded_at"]), {}) for r in rows)):
+        return []  # A gap, split history or inaccessible response might conceal a correction.
+    anchor = rows[0]
+    if quote.get("excerpt") and (locate(anchor["content"], anchor["role"])[0] is not None
+                                 or _cue(anchor) == "dispute_or_revision"):
+        return []  # A partial hit may omit the correction in this very message.
+    after = next((i for i, r in enumerate(rows[1:], 1) if r["role"] == "user"), len(rows))
+    reply = [(r, cue) for r in rows[1:after] if (cue := _cue(r)) != "display"]
+    following = [(r, _cue(r)) for r in rows[after:]]
+    if reply and reply[-1][0]["phase"] != "final_answer":
+        return []
+    initiative = wording(quote["text"]) in _INITIATIVE
+    if initiative and _cue(anchor) not in _INITIATIVE:
         return []  # The excerpt may have cut the speaker's quotation or condition.
-    changes = [(r, label) for r, label in reply[anchor+1:]
-               if label == "dispute_or_revision" and (initiative or starts_correction(r["content"]))]
+    changes = [r for r, label in reply if r["phase"] == "final_answer" and (
+        reply_replaces_preview(anchor["content"], r["content"])
+        or (anchor["role"] == "assistant" and label == "dispute_or_revision"
+            and (initiative or starts_correction(r["content"]))))]
     if following:
-        replaced = any(reply_replaces_preview(quote["text"], r["content"]) for r, _ in following)
-        disputed = any(label == "dispute_or_revision" for _, label in following)
-        if replaced or (disputed and (
-                (following[0][1] in _REPLIES and (initiative or len(following) == 2))
-                or quote["expand"]["record_id"] in _referenced_in(reply + following))):
-            changes.extend(following)
+        related = _objections(anchor, reply, following, initiative)
+        if related is None:
+            return []
+        changes.extend(related)
     if not changes:
         return None
     if len(changes) > 2:
         return []
     return [dict(role=r["role"], expand=dict(record_id=r["record_id"],
                                              expected_content_sha256=r["expected_content_sha256"]))
-            for r, _ in [reply[anchor], *changes]]
+            for r in [anchor, *changes]]
+
+
+def unresolved_reply(gateway, quotes):
+    """A correction must follow the original, in full, in the same group."""
+    for start, quote in enumerate(quotes):
+        required = disputed_reply(gateway, quote)
+        if required is None:
+            continue
+        group = quotes[start:start + len(required)]
+        if not required or len(group) != len(required) or any(
+                q["excerpt"] or q["source"] != quote["source"] or q["role"] != p["role"]
+                or any(q["expand"][key] != value for key, value in p["expand"].items())
+                for q, p in zip(group, required, strict=True)):
+            return quote, required
+    return None
 
 
 def _neighbours(anchor, raw):

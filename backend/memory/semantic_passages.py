@@ -261,6 +261,24 @@ class PassageSearch:
         result = self.compare_many(query, (), limit)
         return {k: result[k] for k in ("constraints", "passages", "production_accepted")}
 
+    def compare_for_reading(self, query, hints):
+        """One local scan. Keep alternate clauses' original three-slot exclusions.
+
+        Only return characters supplied by this reader, never the vocabulary
+        or its counts. A common character in a rare expression is a poor
+        reason to reopen another conversation.
+        """
+        result = self.compare_many(query, hints, 3 if hints else 10)
+        if not result["lanes"]:
+            return result, frozenset()
+        # The verified layout for this call already has log((N+1)/(df+1)),
+        # by visible message, ignoring process text. Use the same 1/32
+        # background threshold as the reviewed-topic reader.
+        _, _, layout = self._saved
+        weights = layout[4]
+        rare = frozenset(c for c in query if weights.get(ord(c), 0) >= math.log(32))
+        return result, rare
+
     def compare_many(self, query, variants, limit=10, *, reviewed_index=None):
         """Caller-supplied search hints only. Never return reformulations as evidence."""
         if type(limit) is not int or not 1 <= limit <= 10:

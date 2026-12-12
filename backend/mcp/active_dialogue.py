@@ -5,6 +5,8 @@ from copy import deepcopy
 from secrets import token_hex
 import sqlite3
 
+from .speaker_trace import unresolved_reply
+
 
 COOLDOWN_TURNS = 6
 _FOLLOWUPS = {"resume_original", "resume_reviewed_topic", "previous_reviewed_topic"}
@@ -43,7 +45,8 @@ class ActiveDialogue:
         try:
             if (self._binding and type(turn) is int and turn == self._last_turn
                     and (room, branch) == scope[:2] and self._bound(room, branch)
-                    and self._binding.permits(self.reader.gateway, quotes)):
+                    and self._binding.permits(self.reader.gateway, quotes)
+                    and unresolved_reply(self.reader.gateway, quotes) is None):
                 return True
         except (ValueError, TypeError, OSError, sqlite3.Error, KeyError, RuntimeError):
             pass

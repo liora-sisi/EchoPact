@@ -28,7 +28,7 @@ def _at(view, scope, position):
                 expected_content_sha256=row["content_sha256"], recorded_at=row["created_at"])
 
 
-def _exchange(view, scope, position, key, *, limit=None, minimum=3):
+def _exchange(view, scope, position, key, *, limit=None, minimum=3, tail=False):
     # Stop at boundaries, never jump over an inaccessible or missing position.
     if type(position) is not int:
         return None
@@ -39,6 +39,12 @@ def _exchange(view, scope, position, key, *, limit=None, minimum=3):
         row = _at(view, scope, start)
         if not row or (start == position and row["id"] != key):
             return None
+        if tail:
+            # A check for subsequent objections needs only the visible anchor
+            # and its suffix. It must not grant access to an earlier prompt.
+            if row["role"] not in ("assistant", "user") or row["phase"] not in (None, "final_answer"):
+                return None
+            break
         if row["role"] == "user":
             break
         if row["role"] != "assistant" or row["phase"] not in parts.PROCESS_PHASES | {"final_answer"}:
@@ -46,7 +52,7 @@ def _exchange(view, scope, position, key, *, limit=None, minimum=3):
         start -= 1
     else:
         return None
-    rows, body = [row], False
+    rows, body = [row], row["role"] == "assistant"
     while True:
         row = _at(view, scope, start + len(rows))
         if not row or row["role"] == "user":
@@ -57,7 +63,7 @@ def _exchange(view, scope, position, key, *, limit=None, minimum=3):
             # when no process text was emitted. Count parts, not phase names.
             # A literal user statement at the very end can stand alone. A gap,
             # unreadable response or duplicate position is not an end.
-            if (minimum == 1 and len(rows) == 1 and end == position and not row
+            if (minimum == 1 and len(rows) == 1 and end == position and (tail or not row)
                     and ends_turn(view.conn, view.gateway.agent_id, scope, end)):
                 return rows
             if len(rows) >= minimum and body and end >= position and ends_turn(view.conn, view.gateway.agent_id, scope, end):
@@ -136,7 +142,7 @@ def _preceding(view, scope, pos):
 
 
 def _read(view, point, branch, *, limit=None, responses=False, from_response=False,
-          allow_unanswered=False, char_budget=None):
+          allow_unanswered=False, char_budget=None, tail=False):
     anchor = view.conn.execute("SELECT id,source_kind,conversation_id,content_sha256 FROM records_v1 "
                                "WHERE record_id=?", (point["record_id"],)).fetchone()
     if (not anchor or anchor["source_kind"] not in parts.SOURCE_KINDS
@@ -161,7 +167,8 @@ def _read(view, point, branch, *, limit=None, responses=False, from_response=Fal
     else:
         key, step = anchor["id"], 0
     minimum = 1 if allow_unanswered else 2
-    rows = _exchange(view, scope, pos - step, key, limit=limit, minimum=minimum if responses else 3)
+    rows = _exchange(view, scope, pos - step, key, limit=limit, minimum=minimum if responses else 3,
+                     tail=tail)
     if not rows:
         return None
     offset = next(i for i, row in enumerate(rows) if row["id"] == key) + step
@@ -209,6 +216,17 @@ def for_verification(conn, gateway, point, *, allow_unanswered=False):
     """Check the complete local exchange and responses. Never return a prefix."""
     return _read(SimpleNamespace(conn=conn, gateway=gateway), point, None, limit=_VERIFY_ROWS,
                  responses=True, allow_unanswered=allow_unanswered, char_budget=_VERIFY_CHARS)
+
+
+def response_window(conn, gateway, point):
+    """Only for vetoing or linking a selected statement, never independent evidence.
+
+    Check its suffix and the next response on *all* paths, even if the anchor
+    is a user message, an answer without an archived prompt, or the first
+    of several consecutive user messages. Do not use this to expand a turn.
+    """
+    return _read(SimpleNamespace(conn=conn, gateway=gateway), point, None, limit=_VERIFY_ROWS,
+                 responses=True, allow_unanswered=True, char_budget=_VERIFY_CHARS, tail=True)
 
 
 def related_parts(conn, gateway, point):
