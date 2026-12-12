@@ -1,6 +1,7 @@
-"""Find two distinct details in one original. Never infer an event from them."""
+"""Locate shared wording in one original. Never infer an event from a match."""
 from __future__ import annotations
 
+from difflib import SequenceMatcher
 import re
 
 from backend.memory.quote_window import query_cues
@@ -27,13 +28,27 @@ def _pairs(text, words, distance):
                     yield (a, b), "".join(sentence[i:j+2].split())
 
 
-def corroborated(text, rare, filler, originals):
-    """A more specific match may dominate another. Never choose between ties."""
+def retrospective(text):
     sentences = [s for s in _BOUNDARY.split(text) if LOOK_BACK.search(s)]
     if len(sentences) != 1:
-        return []
+        return ""
     sentence = sentences[0]
-    clause = sentence[max(m.end() for m in LOOK_BACK.finditer(sentence)):]
+    return sentence[max(m.end() for m in LOOK_BACK.finditer(sentence)):]
+
+
+def literal_spans(clause, body):
+    """Only contiguous characters actually present in both texts qualify."""
+    matcher = SequenceMatcher(a=clause, b=body, autojunk=False)
+    for i, _, size in matcher.get_matching_blocks():
+        if size >= 4:
+            yield from re.findall(r"[\u3400-\u9fff]{4,}", clause[i:i + size])
+
+
+def corroborated(text, rare, filler, originals):
+    """A more specific match may dominate another. Never choose between ties."""
+    clause = retrospective(text)
+    if not clause:
+        return []
     cues = (query_cues(text) & _cues(clause)) - filler
     words = {w for w in cues if len(w) == 2 and not rare.isdisjoint(w)}
     pairs = {}

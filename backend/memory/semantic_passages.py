@@ -20,12 +20,27 @@ LOCAL_VECTOR_MIB = 512
 # A comparison may locate candidates for these questions. It cannot settle their
 # attribution, polarity or ordering. The ordinary constraint gate remains intact.
 _CHECK = {"negation_or_revision", "order_or_count", "speaker_or_relationship"}
-_STOP = re.compile(r"(?:别|不要|不用|停止|禁止|不许|无需|不想|不准).{0,5}(?:回忆|想起|找|查|搜|提|翻|召回)|排除|除外|仅|只有")
+_STOP = re.compile(
+    r"(?:别|不要|不用|停止|禁止|不许|无需|不想|不准).{0,5}(?:回忆|想起|找|查|搜|提|翻|看|读|召回)"
+    # Restricting whose words to consult is different from recalling an
+    # ordinary action such as using only one colour on a drawing.
+    r"|排除|除外|仅|只(?:有|限|看|听|读|从|找|搜|查|翻)|只用[我你他她]们?(?:的|说|写|提)|不看"
+)
 
 
 def can_locate(query, reasons):
     """A search may locate the original without resolving its constraints."""
-    return not set(reasons) - _CHECK and not _STOP.search(query) and not declines_lookup(query)
+    compact = "".join(query.split())
+    if set(reasons) - _CHECK or _STOP.search(compact) or declines_lookup(compact):
+        return False
+    # Spaces between syllables can hide a source or date restriction. Use
+    # the second reading only to veto, never as a replacement search string.
+    if query != compact:
+        try:
+            return not set(assess_question(compact, None)["reasons"]) - _CHECK
+        except PlannerError:
+            return False
+    return True
 
 
 def comparison_terms(text):

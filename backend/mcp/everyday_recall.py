@@ -17,7 +17,7 @@ from backend.memory.passage_caretaker import question_guard
 from backend.memory.quote_window import query_cues, starts_correction
 from backend.memory.identity import all_visible_rowids, can_read_record, visible_record_rowids_query
 from backend.memory.records_v1 import _connect_readonly, _content_phase, _focused_query_segments
-from backend.memory.query_caretaker import assess_question, validate_question
+from backend.memory.query_caretaker import CONSTRAINT_CUES, assess_question, validate_question
 from backend.memory.recent_handoff import DEMONSTRATIVE, FORGOT, LOOK_BACK
 from backend.memory.dialogue_reference import NO_LOOKUP, is_aside, reference
 from backend.memory.semantic_passages import LOCAL_VECTOR_MIB, PassageSearch, can_locate, comparison_terms
@@ -336,6 +336,18 @@ def _listed_ids(packet):
     return seen
 
 
+def _brief_ids(section):
+    """Also cover nested speaker groups, story mentions and their corrections."""
+    if isinstance(section, dict):
+        if "record_id" in section:
+            yield section["record_id"]
+        for part in section.values():
+            yield from _brief_ids(part)
+    elif isinstance(section, (list, tuple)):
+        for part in section:
+            yield from _brief_ids(part)
+
+
 def _link(point, source, via, rank=1):
     """A private reading position, never an offer or a dialogue anchor."""
     return dict(status="unverified_lead", via=via, group_rank=rank, role=point["role"],
@@ -345,7 +357,7 @@ def _link(point, source, via, rank=1):
 
 def _locatable(text, reasons):
     compact = re.sub(r"\s+", "", text)
-    return (can_locate(compact, reasons) and not topics.SCOPED_QUERY.search(compact)
+    return (can_locate(text, reasons) and not topics.SCOPED_QUERY.search(compact)
             and not topic_notice._STOP.search(compact)
             and not starts_correction(compact))
 
@@ -355,7 +367,7 @@ def _mentions_title(index, signals):
                          for w in index["windows"] for e in w["events"])
 
 
-def _specific_matches(gateway, matches):
+def _specific_matches(gateway, matches, *, max_records=None):
     """Rank the shared wording by how much it narrows this reader's archive."""
     if not matches:
         return
@@ -366,6 +378,8 @@ def _specific_matches(gateway, matches):
         # locate one record (log N - log df >= log N / 2). Test shared phrases
         # together. Two common descriptions can identify a distinctive event.
         limit = isqrt(len(visible))
+        if max_records is not None:
+            limit = min(limit, max_records)
         frequency = {}
         for shared, _ in matches:
             if shared in frequency:
@@ -681,6 +695,32 @@ def _reading_positions(gateway, text, get_groups, index, packet, *, constraints=
     return cards
 
 
+def _unverified_positions(gateway, index, matches, via):
+    """A shared phrase or detail can only authorize re-reading its source."""
+    cards = []
+    for rank, q in enumerate(matches, 1):
+        cue = speaker_trace.wording(q["text"])
+        if (cue == "dispute_or_revision" or correction_cue(q["text"], q["role"])[0] is not None
+                or q["excerpt"] and q["source"] not in speaker_trace.SOURCE_KINDS):
+            return []
+        parts = _reading_group(gateway, q["expand"], q, rank, via, index)
+        if len(parts) != 1 or parts[0]["via"] != via:
+            return []
+        link = _link(q, q["source"], via, rank)
+        # An old question or retelling can locate a discussion, never witness
+        # who did what. Only flag caution, not a guessed actor or status.
+        if cue in ("question_or_condition", "reported_or_quoted"):
+            link["wording_cue"] = cue
+        elif any(word in q["text"] for word in CONSTRAINT_CUES["negation_or_revision"]):
+            link["wording_cue"] = "possible_negation_or_revision"
+        if q["excerpt"]:
+            link["context_incomplete"] = True
+        if "possible_correction" in parts[0]:
+            link["possible_correction"] = parts[0]["possible_correction"]
+        cards.append(link)
+    return cards
+
+
 def _detail_positions(gateway, text, index, groups, rare):
     """Last resort in a local rehearsal. Never widen a reviewer or host request."""
     if (len(rare) < 2 or speaker_trace.action_claim(text)
@@ -688,26 +728,7 @@ def _detail_positions(gateway, text, index, groups, rare):
         return []
     originals = (_read(gateway, pointer) for group in groups for pointer in group["pointers"])
     matches = reading_details.corroborated(text, rare, _FILLER, originals)
-    cards = []
-    for rank, q in enumerate(matches, 1):
-        cue = speaker_trace.wording(q["text"])
-        if (cue == "dispute_or_revision" or correction_cue(q["text"], q["role"])[0] is not None
-                or q["excerpt"] and q["source"] not in speaker_trace.SOURCE_KINDS):
-            return []
-        parts = _reading_group(gateway, q["expand"], q, rank, "shared_details", index)
-        if len(parts) != 1 or parts[0]["via"] != "shared_details":
-            return []
-        link = _link(q, q["source"], "shared_details", rank)
-        # An old question or retelling can locate a discussion, never witness
-        # who did what. Only flag caution, not a guessed actor or status.
-        if cue in ("question_or_condition", "reported_or_quoted"):
-            link["wording_cue"] = cue
-        if q["excerpt"]:
-            link["context_incomplete"] = True
-        if "possible_correction" in parts[0]:
-            link["possible_correction"] = parts[0]["possible_correction"]
-        cards.append(link)
-    return cards
+    return _unverified_positions(gateway, index, matches, "shared_details")
 
 
 _MIXED_DAYS = re.compile(
@@ -833,7 +854,33 @@ class ManualReadingIndex:
                 return True
         return False
 
-    def supplement(self, packet, arguments, *, more=False):
+    def _more_wording(self, text, packet, index, reserve):
+        """On explicit request, look past the first page for a rare verbatim span."""
+        clause = reading_details.retrospective(text)
+        if (not clause or speaker_trace.action_claim(text) or correction_cue(text, "user")[0] is not None
+                or packet.get("reviewed_topic")):
+            return []
+        seen = set(_brief_ids(packet))
+        signals = query_cues(text) & (topics._cues(clause) - _FILLER)
+        matches = []
+        for group in reserve:
+            for point in group["pointers"]:
+                if point["record_id"] in seen:
+                    continue
+                q = _read(self.gateway, point)
+                for span in reading_details.literal_spans(clause, q["text"]):
+                    if topic_notice._distinct(topics._cues(span) & signals):
+                        # Each literal must qualify on its own. Never pool weak
+                        # matches from different parts of a long answer.
+                        matches.append(((span,), q))
+        unique = {}
+        for q, _ in _specific_matches(self.gateway, matches, max_records=10):
+            unique.setdefault(q["expand"]["record_id"], q)
+            if len(unique) > 2:
+                return []
+        return _unverified_positions(self.gateway, index, unique.values(), "rare_phrase")
+
+    def supplement(self, packet, arguments, *, more=False, trace=None):
         text = arguments["query"]
         try:
             compact = re.sub(r"\s+", "", text)
@@ -845,7 +892,7 @@ class ManualReadingIndex:
             activities = _day_activities(text, packet)
             guard = question_guard(text, None)
             held = guard["decision"] != "eligible"
-            if not activities and held and not _locatable(text, guard["reasons"]):
+            if not activities and not _locatable(text, guard["reasons"]):
                 return
             path = self.gateway.reviewed_topic_index
             index = topics.load_index(path, self.gateway.agent_id, strict_corrections=True) if path else None
@@ -857,10 +904,25 @@ class ManualReadingIndex:
                     packet["reading_candidates"] = cards
                 return
             if held:
+                reserve = ()
+
                 def groups():
+                    nonlocal reserve
+                    if more:
+                        try:
+                            hits = self._search().compare_many(text, (), 10)["original"]
+                            reserve = hits[3:]
+                            return hits[:3], (), ()
+                        except _ERRORS:
+                            pass  # An unavailable extra hit must not cost the first page.
                     return self._search().compare_many(text, (), 3)["original"], (), ()
 
                 cards = _reading_positions(self.gateway, text, groups, index, packet, constraints=guard["reasons"])
+                if not cards and reserve:
+                    previous = {**packet, "speaker_trace": trace} if trace else packet
+                    cards = self._more_wording(text, previous, index, reserve)
+                    if not _fits_brief({**previous, "reading_candidates": cards}):
+                        return
                 if cards:
                     packet["reading_candidates"] = cards
                 return

@@ -592,7 +592,7 @@ class StdioMcpServer:
                     if self.reading_index is not None and arguments.get("detail") == "brief" and related is not False:
                         # The optional reading guide must not crowd out a vector hit or a linked correction.
                         trace = packet.pop("speaker_trace", None)
-                        self.reading_index.supplement(packet, arguments, more=related is True)
+                        self.reading_index.supplement(packet, arguments, more=related is True, trace=trace)
                         if trace and _fits_brief({**packet, "speaker_trace": trace}):
                             packet["speaker_trace"] = trace
                     result = _tool_result(packet)
