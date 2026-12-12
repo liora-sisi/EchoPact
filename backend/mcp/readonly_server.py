@@ -493,8 +493,19 @@ class ReadonlyGateway:
             conn.close()
 
 
-def tool_definitions() -> list[Dict[str, Any]]:
-    return [copy.deepcopy(tool) for tool in TOOLS]
+def tool_definitions(*, local_reading=False) -> list[Dict[str, Any]]:
+    tools = [copy.deepcopy(tool) for tool in TOOLS]
+    if local_reading:
+        recall = next(tool for tool in tools if tool["name"] == "recall_context")
+        recall["inputSchema"]["properties"]["include_related"] = {
+            "type": "boolean",
+            "description": (
+                "Local brief only. Omit for automatic lookup. After opening the cited originals, "
+                "set true with the same query if more leads are needed. False skips the supplement. "
+                "This cannot broaden access, source or date limits."
+            ),
+        }
+    return tools
 
 
 def _tool_result(payload: Mapping[str, Any], *, is_error: bool = False) -> Dict[str, Any]:
@@ -548,7 +559,7 @@ class StdioMcpServer:
             elif method == "ping":
                 result = {}
             elif method == "tools/list":
-                result = {"tools": tool_definitions()}
+                result = {"tools": tool_definitions(local_reading=self.reading_index is not None)}
             elif method == "tools/call":
                 params = message.get("params") or {}
                 name = params.get("name")
@@ -556,9 +567,17 @@ class StdioMcpServer:
                 if not isinstance(arguments, Mapping):
                     raise ValueError("tool arguments must be an object")
                 if name == "recall_context":
+                    # Keep the local preference out of the baseline gateway and
+                    # other transports. Neither the query nor the limit changes.
+                    related = None
+                    if self.reading_index is not None and "include_related" in arguments:
+                        arguments = dict(arguments)
+                        related = arguments.pop("include_related")
+                        if type(related) is not bool or arguments.get("detail") != "brief":
+                            raise ValueError("include_related requires a boolean and brief detail")
                     packet = self.gateway.recall(arguments)
-                    if self.reading_index is not None and arguments.get("detail") == "brief":
-                        self.reading_index.supplement(packet, arguments)
+                    if self.reading_index is not None and arguments.get("detail") == "brief" and related is not False:
+                        self.reading_index.supplement(packet, arguments, more=related is True)
                     result = _tool_result(packet)
                 elif name == "expand_record":
                     result = _tool_result(self.gateway.expand(arguments, with_links=True))

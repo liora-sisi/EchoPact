@@ -245,6 +245,51 @@ def test_held_title_uses_only_its_checked_references_and_never_splits_an_update(
     assert "reading_candidates" not in send(reader, "我还记得雨伞挂在门口了。", turn=3)
 
 
+def test_local_brief_can_reopen_the_same_question_without_filling_a_located_topic(pair, monkeypatch):
+    gateway = pair[0]
+    with monkeypatch.context() as m:
+        m.delenv("ECHO_PACT_MCP_PASSAGE_INDEX", raising=False)
+        plain = StdioMcpServer(gateway)
+    monkeypatch.setenv("ECHO_PACT_MCP_PASSAGE_INDEX", "fixture")
+    monkeypatch.setenv("ECHO_PACT_MCP_MODEL_DIRECTORY", "fixture")
+    server = StdioMcpServer(gateway)
+    calls = []
+    search = Search(gateway, "fiction-3")
+    monkeypatch.setattr(server.reading_index, "_search", lambda: calls.append(True) or search)
+
+    def fields(server):
+        tools = server.handle(dict(id=1, method="tools/list"))["result"]["tools"]
+        return next(t for t in tools if t["name"] == "recall_context")["inputSchema"]["properties"]
+
+    def call(server, **kwargs):
+        return server.handle(dict(id=1, method="tools/call", params=dict(
+            name="recall_context", arguments=kwargs)))["result"]
+
+    assert "include_related" in fields(server) and "include_related" not in fields(plain)
+    args = dict(query="突然想起雨伞挂在门口。", detail="brief", limit=1)
+    original = gateway.recall(args)
+    assert original["reviewed_topic"]["originals"]
+    assert call(server, **args)["structuredContent"] == original and not calls
+    second = call(server, include_related=True, **args)["structuredContent"]
+    assert second.pop("reading_candidates")[0]["expand"]["record_id"] == "fiction-3"
+    assert second == original and len(calls) == 1
+    calls.clear()
+    extra = dict(args, query="突然想起雨伞挂在门口，码头的木箱呢？")
+    assert call(server, include_related=False, **extra)["structuredContent"] == gateway.recall(extra)
+    assert not calls
+    assert call(server, **extra)["structuredContent"]["reading_candidates"] and len(calls) == 1
+    calls.clear()
+    for opts in (dict(include_projection=False), dict(query="2040年4月7日我们聊了哪些事情？"),
+                 dict(query="别 查之前挂在门口的雨伞了。"), dict(as_of="2040-04-06T00:00:00Z")):
+        request = {**args, **opts}
+        assert call(server, include_related=True, **request)["structuredContent"] == gateway.recall(request)
+    assert not calls
+    assert call(plain, include_related=True, **args)["isError"]
+    assert call(server, **dict(args, detail="full"), include_related=True)["isError"]
+    for value in (1, "false", None):
+        assert call(server, include_related=value, **args)["isError"]
+
+
 def test_bad_digest_or_unavailable_vector_preserves_baseline(stack, monkeypatch):
     stack.search.points[0]["expected_content_sha256"] = "0" * 64
     rejected = send(stack)

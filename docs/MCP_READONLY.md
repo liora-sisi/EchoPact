@@ -120,6 +120,16 @@ passage search loads the encoder on demand. Short lookups, date lookups and
 held questions resolved solely through reviewed references skip that load.
 The original brief still works if the index or model is unavailable.
 
+Only a configured local STDIO reader advertises the optional boolean
+`include_related` for `recall_context` with `detail="brief"`. Omit it on the
+first request. A unique reviewed topic with a qualifying original that
+supports distinct clues and covers the additional wording can skip speculative
+passages. If that source leaves the question open, repeat the same query with
+`include_related=true` to ask for the supplemental search. Set it to false
+to read the ordinary brief alone. Neither option changes the query, the
+baseline ranking or the limits on dates, scope, corrections or access.
+Explicit `as_of` or `include_projection=false` still disables the supplement.
+
 For a single-owner reader on **trusted, immutable local snapshots**, set
 `ECHO_PACT_MCP_VECTOR_CACHE_MIB` to an integer from 0 to 512. This limits
 decoded vector blocks only. Leave room for the local encoder, postings and

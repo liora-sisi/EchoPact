@@ -375,7 +375,31 @@ class ManualReadingIndex:
                                         cache_mib=_cache_mib(0))
         return self.search
 
-    def supplement(self, packet, arguments):
+    def _located(self, text, packet, index):
+        """Skip a speculative search only when the first page has a usable source."""
+        hint = packet.get("reviewed_topic")
+        match = hint and index and topic_notice._single_match(index, text)
+        if not match or hint.get("topic") != match[1]["topic"]:
+            return False
+        points = hint["originals"]
+        if not topic_notice.qualifies(index, [p["expand"] for p in points]):
+            return False
+        # A title alone is never evidence. Extra details outside this topic
+        # still warrant a search unless the same citation contains them.
+        terms = topics._cues(semantic_notice.LOOK_BACK.sub(" ", text)) - _FILLER
+        other = terms - topics._cues(hint["topic"])
+        for point in points:
+            try:
+                quote = _read(self.gateway, point["expand"], point["role"])
+            except ValueError:
+                # A process-only citation cannot stand in for a visible reply.
+                continue
+            words = topics._cues(quote["text"])
+            if topic_notice._distinct(match[2] & words) and other <= words:
+                return True
+        return False
+
+    def supplement(self, packet, arguments, *, more=False):
         text = arguments["query"]
         try:
             compact = re.sub(r"\s+", "", text)
@@ -403,7 +427,7 @@ class ManualReadingIndex:
                 if cards:
                     packet["reading_candidates"] = cards
                 return
-            if not comparison_terms(text):
+            if not comparison_terms(text) or (not more and self._located(text, packet, index)):
                 return
             groups = self._search().compare_many(text, (), 5)["original"]
             cards = _reading_cards(self.gateway, packet, groups, index, _listed_ids(packet))
