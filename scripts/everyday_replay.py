@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import closing, redirect_stderr, redirect_stdout
+from contextlib import closing, ExitStack, redirect_stderr, redirect_stdout
 import json
 import os
 from pathlib import Path
@@ -46,7 +46,7 @@ def _known(old, agent, row):
     return any(can_read_record(old, agent, key) for key, in matches)
 
 
-def _turns(old, new, agent, cutoff, counts):
+def _turns(old, new, agent, cutoff, counts, *, baseline=None):
     visible, args = visible_record_rowids_query(new, agent)
     # Select the stored primary membership once, even along a shared prefix.
     # The official adapter sorts the current leaf first. Never guess a position.
@@ -69,7 +69,8 @@ def _turns(old, new, agent, cutoff, counts):
         if _content_phase(OFFICIAL, row["source_ref"]) not in (None, "final_answer"):
             continue
         key = row["conversation_id"], row["message_id"]
-        if key in seen or _known(old, agent, row):
+        if (key in seen or _known(old, agent, row)
+                or baseline is not None and _known(baseline, agent, row)):
             counts["excluded_repeats"] += 1
             continue
         seen.add(key)
@@ -143,11 +144,58 @@ def _observe(host, result, earlier, cutoff, counts):
     counts["unavailable"] += int(hold in ("unavailable", "stale_shelf"))
 
 
-def replay(earlier, later, factory=EverydayRecall, *, offset=0, maximum=None):
+def _identity(gateway, point, cutoff):
+    # A re-export may change a room title or the selected leaf. Compare the
+    # actual source message, not its row number, rank, snippet or display name.
+    page = gateway.expand(dict(point, offset=0, length=1))
+    row = page["record"]
+    if (row.get("conflict_group_id") or row.get("content_phase") not in (None, "final_answer")
+            or row["created_at"].rstrip("Z") > cutoff or not page["content"]):
+        raise ValueError("source no longer verifiable")
+    return (row["source_kind"], row["conversation_id"], row["message_id"],
+            row["role"], row["record_id"], page["content_sha256"])
+
+
+def _sources(gateway, result, cutoff):
+    points, corrections = {}, set()
+    for item in result["quotes"] or result.get("reading_candidates", ()):
+        key = _identity(gateway, item["expand"], cutoff)
+        points[key] = item["expand"]
+        if "possible_correction" in item:
+            corrections.add((key, _identity(gateway, item["possible_correction"], cutoff)))
+    return points, corrections
+
+
+def _compare(counts, gateway, cutoff, before, after):
+    """Compare sources within this turn only. Never persist either inventory."""
+    old, previous = before
+    new, current = after
+    counts["dropped_corrections"] += len(previous - current)
+    if not old:
+        counts["gained"] += int(bool(new))
+        return
+    counts["baseline_hits"] += 1
+    missing = old.keys() - new.keys()
+    if not missing:
+        counts["retained"] += 1
+        return
+    outcome = "lost" if not new else "substituted" if len(missing) == len(old) else "partial"
+    counts[outcome] += 1
+    for key in missing:
+        try:
+            readable = _identity(gateway, old[key], cutoff) == key
+        except ValueError:
+            # Do not distinguish a hidden original from a deletion or an edit.
+            readable = False
+        counts["omitted_readable" if readable else "omitted_unverified"] += 1
+
+
+def replay(earlier, later, factory=EverydayRecall, *, offset=0, maximum=None, baseline=None):
     """Select a zero-based chronological slice. No warm-up from outside it.
 
     factory(earlier) supplies a new EverydayRecall per contiguous dialogue.
-    Only the old reader's local search resources may be shared.
+    With a baseline, replay the exact same turns against two historical
+    readers. Share the input stream, never their results or dialogue state.
     """
     if (type(offset) is not int or offset < 0
             or maximum is not None and (type(maximum) is not int or maximum < 1)):
@@ -156,6 +204,12 @@ def replay(earlier, later, factory=EverydayRecall, *, offset=0, maximum=None):
     if earlier.agent_id != later.agent_id or old_path.samefile(new_path):
         raise ValueError("distinct snapshots of the same identity required")
     paths = [old_path, new_path]
+    if baseline is not None:
+        oldest_path = Path(baseline.db_path)
+        if (baseline.agent_id != earlier.agent_id or any(oldest_path.samefile(p) for p in paths)
+                or earlier.reviewed_topic_index or baseline.reviewed_topic_index):
+            raise ValueError("comparison requires distinct snapshots without topic supplements")
+        paths.append(oldest_path)
     if earlier.reviewed_topic_index:
         paths.append(Path(earlier.reviewed_topic_index))
     stamps = [vectors._signature(p) for p in paths]
@@ -166,10 +220,24 @@ def replay(earlier, later, factory=EverydayRecall, *, offset=0, maximum=None):
                   quiet_without_evidence=0, held_without_evidence=0, scoped_questions=0,
                   scoped_with_reading=0, literal_detail_positions=0,
                   no_vector_lane=0, unavailable=0)
-    with closing(_connect_readonly(str(old_path))) as old, closing(_connect_readonly(str(new_path))) as new:
-        old.execute("BEGIN")
-        new.execute("BEGIN")
+    with ExitStack() as stack:
+        def opened(path):
+            db = stack.enter_context(closing(_connect_readonly(str(path))))
+            db.execute("BEGIN")
+            return db
+
+        old, new = opened(old_path), opened(new_path)
         cutoff = _cutoff(old, earlier.agent_id)
+        oldest = None
+        runs = [(earlier, cutoff, counts, stamps[0][1])]
+        if baseline is not None:
+            oldest = opened(oldest_path)
+            boundary = _cutoff(oldest, baseline.agent_id)
+            if not boundary < cutoff < _cutoff(new, later.agent_id):
+                raise ValueError("comparison requires chronological archives")
+            runs.append((baseline, boundary, counts.copy(), stamps[2][1]))
+            counts.update(baseline_hits=0, gained=0, lost=0, retained=0, substituted=0, partial=0,
+                          omitted_readable=0, omitted_unverified=0, dropped_corrections=0)
         if earlier.reviewed_topic_index:
             index = reviewed_topics.load_index(earlier.reviewed_topic_index, earlier.agent_id,
                                                strict_corrections=True)
@@ -177,7 +245,11 @@ def replay(earlier, later, factory=EverydayRecall, *, offset=0, maximum=None):
                     not reviewed_topics._checked_window(old, earlier.agent_id, window)
                     for window in index["windows"]):
                 raise ValueError("topic references unavailable in earlier snapshot")
-        for i, row in enumerate(_turns(old, new, later.agent_id, cutoff, counts)):
+
+        def start():
+            return [_dialogue(g, factory, readers, digest, indexes) for g, _, _, digest in runs]
+
+        for i, row in enumerate(_turns(old, new, later.agent_id, cutoff, counts, baseline=oldest)):
             counts["eligible"] += 1
             if i < offset or maximum is not None and i >= offset + maximum:
                 continue
@@ -186,17 +258,25 @@ def replay(earlier, later, factory=EverydayRecall, *, offset=0, maximum=None):
                 raise ValueError("invalid replay input")
             room, branch, pos = row["conversation_id"], row["branch_id"], row["position"]
             scope = branch, room, OFFICIAL
-            host, previous, turn = streams.get(scope, (None, None, 0))
-            if host is None or not _adjacent(new, later, scope, previous, pos):
-                host = _dialogue(earlier, factory, readers, stamps[0][1], indexes)
+            hosts, previous, turn = streams.get(scope, (None, None, 0))
+            if hosts is None or not _adjacent(new, later, scope, previous, pos):
+                hosts = start()
                 counts["segments"] += 1
                 turn = 0
-            result = host.prepare(body, room=room, branch=branch, turn=turn + 1)
-            _observe(host, result, earlier, cutoff, counts)
-            streams[scope] = host, pos, turn + 1
+            sources = []
+            for host, (g, boundary, metrics, _) in zip(hosts, runs, strict=True):
+                result = host.prepare(body, room=room, branch=branch, turn=turn + 1)
+                _observe(host, result, g, boundary, metrics)
+                if baseline is not None:
+                    if metrics["no_vector_lane"] or metrics["unavailable"]:
+                        raise ValueError("incomplete comparison")
+                    sources.append(_sources(g, result, boundary))
+            if baseline is not None:
+                _compare(counts, earlier, cutoff, before=sources[1], after=sources[0])
+            streams[scope] = hosts, pos, turn + 1
         if not streams:
             # An empty slice is not evidence that the selected index loaded.
-            _dialogue(earlier, factory, readers, stamps[0][1], indexes)
+            start()
     if (any(vectors._frozen(path) != stamp for path, stamp in indexes.items()) or
             stamps != [vectors._signature(p) for p in paths]):
         raise ValueError("snapshot changed during rehearsal")
@@ -212,6 +292,8 @@ def main(argv=None):
     parser.add_argument("--agent-id", required=True)
     parser.add_argument("--reviewed-topic-index")
     parser.add_argument("--index", help="completed local vectors for the earlier snapshot")
+    parser.add_argument("--baseline", help="compare an even older archive on the same later turns")
+    parser.add_argument("--baseline-index", help="matching vectors for the optional baseline")
     parser.add_argument("--model-directory", help="offline local encoder")
     parser.add_argument("--offset", type=int, default=0)
     parser.add_argument("--maximum", type=int)
@@ -220,19 +302,24 @@ def main(argv=None):
         with open(os.devnull, "w") as sink, redirect_stderr(sink):
             args = parser.parse_args(argv)
         with open(os.devnull, "w") as sink, redirect_stdout(sink), redirect_stderr(sink):
-            if bool(args.index) != bool(args.model_directory):
-                raise ValueError("both vector arguments required")
+            if (bool(args.index) != bool(args.model_directory)
+                    or bool(args.baseline_index) != bool(args.baseline and args.index)):
+                raise ValueError("supply matching vectors for each reader and one local encoder")
             earlier = ReadonlyGateway(args.earlier, args.agent_id, reviewed_topic_index=args.reviewed_topic_index)
             later = ReadonlyGateway(args.later, args.agent_id)
+            baseline = ReadonlyGateway(args.baseline, args.agent_id) if args.baseline else None
             factory = EverydayRecall
             if args.index:
                 from backend.memory.semantic_shadow import LocalEncoder
-                base = EverydayRecall.local(earlier, args.index, LocalEncoder(args.model_directory))
+                encoder = LocalEncoder(args.model_directory)
+                base = EverydayRecall.local(earlier, args.index, encoder)
+                other = EverydayRecall.local(baseline, args.baseline_index, encoder) if baseline else None
 
                 def factory(gateway):
-                    return EverydayRecall(gateway, search=base.search, semantic=base.chat._semantic)
+                    reader = base if gateway is earlier else other
+                    return EverydayRecall(gateway, search=reader.search, semantic=reader.chat._semantic)
 
-            counts = replay(earlier, later, factory, offset=args.offset, maximum=args.maximum)
+            counts = replay(earlier, later, factory, offset=args.offset, maximum=args.maximum, baseline=baseline)
             if not counts["messages"]:
                 raise ValueError("no eligible turns")
         print(json.dumps(counts))
