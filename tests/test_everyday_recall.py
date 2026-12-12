@@ -201,6 +201,49 @@ def test_mcp_reading_candidates_keep_prompt_and_expand_original(stack, monkeypat
     assert call("recall_context", args) == gateway.recall(args)
 
 
+def test_manual_day_contrast_is_a_partial_lead_only(stack, monkeypatch):
+    gateway = stack.gateway
+    db = Path(gateway.db_path)
+    change = "搬新家不是前天吗？昨天去图书馆还书了。"
+    add_row(db, 6, change, role="user")
+    add_row(db, 7, "搬家不是昨天吗？昨天才办完手续。", role="user")
+    add_row(db, 8, "搬家不是昨天吗？今天才去还书。")
+    add_row(db, 10, "搬家是不是昨天？今天还是明天？", role="user")
+    add_row(db, 11, "搬家不是昨天吗？" + "暂时" * 50 + "今天去了公园。", role="user")
+    monkeypatch.setenv("ECHO_PACT_MCP_PASSAGE_INDEX", "fixture")
+    monkeypatch.setenv("ECHO_PACT_MCP_MODEL_DIRECTORY", "fixture")
+    server = StdioMcpServer(gateway)
+    query = "上回你把搬家那天和借书那天弄混了，我后来怎么解释的？"
+
+    def ask(text, **options):
+        args = dict(query=text, detail="brief", limit=1, **options)
+        result = server.handle(dict(id=1, method="tools/call",
+                                    params=dict(name="recall_context", arguments=args)))["result"]
+        assert not result.get("isError")
+        packet = result["structuredContent"]
+        leads = packet.pop("reading_candidates", [])
+        if text == query:
+            assert packet == gateway.recall(args)
+        return leads
+
+    card, = ask(query)
+    assert card["status"] == "unverified_lead" and card["via"] == "day_contrast"
+    assert card["matched_phrases"] == ["搬新家"] and card["unmatched_activities"] == ["借书"]
+    assert gateway.expand(card["expand"])["content"] == change
+    result = stack.ask(query, room="A", branch="one", turn=1, limit=1)
+    assert result["reading_candidates"] == [card] and not result["quotes"]
+    assert not ask(query, include_projection=False)
+    assert not ask(query, as_of="2040-04-07T09:00:00Z")
+    for suffix in ("只查上周", "查最早一次", "先别查", "只查云端", "只查五月三日"):
+        assert not ask(query + suffix)
+    add_row(db, 9, "搬家不是昨天吗？今天才去游乐园。", role="user")
+    assert not ask(query)
+    set_owner("fiction-9", "agt-peer", actor="test", db_path=gateway.db_path)
+    assert ask(query) == [card]
+    set_owner("fiction-6", "agt-peer", actor="test", db_path=gateway.db_path)
+    assert not ask(query)
+
+
 def test_vector_only_reviewed_change_is_an_atomic_reading_pair(correction_trial, monkeypatch):
     from dataclasses import replace
     from scripts import summary_correction_review as cr

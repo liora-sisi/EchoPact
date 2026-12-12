@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from copy import deepcopy
 import re
 import sqlite3
@@ -11,7 +12,8 @@ from backend.memory.summary_redaction import check_visible
 from backend.memory.summary_window_trial import SECRET_MARKER
 from backend.memory.passage_caretaker import question_guard
 from backend.memory.quote_window import starts_correction
-from backend.memory.records_v1 import _focused_query_segments
+from backend.memory.identity import visible_record_rowids_query
+from backend.memory.records_v1 import _connect_readonly, _focused_query_segments
 from backend.memory.query_caretaker import validate_question
 from backend.memory.recent_handoff import NO_LOOKUP, FORGOT
 from backend.memory.semantic_passages import PassageSearch
@@ -137,6 +139,88 @@ def _listed_ids(packet):
     return seen
 
 
+_MIXED_DAYS = re.compile(
+    r"(?:老公[，,]?)?(?:上回|上次|那次)?(?:你|我|我们)?(?:把|将)?"
+    r"([\u3400-\u9fff]{2,10}?)那天(?:和|跟|与|、)([\u3400-\u9fff]{2,10}?)那天"
+    r"(?:给)?(?:记混|弄混|搞混|记反|搞反|混淆|弄反)了?(?:[，,。？！?!].*)?"
+)
+_DAYS = ("前天", "昨天", "今天", "明天", "后天", "那天", "当天", "隔天", "次日", "第二天")
+_DAY = re.compile("|".join(_DAYS))
+_CORRECT_DAY = re.compile(r"(?<!是)不是(?:" + _DAY.pattern + ")")
+
+
+def _day_activities(text, packet):
+    """Recognize a comparison of two unnamed days, never relax an actual date filter."""
+    if len(text) > 300:
+        return None
+    match = _MIXED_DAYS.fullmatch(text)
+    if (not match or match[1] == match[2] or text.count("那天") != 2
+            or packet.get("record_time_filter", {}).get("applied")
+            or any(packet.get(k) for k in ("query_clarification", "event_collection", "named_collection"))
+            or packet.get("temporal_scope", {}).get("status") != "not_requested"):
+        return None
+    # Only the two demonstratives and an introductory conversational cue are
+    # accounted for here. All other constraints, including superlatives, stand.
+    rest = re.sub(r"^(?:老公[，,]?)?(?:上回|上次)", "", text)
+    rest = rest.replace("那天", "", 2)
+    if question_guard(rest, None)["decision"] == "eligible":
+        return match.groups()
+    return None
+
+
+def _day_cards(gateway, packet, activities, index):
+    """One bounded literal lookup for a speaker contrasting two days in one message."""
+    expression = " OR ".join(f'"不是{day}"' for day in _DAYS)
+    fragments = [f"%{a[0]}%{a[1:]}%" for a in activities]
+    with closing(_connect_readonly(gateway.db_path)) as conn:
+        conn.execute("BEGIN")
+        scope, params = visible_record_rowids_query(conn, gateway.agent_id)
+        rows = conn.execute(f"""
+            SELECT r.record_id, r.content_sha256, r.content
+            FROM records_v1_fts JOIN records_v1 r ON r.id=records_v1_fts.rowid
+            WHERE records_v1_fts MATCH ? AND r.id IN ({scope})
+              AND r.role='user' AND r.conflict_group_id IS NULL
+              AND length(r.content) BETWEEN 1 AND ?
+              AND (r.content LIKE ? OR r.content LIKE ?)
+            LIMIT 17
+        """, [expression, *params, MAX_TEXT, *fragments]).fetchall()
+    if len(rows) > 16:
+        return []
+    # Allow a short form with one intervening Han character. Keep the actual
+    # spelling visible and leave the other activity unresolved.
+    patterns = [re.compile(term[0] + r"[\u3400-\u9fff]?" + term[1:]) for term in activities]
+    leads = []
+    for rid, digest, body in rows:
+        correction = _CORRECT_DAY.search(body)
+        if not correction:
+            continue
+        # The reader must see both day cues alongside the match in one preview.
+        start = max(0, min(correction.start() - 28, len(body) - 80))
+        preview = body[start:start + 80]
+        if len(set(_DAY.findall(preview))) < 2:
+            continue
+        hits = [p.search(preview) for p in patterns]
+        if any(hits):
+            leads.append((rid, digest, len(body), hits, start))
+    complete = [lead for lead in leads if all(lead[3])]
+    if complete:
+        leads = complete
+    if len(leads) != 1:
+        return []
+    rid, digest, size, hits, start = leads[0]
+    point = dict(record_id=rid, expected_content_sha256=digest, offset=0, length=size)
+    if (rid in _listed_ids(packet) or any(m["content_sha256"] == digest for m in packet["memories"])
+            or index and not topic_notice.qualifies(index, [point])):
+        return []
+    quote = _read(gateway, point, "user")
+    cards = _reading_group(gateway, point, quote, 1, "day_contrast", index)
+    if cards:
+        cards[0]["preview"] = quote["text"][start:start + 80]
+        cards[0]["matched_phrases"] = [hit[0] for hit in hits if hit]
+        cards[0]["unmatched_activities"] = [a for a, hit in zip(activities, hits) if not hit]
+    return cards if _fits_brief({**packet, "reading_candidates": cards}) else []
+
+
 class ManualReadingIndex:
     """Optional, process-local supplement to deliberate MCP brief requests."""
 
@@ -151,12 +235,19 @@ class ManualReadingIndex:
         try:
             if (arguments.get("as_of") is not None or arguments.get("include_projection") is False
                     or packet.get("query_clarification") or packet.get("event_collection")
-                    or packet.get("named_collection") or NO_LOOKUP.search(text) or topic_notice._STOP.search(text)
-                    or question_guard(text, None)["decision"] != "eligible"):
+                    or packet.get("named_collection") or NO_LOOKUP.search(text) or topic_notice._STOP.search(text)):
+                return
+            activities = _day_activities(text, packet)
+            if not activities and question_guard(text, None)["decision"] != "eligible":
                 return
             path = self.gateway.reviewed_topic_index
             index = topics.load_index(path, self.gateway.agent_id, strict_corrections=True) if path else None
             if path and not index:
+                return
+            if activities:
+                cards = _day_cards(self.gateway, packet, activities, index)
+                if cards:
+                    packet["reading_candidates"] = cards
                 return
             if self.search is None:
                 from backend.memory.semantic_shadow import LocalEncoder
@@ -316,11 +407,19 @@ class EverydayRecall:
             return _result("quiet")
         result = dict(_result("search"), original=packet)
         try:
-            if not self.search or question_guard(text, None)["decision"] != "eligible":
+            if not self.search:
+                return result
+            activities = _day_activities(text, packet) if self.reviewer is None else None
+            if not activities and question_guard(text, None)["decision"] != "eligible":
                 return result
             path = self.gateway.reviewed_topic_index
             index = topics.load_index(path, self.gateway.agent_id, strict_corrections=True) if path else None
             if path and not index:
+                return result
+            if activities:
+                cards = _day_cards(self.gateway, packet, activities, index)
+                if cards:
+                    result["reading_candidates"] = cards
                 return result
             vectors = self.search.compare_many(text, (), 5, reviewed_index=path)
             result["audit"].update(titles=vectors["topics"], vector_checked=bool(vectors["lanes"]))

@@ -134,6 +134,15 @@ pointer. Read them together. The later message alone does not establish
 today's state. An ambiguous pairing, a stale branch, loss of read access or
 insufficient space withholds the pair.
 
+For explicit questions about mixing up two unnamed days, the optional local
+reader also checks the visible text index for a short message from the user
+contrasting two days. A single `via=day_contrast` card can match just one
+activity. `matched_phrases` quotes the actual wording, allowing one extra
+character in a short form. `unmatched_activities` lists query terms still to
+verify. The card has no authority to decide dates, event identity or completion.
+An explicit date filter, an ambiguous best match or a missing text index
+suppresses this supplement. It is never sent as a proactive reminder.
+
 Two environment variables are mandatory:
 
 ```text
