@@ -18,7 +18,7 @@ from backend.memory.query_caretaker import validate_question
 from backend.memory.recent_handoff import NO_LOOKUP, FORGOT
 from backend.memory.semantic_passages import PassageSearch
 from . import brief_dialogue as dialogue, semantic_notice, topic_notice
-from .story_trail import add_story_trail, story_topic
+from .story_trail import add_story_trail, adjacent_correction, story_topic
 from .delivery import DeliveryScope
 from .recall_packets import _fits_brief
 
@@ -83,6 +83,12 @@ def _read(gateway, pointer, role=None):
                 text=page["content"], expand=dict(pointer))
 
 
+def _followup(gateway, item):
+    with closing(_connect_readonly(gateway.db_path)) as conn:
+        conn.execute("BEGIN")
+        return adjacent_correction(conn, gateway.agent_id, item)
+
+
 def _reading_group(gateway, pointer, quote, rank, via, index):
     if not index or topic_notice.qualifies(index, [pointer]):
         parts = [(quote, 0, via)]
@@ -101,6 +107,10 @@ def _reading_group(gateway, pointer, quote, rank, via, index):
         cards.append(dict(status="unverified_lead", group_rank=rank, role=q["role"], source=q["source"],
                           recorded_at=q["recorded_at"], preview=q["text"][start:start + 80],
                           expand=dict(q["expand"]), via=label))
+    if len(cards) == 1 and via != "day_contrast":
+        follow = _followup(gateway, cards[0])
+        if follow:
+            cards[0]["possible_correction"] = follow
     return cards
 
 
@@ -437,6 +447,11 @@ class EverydayRecall:
                 matches = signals & topics._cues(quote["text"])
                 if not any(set(a).isdisjoint(b) for a in matches for b in matches):
                     continue
+                follow = _followup(self.gateway, quote)
+                if follow:
+                    if self.reviewer is not None:
+                        continue  # A reviewer sees excerpts only, never their attached pointers.
+                    quote["possible_correction"] = follow
                 result["quotes"].append(dict(quote, via=via))
                 seen.add(p["record_id"])
                 remaining -= p["length"]

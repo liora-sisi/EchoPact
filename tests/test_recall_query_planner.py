@@ -410,6 +410,21 @@ def test_rare_unicode_symbols_survive_as_literal_anchors():
     assert "Ꙭ" in plan.explicit_literal_anchors
 
 
+def test_em_dash_in_prose_does_not_displace_verbatim_evidence(tmp_path):
+    from scripts.pickup_handoff_demo import archive, utterance
+
+    db = str(tmp_path / "punctuation.sqlite3")
+    register_agent(OWNER, "demo", actor="test", db_path=db)
+    phrase = "从窗边拿过来，放这里——靠近花瓶"
+    rows = [utterance("A", 0, phrase, "2026-11-01T10:00:00Z"),
+            utterance("A", 1, "梅花——开了。", "2026-11-02T10:00:00Z")]
+    archive(tmp_path, db, rows, owner=OWNER)
+    result = recall_records(phrase, limit=1, db_path=db, agent_id=OWNER)
+    assert result["recall_mode"] == "sqlite_fts5_trigram"
+    assert result["memories"][0]["record_id"] == rows[0]["record_id"]
+    assert "——" in _recall_query_plan("以前说的“——”是什么意思？").explicit_literal_anchors
+
+
 def test_latest_composite_event_requires_all_topics_and_prefers_newest(query_db):
     query = "上次我们点外卖吃的那家烧烤，你喜欢吗？当时是怎么说的？"
     plan = _recall_query_plan(query)

@@ -38,6 +38,19 @@ LITERAL = re.compile(r"`([^`\n]{1,20})`")
 COUNT = re.compile(r"([1-9一二三四五六七八九])([个件本张只把次枚条台辆份]?)([\u3400-\u9fff]{1,6})")
 
 
+def reply_replaces_preview(preview, reply):
+    """A possible objection to the displayed words, never a decision about truth."""
+    start = body_start(reply)
+    opening = reply[start:start + 120]
+    match = REPLACE.search(opening)
+    if not match or any(c in opening[:match.start()] for c in '“「‘"《'):
+        return False
+    old = match["old"].strip()
+    new = opening[match.end():].lstrip()
+    return (len(old) >= 2 and old in preview and bool(new) and new[0].isalnum()
+            and not new.startswith(("因为", "为了", "由于", "不是", "什么")))
+
+
 def excerpt_start(length, focus):
     return max(0, min(focus - WIDTH // 2, length - WIDTH))
 

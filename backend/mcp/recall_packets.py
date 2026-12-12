@@ -16,6 +16,7 @@ from backend.memory.event_timeline import day_overview, explicit_event_clock
 from backend.memory.quote_window import query_cues, quote_start, starts_correction
 from backend.memory.records_v1 import _content_phase
 from backend.memory.source_provenance import source_channel_for_kind
+from backend.memory.summary_correction_cues import reply_replaces_preview
 
 
 BRIEF_PREVIEW_CHARS = 120
@@ -165,7 +166,7 @@ def _fits_brief(packet: dict) -> bool:
             and json_bytes(tool_result(packet)) <= MAX_BRIEF_MCP_RESULT_BYTES)
 
 
-def _next_corrections(record, bounds):
+def _next_corrections(record, bounds, *, reply_preview=None):
     """Use only the visible neighbours already present in this recall, without a new search."""
     if (record.get("role") not in ("user", "assistant") or record.get("conflict_group_id")
             or _content_phase(record.get("source_kind"), record.get("source_ref")) not in (None, "final_answer")):
@@ -182,6 +183,7 @@ def _next_corrections(record, bounds):
                 nearby.setdefault(pos - positions[branch], []).append((branch, row))
     pointers = []
     branch = None
+    speaker = record["role"] if reply_preview is None else "user"
     for step in (1, 2):
         options = nearby.get(step, [])
         if len(options) != 1:
@@ -191,10 +193,15 @@ def _next_corrections(record, bounds):
             break
         branch = candidate_branch
         content, rid = row.get("content"), row.get("record_id")
-        if (row.get("role") != record["role"] or row.get("conflict_group_id")
+        if (row.get("role") != speaker or row.get("conflict_group_id")
                 or _content_phase(row.get("source_kind"), row.get("source_ref")) not in (None, "final_answer")
                 or not isinstance(rid, str) or not 1 <= len(rid) <= MAX_RECORD_ID_CHARS or json_bytes(rid) > 512
-                or not isinstance(content, str) or not starts_correction(content)):
+                or not isinstance(content, str)):
+            break
+        if step == 1 and reply_preview is not None:
+            if record["role"] != "assistant" or not reply_replaces_preview(reply_preview, content):
+                break
+        elif not starts_correction(content):
             break
         if bounds.get("applied"):
             try:
@@ -208,11 +215,14 @@ def _next_corrections(record, bounds):
     return pointers
 
 
-def add_correction_pointers(packet, raw):
+def add_correction_pointers(packet, raw, *, replies=False):
     """Spend only space left after regular results and any reviewed topic."""
     records = {r["record_id"]: r for r in raw.get("memories") or ()}
     for item in packet["memories"]:
-        links = _next_corrections(records[item["record_id"]], raw.get("record_time_filter") or {})
+        if replies and (item.get("role") != "assistant" or item.get("possible_corrections")):
+            continue
+        links = _next_corrections(records[item["record_id"]], raw.get("record_time_filter") or {},
+                                  reply_preview=item["content_preview"] if replies else None)
         if links:
             item["possible_corrections"] = links
             if not _fits_brief(packet):

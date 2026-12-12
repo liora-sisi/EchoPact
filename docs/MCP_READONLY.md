@@ -49,7 +49,8 @@ caller's existing visibility scope. Two-character topics can only reuse
 regular hits. The reader samples at most 32 matching messages across time,
 favoring early evidence for origin questions. It skips rooms with conflicting
 or incompatible sampled branches, preserves speaker and phase, collapses
-identical text and checks for an immediately following visible self-correction.
+identical text and checks for an immediately following visible self-correction
+or a reply explicitly replacing words in the assistant's preview.
 A later change without the topic can still be missed. No model is called.
 Full, date-scoped and unsolicited queries keep their previous behavior.
 
@@ -133,6 +134,11 @@ preview is taken near its reviewed span, with its own speaker and expansion
 pointer. Read them together. The later message alone does not establish
 today's state. An ambiguous pairing, a stale branch, loss of read access or
 insufficient space withholds the pair.
+
+Individual vector reading cards can carry a `possible_correction` pointer.
+Expand it and verify the speaker before relying on the preview. The local
+manual reader withholds disputed supplemental excerpts from reviewers that
+can only receive the excerpt by itself.
 
 For explicit questions about mixing up two unnamed days, the optional local
 reader also checks the visible text index for a short message from the user
@@ -280,8 +286,10 @@ context records and mirror provenance bodies from flooding the response.
   `preview_start` and `preview_end` as a half-open interval in the original.
   Expand before interpreting a candidate or dismissing a weak preview.
 - An optional `possible_corrections` list contains arguments for `expand_record`.
-  It points to up to two consecutive, explicit self-corrections by the same
-  speaker on the same source, room and branch. Only already visible neighbours
+  It points to up to two consecutive self-corrections or a direct reply that
+  explicitly replaces wording in an assistant preview, possibly followed by
+  the respondent's own correction. Check each speaker on expansion. A contrast
+  can be rhetorical. Only visible neighbours on the same source, room and branch
   inside the requested record dates qualify. The whole list is omitted if it
   would displace normal results or a reviewed topic. Read these originals before
   relying on the earlier wording. A missing hint never rules out a later change.

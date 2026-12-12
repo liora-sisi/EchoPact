@@ -2506,13 +2506,6 @@ def _quote_fts(value: str) -> str:
     return f'"{value.replace(chr(34), chr(34) * 2)}"'
 
 
-def _fts_expression(query: str) -> Optional[str]:
-    """Return the precision-first exact phrase used by the legacy fast path."""
-
-    normalized = re.sub(r"\s+", " ", unicodedata.normalize("NFKC", query)).strip()
-    return _quote_fts(normalized) if len(normalized) >= 3 else None
-
-
 def _focused_query_segments(normalized: str) -> List[str]:
     """Remove conversational scaffolding while preserving evidence anchors.
 
@@ -2588,7 +2581,7 @@ def _explicit_query_anchors(normalized: str) -> List[str]:
     anchors.extend(
         token
         for token in re.findall(
-            r"[^\x00-\x7F\u3400-\u9fff\s，。！？、；：…“”‘’《》【】（）()]+",
+            r"[^\x00-\x7F\u3400-\u9fff\s，。！？、；：…—“”‘’《》【】（）()]+",
             normalized,
         )
         if 1 <= len(token) <= 16
@@ -3532,7 +3525,9 @@ def _recall_query_plan(query: str) -> RecallQueryPlan:
     """
 
     normalized = re.sub(r"\s+", " ", unicodedata.normalize("NFKC", query)).strip()
-    exact_values = [normalized] if len(normalized) >= 3 else []
+    # The trigram index stores original punctuation. NFKC folds e.g. a
+    # Chinese comma into an ASCII comma, which can lose a verbatim hit.
+    exact_values = [normalized, query.strip()]
 
     ascii_words = re.findall(r"[0-9A-Za-z]+", normalized)
     if (
@@ -3779,11 +3774,7 @@ def _recall_query_plan(query: str) -> RecallQueryPlan:
 
     return RecallQueryPlan(
         normalized_query=normalized,
-        exact_expressions=[
-            expression
-            for value in _unique_text(exact_values)
-            if (expression := _fts_expression(value)) is not None
-        ],
+        exact_expressions=[_quote_fts(value) for value in _unique_text(exact_values) if len(value) >= 3],
         focused_expression=focused_expression,
         focused_relaxed_expression=focused_relaxed_expression,
         focused_like_terms=focused_like_terms,

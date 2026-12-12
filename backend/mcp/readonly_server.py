@@ -105,7 +105,8 @@ SERVER_INSTRUCTIONS = (
     "visible to its fixed startup agent. Start retrieval with detail='brief' "
     "to receive a bounded candidate list. Previews are not generated summaries "
     "or complete evidence. If an item has possible_corrections, expand those pointers "
-    "as well before relying on the earlier wording. The list is not exhaustive. "
+    "as well before relying on the earlier wording. Check who spoke each line. "
+    "A reply may dispute the preview. The list is not exhaustive. "
     "An optional reviewed_topic is a secondary search hint. "
     "phrase_hints are partial matches after an empty search. Expand and verify them separately. "
     "Never claim the full phrase matched or infer a missing detail. "
@@ -428,6 +429,8 @@ class ReadonlyGateway:
             add_phrase_hints(packet, query, self.db_path, self.agent_id, limit)
         if manual and as_of is None:
             add_story_trail(packet, query, self.db_path, self.agent_id, limit)
+        # Preserve existing corrections and story budgets before adding optional replies.
+        add_correction_pointers(packet, result, replies=True)
         return packet
 
     def expand(self, arguments: Mapping[str, Any], *, with_links=False) -> Dict[str, Any]:

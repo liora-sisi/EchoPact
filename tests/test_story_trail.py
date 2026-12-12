@@ -65,6 +65,30 @@ def test_call_with_hashed_open_corrections_and_parity(gateway):
     assert Path(gateway.db_path).read_bytes() == before
 
 
+def test_reply_disputing_displayed_words_is_traceable_in_brief_and_trail(tmp_path):
+    from backend.memory.identity import set_owner
+
+    rows = [line("A", 1, "收到流萤纸箱了。"),
+            line("B", 2, "流萤纸箱里装的是模型。", role="assistant"),
+            line("B", 3, "我刚刚又去打开箱子看了一眼，外面贴了张很大的标签，包装上画着一条船。其实不是模型，是拼图。", pos=1),
+            line("B", 3, "说错了，是积木。", pos=2)]
+    gateway = setup_archive(tmp_path, rows)
+    packet = ask(gateway, "流萤纸箱后来怎么样了？")
+    item = next(m for m in packet["memories"] if m["record_id"] == rows[1]["record_id"])
+    links = item["possible_corrections"]
+    assert [gateway.expand(p)["content"] for p in links] == [r["content"] for r in rows[2:]]
+    assert packet["story_trail"]["mentions"][-1]["possible_correction"] == links[0]
+    assert "拼图" not in str(packet)
+    assert not EverydayRecall(gateway, story_turns=True)._story_turn("流萤纸箱")["quotes"]
+
+    register_agent("peer", "peer", actor="test", db_path=gateway.db_path)
+    set_owner(rows[2]["record_id"], "peer", actor="test", db_path=gateway.db_path)
+    packet = ask(gateway, "流萤纸箱后来怎么样了？")
+    assert not any(m.get("possible_corrections") for m in packet["memories"])
+    assert not any(m.get("possible_correction") for m in packet["story_trail"]["mentions"])
+    assert rows[2]["record_id"] not in str(packet)
+
+
 @pytest.mark.parametrize("query,topic", [
     ("渡房船后来怎么样了？", "渡房船"), ("我们当初怎么想起来要做Echo Pact的呀？", "Echo Pact"),
     ("追一件事：海风画册", "海风画册"), ("上次说的海风画册那件事后来怎么样了呀", "海风画册"),

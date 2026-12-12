@@ -10,6 +10,7 @@ from backend.memory.identity import can_read_record, visible_record_rowids_query
 from . import story_neighbors
 from backend.memory.reviewed_topics import SCOPED_QUERY
 from backend.memory.quote_window import starts_correction
+from backend.memory.summary_correction_cues import reply_replaces_preview
 from backend.memory.records_v1 import _connect_readonly, _content_phase
 from .recall_packets import MAX_RECORD_ID_CHARS, _fits_brief, content_hash, has_locator, json_bytes
 
@@ -140,8 +141,8 @@ def _pick(group, cap, *, origin=False):
     return result
 
 
-def _correction(conn, agent, item):
-    """A self-correction need not repeat the topic. Only point at an unambiguous next turn."""
+def adjacent_correction(conn, agent, item):
+    """Only point at an unambiguous next turn, without asserting a decision."""
     rows = conn.execute("""
         SELECT DISTINCT b.*
         FROM records_v1 a JOIN records_v1_branch_memberships x ON x.record_rowid=a.id
@@ -154,8 +155,12 @@ def _correction(conn, agent, item):
         return None
     row = rows[0]
     rid = row["record_id"]
-    if (row["role"] == item["role"] and not row["conflict_group_id"]
-            and starts_correction(row["content"])):
+    self_change = row["role"] == item["role"] and starts_correction(row["content"])
+    reply = (item["role"] == "assistant" and row["role"] == "user"
+             and item.get("phase") in (None, "final_answer")
+             and _content_phase(row["source_kind"], row["source_ref"]) in (None, "final_answer")
+             and reply_replaces_preview(item.get("preview") or item.get("text", ""), row["content"]))
+    if not row["conflict_group_id"] and (self_change or reply):
         if (not has_locator(dict(row)) or not 0 < len(rid) <= MAX_RECORD_ID_CHARS
                 or json_bytes(rid) > 512 or content_hash(row["content"]) != row["content_sha256"]):
             raise ValueError("cannot trace the correction")
@@ -216,7 +221,7 @@ def _related(packet, conn, db_path, agent, topic, source, group, rows, limit):
                                offset=start, length=len(preview)))
         pair = dict(anchor=dict(seed), candidate=hit)
         for side in pair.values():
-            correction = _correction(conn, agent, side)
+            correction = adjacent_correction(conn, agent, side)
             if correction:
                 side["possible_correction"] = correction
         hints["pairs"].append(pair)
@@ -266,7 +271,7 @@ def add_story_trail(packet, query, db_path, agent_id, limit, *, whole_group=Fals
                     return
                 ids = {m["expand"]["record_id"] for m in mentions}
                 for item in mentions:
-                    follow = _correction(conn, agent_id, item)
+                    follow = adjacent_correction(conn, agent_id, item)
                     if follow and follow["record_id"] not in ids:
                         item["possible_correction"] = follow
                 trail = dict(topic=topic, source_kind=source, status="candidate_mentions_only",

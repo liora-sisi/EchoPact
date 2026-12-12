@@ -201,6 +201,28 @@ def test_mcp_reading_candidates_keep_prompt_and_expand_original(stack, monkeypat
     assert call("recall_context", args) == gateway.recall(args)
 
 
+def test_vector_reply_correction_follows_preview_and_holds_review(stack, monkeypatch):
+    gateway = stack.gateway
+    add_row(Path(gateway.db_path), 6, "石桥旁边的红木长椅刚刷过漆。")
+    add_row(Path(gateway.db_path), 7, "哈哈，不是红木，是松木。", role="user")
+    stack.search = Search(gateway, "fiction-6")
+    monkeypatch.setenv("ECHO_PACT_MCP_PASSAGE_INDEX", "fixture")
+    monkeypatch.setenv("ECHO_PACT_MCP_MODEL_DIRECTORY", "fixture")
+    server = StdioMcpServer(gateway)
+    server.reading_index.search = stack.search
+    args = dict(query="河边休息时坐的那条凳子", detail="brief")
+    response = server.handle(dict(id=1, method="tools/call", params=dict(name="recall_context", arguments=args)))
+    card, = response["result"]["structuredContent"]["reading_candidates"]
+    assert gateway.expand(card["possible_correction"])["content"] == "哈哈，不是红木，是松木。"
+
+    monkeypatch.setattr(stack.chat, "ask", lambda *a, **kw: {"memories": []})
+    query = "石桥旁边刷过漆的长椅"
+    quote, = stack.ask(query, room="A", branch="one", turn=1)["quotes"]
+    assert quote["possible_correction"] == card["possible_correction"]
+    stack.reviewer = lambda _: pytest.fail("do not review a disputed line alone")
+    assert not stack.ask(query, room="A", branch="one", turn=2)["quotes"]
+
+
 def test_manual_day_contrast_is_a_partial_lead_only(stack, monkeypatch):
     gateway = stack.gateway
     db = Path(gateway.db_path)

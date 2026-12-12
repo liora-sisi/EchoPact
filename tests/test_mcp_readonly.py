@@ -743,3 +743,28 @@ def test_brief_does_not_connect_unrelated_neighbours(changes):
     brief = brief_result(raw)
     add_correction_pointers(brief, raw)
     assert "possible_corrections" not in brief["memories"][0]
+
+
+@pytest.mark.parametrize("changes", [
+    {"content": "不是雨伞，是纸箱。"},
+    {"content": "不是阳台，是因为昨天一直在下雨。"},
+    {"content": "你还记得“不是阳台，是厨房”这句台词吗？"},
+    {"content": "不是阳台，是不是厨房？"},
+    {"content": "我说错了，在厨房。"},
+    {"created_at": "2026-12-02T02:00:00+08:00"},
+    {"branch_memberships": [{"branch_id": "other", "position": 1}]},
+    {"branch_memberships": [{"branch_id": "main", "position": 2}]},
+    {"conversation_id": "other"}, {"source_kind": "other"}, {"conflict_group_id": "conflict"},
+])
+def test_disputed_reply_requires_shared_preview_and_visible_adjacent_context(changes):
+    from backend.mcp.recall_packets import add_correction_pointers, brief_result
+    from scripts.pickup_handoff_demo import utterance
+    row = utterance("a", 0, "陶瓷花瓶放在阳台。", "2026-12-01T11:00:00+08:00", role="assistant")
+    reply = utterance("a", 1, "不是阳台，是厨房。", "2026-12-01T11:01:00+08:00")
+    row["conversation_context"] = [{**reply, **changes}]
+    bounds = dict(applied=True, created_at_start="2026-12-01T00:00:00+08:00",
+                  created_at_end_exclusive="2026-12-02T00:00:00+08:00")
+    raw = dict(query="陶瓷花瓶", memories=[row], record_time_filter=bounds)
+    packet = brief_result(raw)
+    add_correction_pointers(packet, raw, replies=True)
+    assert "possible_corrections" not in packet["memories"][0]
