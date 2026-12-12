@@ -313,12 +313,16 @@ search. Inputs are `record_id`, optional `expected_content_sha256`, `offset`
 (default 0) and `length` (default 2,000; maximum 4,000 code points).
 
 For a fingerprint-checked MCP expansion, optional `same_turn` lists the
-question, visible process text and reply body in source order. Each item
-has a `part` and an `expand` argument object. Read missing parts only as
+question and two or more visible reply parts in source order. Two pieces
+of answer text can be consecutive or separated only by activity labels
+and timers. Such labels are checked for continuity and omitted from the
+list. Each item has a `part` and an `expand` argument object. Read missing parts only as
 needed, skipping IDs already opened. A process remark may be provisional.
 The list contains no additional message bodies and does not shorten the
-selected page. It is omitted for ambiguous continuations, inaccessible or
-unsafe parts, more than four memberships, more than twelve records in a
+selected page. Shared branches must have exactly the same ordered records
+up to the end of this reply. Even identical text in different records does
+not establish continuity. The list is omitted for ambiguous continuations,
+inaccessible or unsafe parts, more than 64 memberships, more than twelve records in a
 turn, individual records over 32,000 characters, or insufficient page space.
 Absence of links says nothing about whether the original reply had more parts.
 The direct Python gateway keeps its original default unless called with

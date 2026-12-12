@@ -32,6 +32,38 @@ def mcp_expand(g, point):
     return reply["result"]["structuredContent"]
 
 
+@pytest.mark.parametrize("badges", [(), (("查询当前时间", "thoughts"), ("思考了两秒", "reasoning_recap"))])
+def test_links_join_both_answer_parts_without_process_prose(pilot, badges):
+    g = pilot[0]
+    question = put(g, 5, "相册怎么取？", "final_answer", "user")
+    opening = put(g, 6, "原来约好星期五，", "final_answer")
+    for i, (text, phase) in enumerate(badges, 7):
+        put(g, i, text, phase)
+    ending = put(g, 7 + len(badges), "后来改到了星期六。", "final_answer")
+    put(g, 8 + len(badges), "别的事呢？", "final_answer", "user")
+    for p in (question, opening, ending):
+        page = mcp_expand(g, p)
+        chain = page.pop("same_turn")
+        assert page == g.expand(p)
+        assert [x["part"] for x in chain] == ["user", "assistant", "assistant"]
+        assert [x["expand"] for x in chain] == [question, opening, ending]
+        assert all(set(x) == {"part", "expand"} for x in chain)
+        assert mcp_expand(g, chain[-1]["expand"])["content"] == "后来改到了星期六。"
+    # Removing access even to an intervening status breaks continuity.
+    set_owner("fiction-7", "agt-peer", actor="test", db_path=g.db_path)
+    assert mcp_expand(g, opening) == g.expand(opening)
+
+
+def test_status_labels_do_not_turn_a_single_answer_into_a_split_reply(pilot):
+    g = pilot[0]
+    question = put(g, 5, "相册怎么取？", "final_answer", "user")
+    put(g, 6, "查询当前时间")
+    put(g, 7, "思考了两秒", "reasoning_recap")
+    answer = put(g, 8, "星期六取。", "final_answer")
+    for p in (question, answer):
+        assert mcp_expand(g, p) == g.expand(p)
+
+
 def test_mcp_expansion_links_visible_parts_without_changing_the_page(pilot):
     g = pilot[0]
     points = exchange(g)
@@ -116,6 +148,57 @@ def test_fork_requires_explicit_choice_only_when_replies_diverge(pilot):
     assert link.read_turn(g, points[1]) is None
     assert link.read_turn(g, points[1], branch="fiction-branch")[-1]["content"] == "蓝色画框。"
     assert book.read_turn(g, {"pointer": points[1], "branch": "diverged"})[-1]["content"] == "木质画框。"
+
+
+def test_shared_prefix_is_checked_once_and_compared_by_record_in_each_fork(pilot, monkeypatch):
+    g = pilot[0]
+    points = exchange(g)
+    put(g, 10, "另一个问题。", "final_answer", "user")
+    checked = []
+    original = link._exchange
+
+    def trace(*args, **kwargs):
+        checked.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(link, "_exchange", trace)
+    with sqlite3.connect(g.db_path) as db:
+        db.executemany(
+            "INSERT INTO records_v1_branch_memberships SELECT record_rowid,?,position+? "
+            "FROM records_v1_branch_memberships WHERE branch_id='fiction-branch' AND position>=5",
+            [(f"shared-{n}", n) for n in range(1, link.MAX_MEMBERSHIPS)])
+    assert [x["expand"] for x in mcp_expand(g, points[3])["same_turn"]] == [points[i] for i in (0, 1, 3, 4)]
+    assert len(checked) == 1
+    with sqlite3.connect(g.db_path) as db:
+        db.execute("INSERT INTO records_v1_branch_memberships SELECT record_rowid,'too-many',position "
+                   "FROM records_v1_branch_memberships WHERE branch_id='fiction-branch' AND position>=5")
+    assert mcp_expand(g, points[3]) == g.expand(points[3])
+
+
+@pytest.mark.parametrize("fault", ["same_text", "tail", "duplicate", "gap", "hidden_next", "null_position"])
+def test_one_bad_fork_withholds_all_links_even_in_a_large_shared_prefix(pilot, fault):
+    g = pilot[0]
+    points = exchange(g)
+    put(g, 10, "别的问题", "final_answer", "user")
+    put(g, 11, "蓝色画框。", "final_answer")
+    put(g, 12, "暂不公开", "final_answer", "user")
+    with sqlite3.connect(g.db_path) as db:
+        db.executemany(
+            "INSERT INTO records_v1_branch_memberships SELECT record_rowid,?,position "
+            "FROM records_v1_branch_memberships WHERE branch_id='fiction-branch' AND position BETWEEN 5 AND 9",
+            [(f"shared-{n}",) for n in range(7)])
+        db.execute("INSERT INTO records_v1_branch_memberships SELECT record_rowid,'shared-7',"
+                   "CASE WHEN ? AND position=6 THEN NULL ELSE position END "
+                   "FROM records_v1_branch_memberships WHERE branch_id='fiction-branch' AND position BETWEEN 5 AND ?",
+                   (fault == "null_position", 8 if fault == "same_text" else 9))
+        if fault != "null_position":
+            pos = {"same_text": 9, "tail": 10, "duplicate": 9, "gap": 11, "hidden_next": 10}[fault]
+            db.execute("INSERT INTO records_v1_branch_memberships SELECT record_rowid,'shared-7',? "
+                       "FROM records_v1_branch_memberships WHERE branch_id='fiction-branch' AND position=?",
+                       (pos, 12 if fault in ("hidden_next", "gap") else 11))
+    if fault == "hidden_next":
+        set_owner("fiction-12", "agt-peer", actor="test", db_path=g.db_path)
+    assert mcp_expand(g, points[1]) == g.expand(points[1])
 
 
 def test_interleaved_body_and_process_continue_until_next_user(pilot):

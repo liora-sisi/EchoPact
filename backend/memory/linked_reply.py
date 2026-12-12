@@ -41,14 +41,16 @@ def _exchange(view, scope, position, key, *, limit=None):
         start -= 1
     else:
         return None
-    rows, folded, body = [row], False, False
+    rows, body = [row], False
     while True:
         row = _at(view, scope, start + len(rows))
         if not row or row["role"] == "user":
             # Exports also tag mid-reply text as final_answer. Only the
             # next prompt or the verified end of the branch closes the turn.
             end = start + len(rows) - 1
-            if folded and body and end >= position and ends_turn(view.conn, view.gateway.agent_id, scope, end):
+            # The export can split a reply into two final_answer rows even
+            # when no process text was emitted. Count parts, not phase names.
+            if len(rows) >= 3 and body and end >= position and ends_turn(view.conn, view.gateway.agent_id, scope, end):
                 if rows[-1]["phase"] != "final_answer":
                     rows[-1]["ending"] = "ends_in_process_no_confirmed_conclusion"
                 return rows
@@ -58,8 +60,27 @@ def _exchange(view, scope, position, key, *, limit=None):
         if limit and len(rows) >= limit:
             return None
         rows.append(row)
-        folded |= row["phase"] in parts.PROCESS_PHASES
         body |= row["phase"] == "final_answer"
+
+
+def _same_exchange(view, scope, start, rows):
+    """Check a shared prefix by identity in the same read snapshot, never by matching text."""
+    if start < 0:
+        return False
+    # The first branch already proved access, phases and the initial prompt.
+    # Read only positions and IDs on other branches. The range includes every
+    # intervening status, and one extra row makes duplicate positions fail.
+    found = view.conn.execute(
+        "SELECT b.position,r.id " + BRANCH_ROWS
+        + " AND b.position>=? ORDER BY b.position LIMIT ?",
+        (*scope, start, len(rows) + 1)).fetchall()
+    if len(found) < len(rows) or any(
+            found[i][0] != start + i or found[i][1] != row["id"] for i, row in enumerate(rows)):
+        return False
+    end = start + len(rows) - 1
+    if len(found) == len(rows):
+        return True
+    return found[-1][0] > end and ends_turn(view.conn, view.gateway.agent_id, scope, end)
 
 
 def _read(view, point, branch, *, limit=None):
@@ -72,15 +93,17 @@ def _read(view, point, branch, *, limit=None):
     places = view.conn.execute(
         "SELECT branch_id,position FROM records_v1_branch_memberships WHERE record_rowid=? "
         "AND (? IS NULL OR branch_id=?) LIMIT ?", (anchor["id"], branch, branch, MAX_MEMBERSHIPS + 1)).fetchall()
-    if not 1 <= len(places) <= MAX_MEMBERSHIPS or limit and len(places) > 4:
+    if not 1 <= len(places) <= MAX_MEMBERSHIPS:
         return None
-    rows = None
-    for bid, pos in places:
-        current = _exchange(view, (bid, anchor["conversation_id"], anchor["source_kind"]), pos, anchor["id"],
-                            limit=limit)
-        if not current or (rows is not None and current != rows):
-            return None  # Two different continuations must not be combined or silently chosen.
-        rows = current
+    room, source = anchor["conversation_id"], anchor["source_kind"]
+    bid, pos = places[0]
+    rows = _exchange(view, (bid, room, source), pos, anchor["id"], limit=limit)
+    if not rows:
+        return None
+    offset = next(i for i, row in enumerate(rows) if row["id"] == anchor["id"])
+    for bid, pos in places[1:]:
+        if type(pos) is not int or not _same_exchange(view, (bid, room, source), pos - offset, rows):
+            return None
     for row in rows:
         found = view.conn.execute("SELECT content FROM records_v1 WHERE id=? AND (? IS NULL OR length(content)<=?)",
                                   (row.pop("id"), limit, 32000)).fetchone()
@@ -102,11 +125,16 @@ def _read(view, point, branch, *, limit=None):
 def related_parts(conn, gateway, point):
     """Only pointers, in the same ACL snapshot as the explicit expansion. Never a partial chain."""
     rows = _read(SimpleNamespace(conn=conn, gateway=gateway), point, None, limit=12)
-    if not rows or not any(row["kind"] == "process_text" for row in rows):
+    if not rows:
+        return None
+    # A prompt plus at least two actual reply parts. Keep display-only labels
+    # in the continuity and access checks, but never send them as reading links.
+    visible = [r for r in rows if r["kind"] not in ("elapsed_time", "activity_label")]
+    if len(visible) < 3:
         return None
     return [dict(part=row["kind"], expand={k: row[k] for k in ("record_id", "expected_content_sha256")},
                  **({"ending": row["ending"]} if "ending" in row else {}))
-            for row in rows if row["kind"] not in ("elapsed_time", "activity_label")]
+            for row in visible]
 
 
 @contextmanager
