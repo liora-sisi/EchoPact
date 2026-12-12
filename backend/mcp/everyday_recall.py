@@ -15,7 +15,7 @@ from backend.memory.summary_redaction import check_visible
 from backend.memory.summary_window_trial import SECRET_MARKER
 from backend.memory.passage_caretaker import question_guard
 from backend.memory.quote_window import query_cues, starts_correction
-from backend.memory.identity import all_visible_rowids, can_read_record, visible_record_rowids_query
+from backend.memory.identity import can_read_record, visible_record_rowids_query
 from backend.memory.records_v1 import _connect_readonly, _content_phase, _focused_query_segments
 from backend.memory.query_caretaker import CONSTRAINT_CUES, assess_question, validate_question
 from backend.memory.recent_handoff import DEMONSTRATIVE, FORGOT, LOOK_BACK
@@ -373,26 +373,33 @@ def _specific_matches(gateway, matches, *, max_records=None):
         return
     with closing(_connect_readonly(gateway.db_path)) as conn:
         conn.execute("BEGIN")
-        visible = all_visible_rowids(conn, gateway.agent_id)
+        scope, params = visible_record_rowids_query(conn, gateway.agent_id)
         # A weak lead should supply at least half the information needed to
         # locate one record (log N - log df >= log N / 2). Test shared phrases
         # together. Two common descriptions can identify a distinctive event.
-        limit = isqrt(len(visible))
-        if max_records is not None:
-            limit = min(limit, max_records)
+        # min(isqrt(N), k) is isqrt(min(N, k*k)). For a capped search,
+        # counting beyond that point cannot change the decision.
+        bound = -1 if max_records is None else max_records ** 2
+        n, = conn.execute(f"SELECT COUNT(*) FROM ({scope} LIMIT ?)", [*params, bound]).fetchone()
+        limit = isqrt(n)
+        if not limit:
+            return
         frequency = {}
         for shared, _ in matches:
             if shared in frequency:
                 continue
             expression = " AND ".join('"' + s.replace('"', '""') + '"' for s in sorted(shared))
-            rows = conn.execute("SELECT rowid FROM records_v1_fts WHERE records_v1_fts MATCH ?",
-                                (expression,))
-            count = 0
-            for row in rows:
-                if row[0] in visible:
-                    count += 1
-                    if count > limit:
-                        break
+            # Count visible hits only. An extra hit suffices to reject a
+            # common phrase without materialising the reader's entire archive.
+            count, = conn.execute(f"""
+                SELECT COUNT(*) FROM (
+                    SELECT 1 FROM records_v1_fts
+                    WHERE records_v1_fts MATCH ?
+                      AND EXISTS (SELECT 1 FROM ({scope}) AS permitted
+                                  WHERE permitted.id = records_v1_fts.rowid)
+                    LIMIT ?
+                )
+            """, [expression, *params, limit + 1]).fetchone()
             frequency[shared] = count
     for shared, quote in sorted(matches, key=lambda m: frequency[m[0]]):
         if 0 < frequency[shared] <= limit:

@@ -1094,14 +1094,20 @@ def _coverage_from_connection(
     else:
         where = f"WHERE id IN ({visible_rowids_query})"
         params = list(visibility_params or [])
+    # Ingest normalizes to UTC with optional microseconds. Remove the suffix
+    # for comparisons: a whole second ending in "Z" sorts after ".000001Z".
     row = conn.execute(
         f"""
         SELECT
             MAX(CASE
                 WHEN verified = 1 AND source_kind <> 'recent_patch'
-                THEN source_cutoff_at
-            END) AS verified_cutoff,
-            MAX(created_at) AS latest_record_at,
+                THEN rtrim(source_cutoff_at, 'Z')
+            END) || 'Z' AS verified_cutoff,
+            MAX(CASE
+                WHEN verified = 0 AND source_kind = 'recent_patch'
+                THEN rtrim(created_at, 'Z')
+            END) || 'Z' AS latest_patch_at,
+            MAX(rtrim(created_at, 'Z')) || 'Z' AS latest_record_at,
             COUNT(*) AS visible_record_count
         FROM records_v1
         {where}
@@ -1110,29 +1116,16 @@ def _coverage_from_connection(
     ).fetchone()
     verified_cutoff = row["verified_cutoff"] if row else None
     latest_record_at = row["latest_record_at"] if row else None
-    if visible_rowids_query is None:
-        recent_where = ""
-        recent_params: List[Any] = [verified_cutoff, verified_cutoff]
-    else:
-        recent_where = f"AND id IN ({visible_rowids_query})"
-        recent_params = [verified_cutoff, verified_cutoff] + list(
-            visibility_params or []
-        )
-    recent_row = conn.execute(
-        f"""
-        SELECT 1 FROM records_v1
-        WHERE source_kind = 'recent_patch'
-          AND verified = 0
-          AND (? IS NULL OR created_at > ?)
-          {recent_where}
-        LIMIT 1
-        """,
-        recent_params,
-    ).fetchone()
+    # One visibility snapshot for both dates. A later patch exists iff the
+    # latest visible unverified patch is later than the verified cutoff.
+    latest_patch_at = row["latest_patch_at"] if row else None
     result = {
         "verified_knowledge_cutoff_at": verified_cutoff,
         "latest_imported_record_at": latest_record_at,
-        "contains_post_cutoff_unverified_recent_patch": bool(recent_row),
+        "contains_post_cutoff_unverified_recent_patch": (
+            latest_patch_at is not None
+            and (verified_cutoff is None or latest_patch_at.rstrip("Z") > verified_cutoff.rstrip("Z"))
+        ),
     }
     if visible_rowids_query is not None:
         result["_visible_record_count"] = (
@@ -4117,8 +4110,11 @@ def recall_records(
             from .identity import visible_record_rowids_query as visibility_query
 
             visible_rowids_query, vis_params = visibility_query(conn, agent_id)
+            # Keep the canonical visibility predicate before ranking and LIMIT.
+            # Correlate it with the candidate's primary key so SQLite need not
+            # build a list of the entire archive for every FTS or neighbour hit.
             vis_where = (
-                f"AND r.id IN ({visible_rowids_query})"
+                f"AND EXISTS (SELECT 1 FROM ({visible_rowids_query}) AS permitted WHERE permitted.id = r.id)"
             )
         scope_where = vis_where
         scope_params: List[Any] = list(vis_params)
@@ -4976,7 +4972,7 @@ def recall_records(
         elif normalized_as_of is None:
             coverage_status = "not_assessed_without_as_of"
             coverage_gap = None
-        elif normalized_as_of > verified_cutoff:
+        elif normalized_as_of.rstrip("Z") > verified_cutoff.rstrip("Z"):
             coverage_status = "outside_verified_cutoff"
             coverage_gap = True
         else:
