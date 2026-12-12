@@ -29,6 +29,7 @@ from backend.mcp.recall_packets import (
 )
 from backend.memory.adaptive_recall import adaptive_recall
 from backend.mcp.phrase_hints import add_phrase_hints
+from backend.mcp.speaker_trace import add_speaker_trace
 from backend.mcp.story_trail import add_story_trail
 from backend.memory.event_timeline import (
     CHENGDU_TIMEZONE_NAME,
@@ -108,6 +109,11 @@ SERVER_INSTRUCTIONS = (
     "to receive a bounded candidate list. Previews are not generated summaries "
     "or complete evidence. If an item has possible_corrections, expand those pointers "
     "as well before relying on the earlier wording. Check who spoke each line. "
+    "A role identifies the message sender, not the author of quoted or relayed words. "
+    "Read speaker_trace groups in source order via expand_record. Cues are wording hints only. "
+    "Separate who proposed, agreed, delegated, decided, acted or later objected. "
+    "Do not attribute an assistant's choice to the user on the strength of assent, a handoff or a retelling. "
+    "Leave unsupported roles and who was first unresolved. "
     "A reply may dispute the preview. The list is not exhaustive. "
     "An optional reviewed_topic is a secondary search hint. "
     "Optional reading_candidates can be pointers without previews. Expand relevant ones and any "
@@ -156,6 +162,8 @@ TOOLS = (
             "Open a linked before_change and later_statement together. For day_contrast, "
             "unmatched_activities remain unresolved. Never infer a date or completion from a match. "
             "Expand selected originals and check the speaker and event before answering. "
+            "For attribution, open speaker_trace groups together. Sending a quote, approving "
+            "a proposal and making the decision are separate. Cues alone prove none of these. "
             "Open the cited originals before linking events or inferring changes. "
             "detail='full' retains the existing audit response."
         ),
@@ -391,7 +399,10 @@ class ReadonlyGateway:
             speech_query_policy=self.speech_query_policy,
         )
         if detail == "full":
-            return _bounded_result(result)
+            packet = _bounded_result(result)
+            if manual:
+                add_speaker_trace(packet, result, query, self)
+            return packet
         packet = brief_result(result)
         quoted = result.get("temporal_scope", {}).get("quoted_wording")
         followup = index = None
@@ -438,6 +449,8 @@ class ReadonlyGateway:
             add_story_trail(packet, query, self.db_path, self.agent_id, limit)
         # Preserve existing corrections and story budgets before adding optional replies.
         add_correction_pointers(packet, result, replies=True)
+        if manual:
+            add_speaker_trace(packet, result, query, self)
         return packet
 
     def expand(self, arguments: Mapping[str, Any], *, with_links=False) -> Dict[str, Any]:
@@ -577,7 +590,11 @@ class StdioMcpServer:
                             raise ValueError("include_related requires a boolean and brief detail")
                     packet = self.gateway.recall(arguments)
                     if self.reading_index is not None and arguments.get("detail") == "brief" and related is not False:
+                        # The optional reading guide must not crowd out a vector hit or a linked correction.
+                        trace = packet.pop("speaker_trace", None)
                         self.reading_index.supplement(packet, arguments, more=related is True)
+                        if trace and _fits_brief({**packet, "speaker_trace": trace}):
+                            packet["speaker_trace"] = trace
                     result = _tool_result(packet)
                 elif name == "expand_record":
                     result = _tool_result(self.gateway.expand(arguments, with_links=True))
