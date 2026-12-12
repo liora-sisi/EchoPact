@@ -477,10 +477,19 @@ substitutes are added. A matching line can still link to a visible correction.
 An ordinary dated search that misses keeps its date, even when a brief
 `time_word_hint` suggests checking whether the caller meant to quote a line.
 
-Pronoun-only prompts such as `那个事` fail closed with
-`query_clarification.status=required`; the caller should ask for one literal
-topic, name, date, object, or phrase instead of guessing from unrelated archive
-rows. Ordinary public-language equivalents may receive a tiny deterministic
+As standalone requests, `那个事`, `就那回呀` and `那后来呢？` lack a subject.
+Echo validates the identity and returns `query_clarification.status=required`,
+`coverage.coverage_status=not_assessed_without_topic` and zero search passes.
+This says nothing about whether the event exists. Give one name, date, object
+or phrase to look up. Quoting the phrase itself still allows a literal lookup.
+
+The MCP endpoint has no dialogue state. In a host that keeps the current
+dialogue, a follow-up can refer to previously delivered evidence in the same
+room and branch. The host checks the source again and can show it once after
+up to three short asides. A canceled preview cannot establish that continuity.
+If a new detail is present, search on its own terms.
+
+Ordinary public-language equivalents may receive a tiny deterministic
 retry that preserves the rest of the question, including relationship direction
 and words such as `上次`. This layer must never contain a private answer map.
 

@@ -211,7 +211,7 @@ def render_recall_debug(response: Mapping[str, Any]) -> str:
             if clarification.get("reason") == "calendar_scope_unresolved":
                 lines.append("- " + clarification["message"])
             else:
-                lines.append("- Query缺少明确主题，候选在进入公开结果前被整体压住。")
+                lines.append("- 缺少明确主题，本次没有检索旧记录。补充一条具体线索再找。")
         elif temporal.get("coverage_gap"):
             lines.append("- 查询时间超出当前数据覆盖范围，旧记录没有冒充新证据。")
         else:

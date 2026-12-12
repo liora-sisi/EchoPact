@@ -16,6 +16,7 @@ from backend.memory.identity import visible_record_rowids_query
 from backend.memory.records_v1 import _connect_readonly, _focused_query_segments
 from backend.memory.query_caretaker import validate_question
 from backend.memory.recent_handoff import NO_LOOKUP, FORGOT
+from backend.memory.dialogue_reference import is_aside, reference
 from backend.memory.semantic_passages import PassageSearch
 from . import brief_dialogue as dialogue, semantic_notice, topic_notice
 from .story_trail import add_story_trail, adjacent_correction, story_topic
@@ -418,7 +419,7 @@ class EverydayRecall:
             return _result("quiet")
         result = dict(_result("search"), original=packet)
         try:
-            if not self.search or packet.get("temporal_scope", {}).get("quoted_wording"):
+            if not self.search or packet.get("query_clarification") or packet.get("temporal_scope", {}).get("quoted_wording"):
                 return result
             activities = _day_activities(text, packet) if self.reviewer is None else None
             if not activities and question_guard(text, None)["decision"] != "eligible":
@@ -495,7 +496,7 @@ class EverydayRecall:
                 or len(text) > dialogue.MAX_CHARS or not compact):
             self.chat.clear()
             return _result("quiet")
-        if not dialogue._aside(text):
+        if not is_aside(text):
             try:
                 validate_question(text)
             except ValueError:
@@ -513,7 +514,7 @@ class EverydayRecall:
             except _ERRORS:
                 self.chat.clear()
                 return _result("open_originals")
-        if dialogue._aside(text):
+        if is_aside(text):
             if last and last[3] < dialogue.MAX_ASIDES:
                 self._last = scope, turn, last[2], last[3] + 1, last[4]
             return _result("quiet")
@@ -522,8 +523,10 @@ class EverydayRecall:
                 return self._story_turn(text)
             except _ERRORS:
                 return _result("open_originals", reason_for_hold="story_unavailable")
-        follow = dialogue._BACK.fullmatch(dialogue._PAUSES.sub("", dialogue._followup_text(text)))
-        if last and follow and not follow["later"]:
+        follow = reference(text)
+        if follow and not follow.noun:
+            if not last or not follow.resume:
+                return _result("quiet")
             try:
                 return _result("resume_original", [_read(self.gateway, last[2])])
             except _ERRORS:

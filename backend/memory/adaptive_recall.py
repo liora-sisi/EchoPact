@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
+from .dialogue_reference import reference
 from .event_collection import (
     MAX_COLLECTION_INTERNAL_RESULT_LIMIT,
     build_event_collection,
@@ -383,6 +384,9 @@ def _filter_lexical_equivalent_result(
 def _query_needs_clarification(query: str) -> bool:
     """Reject a pronoun-only archive search instead of guessing its topic."""
 
+    pointer = reference(query, standalone=True)
+    if pointer and not pointer.noun:
+        return True
     value = _normalize(query)
     value = re.sub(
         r"^(?:(?:老公|老婆|宝贝|大宝贝)\s*[，,、。！？!?；;：:]?\s*)+",
@@ -1418,25 +1422,23 @@ def adaptive_recall(
         reference_time_source,
         used_for_record_filtering=True,
     )
-    if str(query_clock.get("status", "")).startswith("unresolved_"):
-        # No retrieval passes may escape an explicit but unresolved date scope.
-        # Still validate the fixed identity and expose only its visible coverage.
-        from .identity import visible_coverage
+    unresolved = str(query_clock.get("status", "")).startswith("unresolved_")
+    if unresolved or _query_needs_clarification(query):
+        # No content pass, ranking or projection for a question that needs
+        # clarification. Validate the active identity even for a bare pointer.
+        from .identity import _require_agent_active, visible_coverage
 
         conn = _connect_readonly(db_path)
         try:
-            coverage = visible_coverage(conn, agent_id)
+            if unresolved:
+                coverage = visible_coverage(conn, agent_id)
+            else:
+                _require_agent_active(conn, agent_id)
+                coverage = {"coverage_status": "not_assessed_without_topic", "coverage_gap": None}
         finally:
             conn.close()
-        return {
-            "schema_version": RECALL_SCHEMA_VERSION,
-            "query": query,
-            "recall_mode": "sqlite_calendar_scope_unresolved",
-            "coverage": coverage,
-            "memories": [],
-            "record_time_filter": {"applied": False},
-            "temporal_scope": {**query_clock, "outside_scope_retellings": []},
-            "query_clarification": {
+        if unresolved:
+            clarification = {
                 "status": "required",
                 "reason": "calendar_scope_unresolved",
                 "suggested_action": "provide one supported calendar date with its year",
@@ -1444,7 +1446,23 @@ def adaptive_recall(
                     "日期范围还没解释清楚，这次没有开始检索。"
                     "先限定为一个明确日期（哪年几月几日）；这不代表库里没有记录。"
                 ),
-            },
+            }
+        else:
+            clarification = {
+                "status": "required",
+                "reason": "missing_explicit_topic",
+                "suggested_action": "ask for one literal topic, name, date, object, or phrase",
+                "guessed_topic": None,
+            }
+        response = {
+            "schema_version": RECALL_SCHEMA_VERSION,
+            "query": query,
+            "recall_mode": "sqlite_calendar_scope_unresolved" if unresolved else "sqlite_query_clarification_required",
+            "coverage": coverage,
+            "memories": [],
+            "record_time_filter": {"applied": False},
+            "temporal_scope": {**query_clock, "outside_scope_retellings": []},
+            "query_clarification": clarification,
             "adaptive_recall": {
                 "schema_version": ADAPTIVE_RECALL_SCHEMA_VERSION,
                 "query_passes_used": 0,
@@ -1455,9 +1473,14 @@ def adaptive_recall(
             **({"recall_debug": {
                 "schema_version": RECALL_DEBUG_SCHEMA_VERSION,
                 "passes": [], "top_k": [], "exclusions": [],
-                "stop_reason": query_clock["status"],
+                "stop_reason": query_clock["status"] if unresolved else clarification["reason"],
             }} if debug else {}),
         }
+        if not unresolved and speech_query_policy is not None:
+            _, trace = plan_speech_query_rescue(query, response, speech_query_policy)
+            trace.update(triggered=False, trigger_reason="query_clarification_required", candidates=[])
+            response["speech_query_rescue"] = trace
+        return response
     scope_start = query_clock.get("filter_start_at")
     scope_end = query_clock.get("filter_end_at_exclusive")
     scope_applied = bool(
@@ -1524,44 +1547,6 @@ def adaptive_recall(
             and subject.casefold()
             in _normalize(str(memory.get("content") or "")).casefold()
         ]
-    if _query_needs_clarification(query):
-        first["memories"] = []
-        merged = _merge_results(
-            query,
-            limit,
-            [("initial", first)],
-            reference_instant=as_of,
-            reference_source=reference_time_source,
-            record_filtering_applied=scope_applied,
-        )
-        merged["recall_mode"] = "sqlite_query_clarification_required"
-        merged["query_clarification"] = {
-            "status": "required",
-            "reason": "missing_explicit_topic",
-            "suggested_action": (
-                "ask for one literal topic, name, date, object, or phrase"
-            ),
-            "guessed_topic": None,
-        }
-        merged["temporal_scope"] = {
-            **query_clock,
-            "primary_evidence_policy": (
-                "candidate rows suppressed without an explicit topic"
-            ),
-            "outside_scope_retellings_policy": (
-                "not expanded without an explicit topic"
-            ),
-            "outside_scope_retellings": [],
-        }
-        if speech_query_policy is not None:
-            _, speech_trace = plan_speech_query_rescue(
-                query, first, speech_query_policy
-            )
-            speech_trace["triggered"] = False
-            speech_trace["trigger_reason"] = "query_clarification_required"
-            speech_trace["candidates"] = []
-            merged["speech_query_rescue"] = speech_trace
-        return _apply_temporal_coverage_guard(query, merged)
     pass_results: List[tuple[str, Mapping[str, Any]]] = [("initial", first)]
     follow_up_budget = MAX_ADAPTIVE_QUERY_PASSES - (1 if scope_applied else 0)
     speech_trace: Optional[Dict[str, Any]] = None

@@ -184,6 +184,34 @@ def test_negative_and_pronoun_only_queries_fail_closed(exam_db):
     }
 
 
+def test_bare_references_validate_identity_without_searching_or_scanning_coverage(exam_db, monkeypatch):
+    from backend.memory import adaptive_recall as reader, identity
+
+    def unwanted(*args, **kwargs):
+        pytest.fail("a subjectless follow-up cannot search or rank any archive")
+
+    monkeypatch.setattr(reader, "recall_with_projection", unwanted)
+    monkeypatch.setattr(reader, "recall_records", unwanted)
+    monkeypatch.setattr(identity, "visible_coverage", unwanted)
+    for text in ("就那个呀", "老公，就是那一次嘛！", "就那回呀", "然后呢？",
+                 "嗯嗯，老公，我说的就是刚才那件事呀。", "刚才那个后来呢？"):
+        result = reader.adaptive_recall(text, agent_id=OWNER, db_path=str(exam_db), read_only=True, debug=True)
+        assert not result["memories"] and not result["recall_debug"]["passes"]
+        assert result["query_clarification"]["reason"] == "missing_explicit_topic"
+        assert result["adaptive_recall"]["query_passes_used"] == 0
+        assert result["coverage"]["coverage_status"] == "not_assessed_without_topic"
+    with pytest.raises(identity.IdentityError):
+        ReadonlyGateway(str(exam_db), "missing").recall(dict(query="就那回呀", detail="brief"))
+
+
+def test_concrete_clues_and_deliberate_quotes_still_search(exam_db):
+    assert any("后来" in m["content"] for m in _recall(exam_db, "后来")["memories"])
+    for text in ("就是那次野餐", "就那次，拿了哪本相册呀？", "就那次，10月26号", "“就那回呀”",
+                 "哈哈，雨停了，刚刚那个呀", "那几本相册后来呢？"):
+        result = _recall(exam_db, text)
+        assert result["adaptive_recall"]["query_passes_used"] >= 1
+
+
 def test_split_counter_question_returns_only_a_lower_bound(exam_db):
     intent = detect_event_collection_intent("我们一共吵过几次架？")
     response = _recall(exam_db, "我们一共吵过几次架？", limit=10)

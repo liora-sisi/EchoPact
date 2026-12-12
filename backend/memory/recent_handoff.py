@@ -11,6 +11,7 @@ from dataclasses import replace
 from datetime import datetime
 import re
 
+from .dialogue_reference import ACK
 from .earlier_words import MAX_QUOTES, earlier_matches, in_range, quote
 from .event_timeline import calendar_quote, classify_mention_types, resolve_query_calendar_scope
 from .projection import _canonical_hash, _sha256_text
@@ -32,7 +33,6 @@ FOLLOW_UP = re.compile(
 )
 FILLER = re.compile(r"老公|老婆|我们|[那这][个家天次件]|到底|好像|还是|我说|我记得|来着|一下|我|你")
 SPEAKER = re.compile(r"([我你])(?:上次|上回|那次|那天|当时|之前|后来|原来|刚才)?(?:说|提到|讲|建议|回答|告诉)")
-ACK = re.compile(r"(?:嗯|哦|好[的呀啊]?|我在听|我听着呢|你继续|[，,。.！!\s])+")
 NO_LOOKUP = re.compile(r"(?:不用|别|不要|不必|不想|不许)\s*(?:再|去|帮我|给我|拿|用|\s)*(?:翻|查|搜|回忆|找|提起|echo)", re.I)
 # In an omitted-object follow-up, keep the noun phrase before a separate
 # evaluation. The same compliment can apply to many unrelated things.

@@ -69,6 +69,27 @@ def test_retry_same_turn_and_no_cooldown_extension(stack):
     assert prepare(host, COOLDOWN_TURNS + 2)["quotes"]
 
 
+@pytest.mark.parametrize("follow", ["就那回呀", "就是那次嘛", "嗯嗯，老公，我说的就是刚才那件事呀。"])
+@pytest.mark.parametrize("route", ["stack", "pair"])
+def test_followup_uses_only_delivered_evidence_once_for_both_routes(request, route, follow, monkeypatch):
+    fixture = request.getfixturevalue(route)
+    reader, first_text = (fixture, TEXT) if route == "stack" else (EverydayRecall(fixture[0]), MENTION)
+    host = ActiveDialogue(reader, rehearsal=True)
+    first = prepare(host, 1, first_text)
+    assert first["quotes"] and host.finish(first["receipt"], delivered=True)
+    with monkeypatch.context() as m:
+        m.setattr(type(reader.gateway), "recall", lambda *a, **kw: pytest.fail("unwanted new search"))
+        assert not prepare(host, 2, "嗯嗯，嘿嘿。")["quotes"]
+        resumed = prepare(host, 3, follow)
+        assert resumed["quotes"] == first["quotes"]
+        assert host.finish(resumed["receipt"], delivered=True)
+        assert not prepare(host, 4, follow)["quotes"]
+    host.reset()
+    offered = prepare(host, 1, first_text)
+    assert host.finish(offered["receipt"], delivered=False)
+    assert not prepare(host, 2, follow)["quotes"]
+
+
 def test_acknowledged_change_and_explicit_followup(pair):
     host = ActiveDialogue(EverydayRecall(pair[0]), rehearsal=True)
     first = prepare(host, 1, MENTION)
