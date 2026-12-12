@@ -64,13 +64,19 @@ def _independent_literals(terms, passage):
     return any(set(a).isdisjoint(b) for i, a in enumerate(hits) for b in hits[i + 1:])
 
 
+def _subject(clause):
+    # "你还记得我提议…" and "我又想起你提议…" have two different subjects.
+    clause = re.sub(r"^(?:你(?=还记得)|我(?:又|突然|刚刚)?(?=想起|记起来))", "", clause.strip())
+    return semantic_notice.LOOK_BACK.sub(" ", FORGOT.sub(" ", clause)).strip()
+
+
 def _covers_clauses(text, quotes):
     """A shared object can hide a different event. Check each substantive clause."""
     clauses = []
     for clause in re.split(r"[，,。！？!?；;]", text):
         if is_aside(clause):
             continue
-        clause = FORGOT.sub(" ", clause)
+        clause = _subject(clause)
         fragments = set()
         for term in _focused_query_segments(clause):
             if term in clause:
@@ -98,19 +104,24 @@ def _term_covered(term, body):
 
 def _covers_details(text, quotes, topic_span=None):
     """One witness per clause. Never stitch qualifiers together across quotes."""
-    if topic_span:
+    remembering = bool(re.search(r"想起|记起来", text))
+    if topic_span and not speaker_trace.needs_witness(text, quotes):
         start, length = topic_span
         text = text[:start] + " " + text[start + length:]
     for clause in re.split(r"[，,。！？!?；;]", text):
         if is_aside(clause):
             continue
-        subject = semantic_notice.LOOK_BACK.sub(" ", FORGOT.sub(" ", clause))
+        subject = _subject(clause)
         subject = DEMONSTRATIVE.sub(lambda m: " " if len(m[0]) == 2 else m[0], subject)
-        terms = [s.rstrip("了") for s in _focused_query_segments(subject) if s in subject]
-        details = [s for s in terms if topics._cues(s) - _FILLER]
-        if not any(all(_term_covered(s, q["text"]) for s in details) for q in quotes):
+        if not any(_witnessed(claim, body) for q in quotes
+                   for claim, body in speaker_trace.witnesses(subject, q, remembering=remembering)):
             return False
     return True
+
+
+def _witnessed(claim, body):
+    terms = [s.rstrip("了") for s in _focused_query_segments(claim) if s in claim]
+    return all(_term_covered(s, body) for s in terms if topics._cues(s) - _FILLER)
 
 
 def _read(gateway, pointer, role=None):
@@ -841,8 +852,9 @@ class EverydayRecall:
                 if not result["quotes"]:
                     self.chat.clear()
                     return result
-                if (result["reason"] == "reviewed_mention" and not result["audit"].get("relation")
-                        and semantic_notice.LOOK_BACK.search(text)
+                check = (result["reason"] == "reviewed_mention" and not result["audit"].get("relation")
+                         and semantic_notice.LOOK_BACK.search(text))
+                if ((check or speaker_trace.needs_witness(text, result["quotes"]))
                         and (not _covers_clauses(text, result["quotes"])
                              or not _covers_details(text, result["quotes"], notice.get("topic_span")))):
                     return self._partial(result, "reviewed_missing_detail")
@@ -896,7 +908,9 @@ class EverydayRecall:
         except _ERRORS:
             return _result("open_originals", reason_for_hold="unavailable")
         if outcome["quotes"]:
-            if not revisit and not _covers_clauses(text, outcome["quotes"]):
+            quotes = outcome["quotes"]
+            if ((not revisit and not _covers_clauses(text, quotes))
+                    or (speaker_trace.needs_witness(text, quotes) and not _covers_details(text, quotes))):
                 return self._partial(outcome, "missing_detail")
             pointer = outcome["quotes"][0]["expand"]
             if suppress_repeat and last and last[2] == pointer and (self.reviewer is None or last[4] == text):
@@ -994,6 +1008,10 @@ class EverydayRecall:
             return held
         best = max(v[0] for v in choices.values())
         top = [v for v in choices.values() if v[0] == best]
+        # Only break a tie on a direct, witnessed attribution. An unqualified
+        # mention or the same speaker in two rooms must remain ambiguous.
+        if len(top) > 1 and not terms and speaker_trace.action_claim(text):
+            top = [v for v in top if _covers_details(text, [v[2]])]
         if len(top) != 1 or (terms and len(choices) != 1):
             return _result("ambiguous", **audit)
         _, rank, quote = top[0]

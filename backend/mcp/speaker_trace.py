@@ -50,6 +50,90 @@ _FIRST = (
         r"我(?:这边)?(?:已经|刚刚|刚)?(?:把[^，。！？\n]{1,24})?(?:[换写做改办弄装修]好了|做完了|完成了|办完了)")),
 )
 
+# An incoming turn and an archived reply have different "I"s. Only a
+# speaker's own unquoted statement can support one of these attributions.
+_PERSONAL_ACTION = re.compile(
+    r"(?P<who>我们|你们|他们|她们|[我你他她谁])(?:之前|当初|当时|后来|自己|亲自|已经|曾经|先|曾){0,2}"
+    r"(?P<action>提议|建议|决定|选定|定下|拍板|要求|同意|赞成|提出|安排)(?!不了|权)")
+_JOKE = re.compile(r"开玩笑|闹着玩")
+_POSSIBILITY = re.compile(
+    r"如果|假如|假设|(?<!主)要是|也许|说不定|可能|希望|但愿|打算|准备把|计划把|想要|"
+    r"要不|不如|还没|并未|并非|能否|是否|[？?]|(?:吗|么)[。！!]*$")
+_INTENT = re.compile(r"提议|建议|决定|安排|拍板|计划|准备把|提出|约好|打算|先把|等到|以后")
+_COMPLETED = re.compile(r"已经|做完|办完|完成|落实了|办好了|做好了")
+_PAST = re.compile(r"[了过][呀啊呢嘛吧啦哟哦~～\s]*$")
+
+
+def action_claim(clause):
+    """Recognize a claimed speaker before query tokenization drops pronouns."""
+    return _PERSONAL_ACTION.search(re.sub(r"\s+", "", clause))
+
+
+def needs_witness(text, quotes):
+    """Check high-risk claims even where a short title would normally suffice."""
+    if action_claim(text):
+        return True
+    # A past particle may describe today's surroundings, not the older event
+    # ("我又路过展厅了，那两本相册…"). Require wording from that same clause.
+    past = {c[i:i+3] for c in re.split(r"[，,。！？!?；;]", text) if _PAST.search(c)
+            for i in range(len(c) - 2)}
+    for q in quotes:
+        body = q["text"]
+        if q.get("excerpt") or _POSSIBILITY.search(body) or _INTENT.search(body) or _JOKE.search(body):
+            if _COMPLETED.search(text) or any(term in body for term in past):
+                return True
+    return False
+
+
+def witnesses(clause, quote, *, remembering=False):
+    """Yield (claim, source) pairs for a literal detail check, never for display.
+
+    Bind the action and its object to one assertion. A conditional in another
+    sentence need not veto an independent fact, but a comma must not sever a
+    condition from its consequence. Do not infer a speaker from clipped words.
+    """
+    claim = action_claim(clause)
+    body = quote["text"]
+    if claim:
+        expected = {"我": "user", "你": "assistant"}.get(claim["who"])
+        if (not expected or quote.get("role") != expected or quote.get("excerpt")
+                or _QUOTE.search(body) or _QUOTE.search(clause) or _REPORT.search(body)
+                or _REVISE.search(body)):
+            return
+        compact = re.sub(r"\s+", "", clause)
+        if len(_PERSONAL_ACTION.findall(compact)) != 1:
+            return
+        # No global pronoun substitution. Check only the matched predicate
+        # after proving that the sender actually used it in the first person.
+        direct = "我" + claim["action"]
+        if (compact[:claim.start()] not in ("", "是", "当时", "当初")
+                or re.search(r"[你我他她]", compact[claim.end():])):
+            return
+        clause = direct + compact[claim.end():]
+    elif not (_COMPLETED.search(clause) or _PAST.search(clause)) or _POSSIBILITY.search(clause):
+        yield clause, body
+        return
+    elif quote.get("excerpt") and (not remembering or _COMPLETED.search(clause)):
+        # A fixed vector span may begin one character after a condition. Never
+        # silently extend the permitted excerpt to prove a change of state.
+        return
+    if _JOKE.search(body):
+        return
+
+    for sentence in re.findall(r"[^。！？!?；;]+[。！？!?；;]*", body[body_start(body):]):
+        sentence = sentence.strip()
+        if _POSSIBILITY.search(sentence):
+            continue
+        if claim:
+            if not sentence.startswith(direct) or _PERSONAL_ACTION.search(sentence, len(direct)):
+                continue
+        # In "我又想起…了" the final particle can modify remembering. An
+        # old proposal is still relevant, unless the turn claims completion.
+        elif (_INTENT.search(sentence) and not _INTENT.search(clause)
+              and (not remembering or _COMPLETED.search(clause))):
+            continue
+        yield clause, sentence
+
 
 def wording(content):
     """Cues describe literal wording only. Avoid reading a quoted 'I' as the sender."""
