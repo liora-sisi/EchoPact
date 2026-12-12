@@ -166,6 +166,20 @@ not run a second vector search or promote a failed identity check. These
 positions stay out of the reviewer and the host delivery channel.
 Unopened positions never authorize a send or establish conversational focus.
 
+A constrained question with a clear retrospective sentence can also get a
+`literal_detail` position. The reader checks a distinctive phrase and a
+separate detail in a visible original and in the other speaker's words in
+that exchange. It checks surrounding replies for corrections. A second
+position has to connect to the first through a verified turn. An unavailable
+index, ambiguous match or insufficient space leaves the existing list intact.
+These checks retain the original query, ranking and time and access limits.
+
+The local dialogue rehearsal can retain an `exact_subject` position for a
+simple memory question. It reopens a lexical hit that contains the entire
+subject when the existing evidence is insufficient for a quote. No extra
+model call is involved. This rehearsal does not enable unsolicited messages
+or expand a host's permissions.
+
 When a supplemental vector hit covers a previously reviewed change, the
 reader can return two consecutive cards with `via=before_change` and
 `via=later_statement`. Both count towards the three-card limit. Each
@@ -321,6 +335,9 @@ full result can point to both. Use each point's `expand` with `expand_record`.
   delegation, a decision, an intention and a report of completed work. A bare
   acknowledgement proves none of them. In particular, agreeing to a plan does
   not establish who proposed it. Keep unproven roles and priority unresolved.
+- `self_naming` flags a direct first-person statement about giving oneself a
+  name. Using a nickname or assigning credit later does not establish who
+  coined it. The cue neither registers an alias nor merges two identities.
 - These are bounded reading aids, with `attribution_confirmed=false` and
   `exhaustive=false`. Absence says nothing about what happened. The Chinese
   wording checks can miss, or misread, indirect speech and mixed messages.
