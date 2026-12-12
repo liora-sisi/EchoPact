@@ -73,6 +73,8 @@ SERVER_INSTRUCTIONS = (
     "assistant narrator's perspective. For a relative time phrase, provide a "
     "reliable timezone-aware as_of when available; otherwise the local gateway "
     "anchors it to its Asia/Shanghai server clock. "
+    "To find old wording containing a date, use 找原话：“…” with an exact excerpt. "
+    "Keep any requested message date outside the quotation. Never drop a date to rescue a miss. "
     "For an explicitly plural history question, use event_collection when "
     "present: distinguish completed occurrences from plans and retellings, "
     "and describe event_count_lower_bound as at least rather than an exact total. "
@@ -388,10 +390,12 @@ class ReadonlyGateway:
         if detail == "full":
             return _bounded_result(result)
         packet = brief_result(result)
+        quoted = result.get("temporal_scope", {}).get("quoted_wording")
         followup = index = None
         if self.reviewed_topic_index and as_of is None:
             index = reviewed_topics.load_for_brief(self.reviewed_topic_index, self.agent_id, packet)
-            hint = reviewed_topics.topic_hint(index, self.db_path, self.agent_id, query, result.get("memories") or [])
+            hint = None if quoted else reviewed_topics.topic_hint(
+                index, self.db_path, self.agent_id, query, result.get("memories") or [])
             if hint:
                 followup = hint.pop("followup", None)
             if hint and _fits_brief({**packet, "reviewed_topic": hint}):
@@ -420,14 +424,14 @@ class ReadonlyGateway:
                     item["possible_corrections"] = previous
                 else:
                     del item["possible_corrections"]
-        if not linked and "reviewed_topic" not in packet:
+        if not quoted and not linked and "reviewed_topic" not in packet:
             pair = reviewed_topics.quoted_pair_hint(index, self.db_path, self.agent_id, query,
                                                    result.get("memories") or [])
             if pair and _fits_brief({**packet, "reviewed_topic": pair}):
                 packet["reviewed_topic"] = pair
-        if manual and as_of is None and not result.get("memories") and not result.get("event_recall"):
-            add_phrase_hints(packet, query, self.db_path, self.agent_id, limit)
-        if manual and as_of is None:
+        if manual and as_of is None and not quoted:
+            if not result.get("memories") and not result.get("event_recall"):
+                add_phrase_hints(packet, query, self.db_path, self.agent_id, limit)
             add_story_trail(packet, query, self.db_path, self.agent_id, limit)
         # Preserve existing corrections and story budgets before adding optional replies.
         add_correction_pointers(packet, result, replies=True)

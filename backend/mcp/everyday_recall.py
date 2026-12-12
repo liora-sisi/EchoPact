@@ -244,6 +244,7 @@ class ManualReadingIndex:
         text = arguments["query"]
         try:
             if (arguments.get("as_of") is not None or arguments.get("include_projection") is False
+                    or packet.get("temporal_scope", {}).get("quoted_wording")
                     or packet.get("query_clarification") or packet.get("event_collection")
                     or packet.get("named_collection") or NO_LOOKUP.search(text) or topic_notice._STOP.search(text)):
                 return
@@ -417,7 +418,7 @@ class EverydayRecall:
             return _result("quiet")
         result = dict(_result("search"), original=packet)
         try:
-            if not self.search:
+            if not self.search or packet.get("temporal_scope", {}).get("quoted_wording"):
                 return result
             activities = _day_activities(text, packet) if self.reviewer is None else None
             if not activities and question_guard(text, None)["decision"] != "eligible":

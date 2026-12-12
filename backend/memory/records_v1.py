@@ -4051,6 +4051,7 @@ def recall_records(
     created_at_start: Optional[str] = None,
     created_at_end_exclusive: Optional[str] = None,
     calendar_overview: bool = False,
+    literal_only: bool = False,
     db_path: Optional[str] = None,
     agent_id: Optional[str] = None,
     read_only: bool = False,
@@ -4068,6 +4069,8 @@ def recall_records(
         raise ValueError("query must be a non-empty string")
     if not 1 <= limit <= 100:
         raise ValueError("limit must be between 1 and 100")
+    if literal_only and (calendar_overview or len(query) < 3 or "\x00" in query):
+        raise ValueError("literal search requires one indexable phrase")
     normalized_as_of = _normalize_timestamp(as_of, "as_of") if as_of else None
     normalized_created_at_start = (
         _normalize_timestamp(created_at_start, "created_at_start")
@@ -4115,6 +4118,10 @@ def recall_records(
             )
         scope_where = vis_where
         scope_params: List[Any] = list(vis_params)
+        if literal_only:
+            # Trigram MATCH can fold case. Verify the exact spelling before LIMIT.
+            scope_where += "\nAND instr(r.content, ?) > 0"
+            scope_params.append(query)
         # UTC text has optional fractional seconds. ".123Z" sorts before "Z"
         # within the same second, so compare against a fixed-width boundary.
         def boundary(value):
@@ -4760,7 +4767,10 @@ def recall_records(
         rows: List[sqlite3.Row] = []
         recall_mode = "sqlite_fts5_trigram"
         prioritize_literal_anchors = _literal_anchors_need_priority(query_plan)
-        if calendar_overview:
+        if literal_only:
+            recall_mode = "sqlite_fts5_quoted_wording"
+            rows = fetch_fts(_quote_fts(query))
+        elif calendar_overview:
             recall_mode = "sqlite_calendar_scope_overview"
             rows = fetch_calendar_overview()
         elif prioritize_literal_anchors:
@@ -4778,7 +4788,7 @@ def recall_records(
                 score_priority_as_group=query_plan.intent_score_priority_as_group,
                 priority_weight_override=query_plan.intent_priority_weight,
             )
-        allow_generic_fallback = not calendar_overview and not (
+        allow_generic_fallback = not literal_only and not calendar_overview and not (
             prioritize_literal_anchors and not rows
         )
 
@@ -4883,6 +4893,7 @@ def recall_records(
         )
         if (
             rows
+            and not literal_only
             and _wants_original_evidence(query_plan.normalized_query)
             and not suppress_original_trace_for_latest_composite
         ):
@@ -4904,7 +4915,7 @@ def recall_records(
 
         event_annotations_by_rowid: Dict[int, Dict[str, Any]] = {}
         event_recall: Optional[Dict[str, Any]] = None
-        if query_plan.shared_event_intent:
+        if query_plan.shared_event_intent and not literal_only:
             if not (
                 query_plan.shared_event_fts_terms
                 or query_plan.shared_event_like_terms

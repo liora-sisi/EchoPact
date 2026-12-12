@@ -7,7 +7,7 @@ import hashlib
 import re
 
 from backend.memory import reviewed_topics as topics
-from backend.memory.event_timeline import resolve_query_calendar_scope
+from backend.memory.event_timeline import calendar_quote, resolve_query_calendar_scope
 from backend.memory.quote_window import starts_correction
 from backend.memory.records_v1 import _connect_readonly
 
@@ -119,7 +119,7 @@ def _exchange(hits, rows):
 
 def notice(gateway, text, common, *, semantic=None):
     """Find one checked source passage. The caller must also handle cross-event changes."""
-    if (_STOP.search(text) or starts_correction(text)
+    if (_STOP.search(text) or starts_correction(text) or calendar_quote(text)
             or resolve_query_calendar_scope(text, None, None)["status"] != "not_requested"):
         return None
     index = topics.load_index(gateway.reviewed_topic_index, gateway.agent_id, strict_corrections=True)

@@ -12,7 +12,7 @@ import json
 from datetime import datetime
 from typing import Any, Mapping
 
-from backend.memory.event_timeline import day_overview, explicit_event_clock
+from backend.memory.event_timeline import calendar_quote, day_overview, explicit_event_clock
 from backend.memory.quote_window import query_cues, quote_start, starts_correction
 from backend.memory.records_v1 import _content_phase
 from backend.memory.source_provenance import source_channel_for_kind
@@ -106,14 +106,19 @@ def has_locator(record: Mapping) -> bool:
                and metadata[k] == record[k] for k in LOCATOR_FIELDS)
 
 
-def _preview(item, content, cues, width):
-    start = quote_start(content, cues, width)
+def _preview(item, content, cues, width, phrase=None):
+    hit = content.find(phrase) if phrase else -1
+    if hit >= 0:
+        margin = max(0, width - len(phrase)) // 2
+        start = max(0, min(hit - margin, len(content) - width))
+    else:
+        start = quote_start(content, cues, width)
     preview = content[start:start + width]
     item.update(content_preview=preview, preview_start=start,
                 preview_end=start + len(preview), content_truncated=len(preview) < len(content))
 
 
-def _brief_memory(record: Mapping, cues) -> dict | None:
+def _brief_memory(record: Mapping, cues, phrase=None) -> dict | None:
     record_id = record.get("record_id")
     # An unusable ID must not become a plausible-looking, unexpandable preview.
     if not isinstance(record_id, str) or not 1 <= len(record_id) <= MAX_RECORD_ID_CHARS:
@@ -132,7 +137,7 @@ def _brief_memory(record: Mapping, cues) -> dict | None:
         "content_chars": len(content),
         "content_sha256": content_hash(content),
     })
-    _preview(result, content, cues, BRIEF_PREVIEW_CHARS)
+    _preview(result, content, cues, BRIEF_PREVIEW_CHARS, phrase)
     for field in ("claims", "conversation_context", "event_evidence", "supporting_phase_records"):
         count = len(record.get(field) or [])
         if count:
@@ -149,7 +154,7 @@ SECTION_FIELDS = {
     "temporal_scope": (
         "status", "used_for_record_filtering", "filter_start_at", "filter_end_at_exclusive",
         "resolved_on", "resolved_start_on", "resolved_end_on", "precision",
-        "reference_at", "reference_source", "display_timezone", "month_inferred",
+        "reference_at", "reference_source", "display_timezone", "month_inferred", "quoted_wording",
     ),
     "temporal_coverage": (
         "coverage_gap", "status", "requested_date", "latest_imported_record_at", "date_source",
@@ -253,6 +258,10 @@ def brief_result(raw: Mapping[str, Any]) -> dict:
             packet[name] = _fields(value, fields, budget=900)
 
     temporal = raw.get("temporal_scope") or {}
+    quoted = calendar_quote(raw.get("query")) if temporal.get("quoted_wording") else None
+    phrase = quoted.phrase if quoted else None
+    if not records and not quoted and temporal.get("used_for_record_filtering"):
+        packet["time_word_hint"] = "已按日期查找。仅当想查含时间词的原句时，可改用「找原话：“完整片段”」。"
     retellings = temporal.get("outside_scope_retellings") or []
     if retellings:
         packet["temporal_scope"]["outside_scope_retellings_omitted"] = len(retellings)
@@ -282,7 +291,7 @@ def brief_result(raw: Mapping[str, Any]) -> dict:
     cues = query_cues(raw.get("query"))
     originals = []
     for record in records[:10]:
-        item = _brief_memory(record, cues)
+        item = _brief_memory(record, cues, phrase)
         if item is not None:
             packet["memories"].append(item)
             originals.append(record["content"])
@@ -293,7 +302,7 @@ def brief_result(raw: Mapping[str, Any]) -> dict:
         if _fits_brief(packet):
             break
         for item, original in zip(packet["memories"], originals):
-            _preview(item, original, cues, preview_limit)
+            _preview(item, original, cues, preview_limit, phrase)
     while not _fits_brief(packet) and packet["memories"]:
         packet["memories"].pop()
         packet["omitted"]["memory_count"] += 1

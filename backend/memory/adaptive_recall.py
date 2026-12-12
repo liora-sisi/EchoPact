@@ -26,6 +26,8 @@ from .event_collection import (
 )
 from .event_timeline import (
     build_event_timeline,
+    calendar_frame,
+    calendar_quote,
     day_overview,
     query_uses_relative_time,
     resolve_query_calendar_scope,
@@ -964,7 +966,7 @@ def _apply_temporal_coverage_guard(
 ) -> Dict[str, Any]:
     """Fail closed when a dated event is newer than the imported archive."""
 
-    requested_date = _explicit_query_date(query)
+    requested_date = _explicit_query_date(calendar_frame(query))
     scope = response.get("temporal_scope") or {}
     if "month_inferred" in scope:
         requested_date = scope["resolved_on"]
@@ -1346,6 +1348,8 @@ def _merge_results(
         reference_source=reference_source,
         record_filtering_applied=record_filtering_applied,
     )
+    if first.get("recall_mode") == "sqlite_fts5_quoted_wording":
+        return first  # Questions inside the quotation are not collection requests.
     event_collection = build_event_collection(query, merged)
     if event_collection is not None:
         first["event_collection"] = event_collection
@@ -1461,7 +1465,8 @@ def adaptive_recall(
         and scope_start
         and scope_end
     )
-    calendar_overview = scope_applied and _calendar_overview_requested(
+    quotation = calendar_quote(query)
+    calendar_overview = not quotation and scope_applied and _calendar_overview_requested(
         query, query_clock
     )
 
@@ -1473,20 +1478,8 @@ def adaptive_recall(
     ) -> Dict[str, Any]:
         created_at_start = scope_start if scope_applied and apply_scope else None
         created_at_end = scope_end if scope_applied and apply_scope else None
-        if include_projection:
-            return recall_with_projection(
-                pass_query,
-                agent_id=agent_id,
-                limit=internal_limit,
-                as_of=as_of,
-                created_at_start=created_at_start,
-                created_at_end_exclusive=created_at_end,
-                calendar_overview=use_calendar_overview,
-                db_path=db_path,
-                read_only=read_only,
-                debug=debug,
-            )
-        return recall_records(
+        recall = recall_with_projection if include_projection else recall_records
+        return recall(
             pass_query,
             agent_id=agent_id,
             limit=internal_limit,
@@ -1494,10 +1487,26 @@ def adaptive_recall(
             created_at_start=created_at_start,
             created_at_end_exclusive=created_at_end,
             calendar_overview=use_calendar_overview,
+            literal_only=quotation is not None,
             db_path=db_path,
             read_only=read_only,
             debug=debug,
         )
+
+    if quotation:
+        # A time word inside a requested quotation is content. Once it is
+        # excluded from the date scope, never broaden the phrase or its scope.
+        exact = run(quotation.phrase)
+        result = _merge_results(
+            query, limit, [("quoted_wording", exact)],
+            reference_instant=as_of, reference_source=reference_time_source,
+            record_filtering_applied=scope_applied,
+        )
+        result["temporal_scope"] = {
+            **query_clock, "quoted_wording": True, "outside_scope_retellings": [],
+            "primary_evidence_policy": "exact phrase, filtered by dates outside the quotation only",
+        }
+        return _apply_temporal_coverage_guard(query, result)
 
     first = run(query, use_calendar_overview=calendar_overview)
     normalized_query = _normalize(query)

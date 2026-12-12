@@ -12,7 +12,7 @@ from datetime import datetime
 import re
 
 from .earlier_words import MAX_QUOTES, earlier_matches, in_range, quote
-from .event_timeline import classify_mention_types, resolve_query_calendar_scope
+from .event_timeline import calendar_quote, classify_mention_types, resolve_query_calendar_scope
 from .projection import _canonical_hash, _sha256_text
 from .quote_window import query_cues
 from .records_v1 import _connect_readonly, _content_phase
@@ -250,6 +250,8 @@ class RecentRoom(EvidenceRoom):
                 trace.update(action="clarify", reason="这句省略了对象，前面还没有明确的话题。")
                 return result
             text = previous
+        if calendar_quote(text):
+            return result  # Only a literal reader may ignore dates inside a quotation.
         clock = resolve_query_calendar_scope(text, as_of, "conversation", used_for_record_filtering=True)
         if not needs_history and clock["status"] == "not_requested":
             return result

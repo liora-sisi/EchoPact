@@ -57,7 +57,7 @@ def test_no_forced_lookup_for_ambiguous_or_off_limits_turns(pair, monkeypatch):
         m.setattr(topic_notice, "_connect_readonly", lambda *a: pytest.fail("unexpected archive read"))
         for n, text in enumerate(("老公，亲亲你。", "我下班了。", "相册", "晚安啦。",
                                   "不用查展厅的两本相册。", "我不想再提展厅的两本相册了。",
-                                  "昨天展厅的两本相册", "我说错了，展厅的两本相册",
+                                  "昨天展厅的两本相册", "找原话：“昨天展厅的两本相册”", "我说错了，展厅的两本相册",
                                   "展厅的两本相册和雨伞挂在门口", "展厅的两本相册" * 64,
                                   "上一间房展厅的两本相册", "第一次展厅的两本相册")):
             assert listen(chat, text, n) is None

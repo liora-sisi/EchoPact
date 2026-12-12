@@ -467,6 +467,16 @@ never become primary in-range evidence. Timestamp membership is still not proof
 of the event's occurrence date.
 See `docs/EVENT_TIMELINE.md` for the clock and linkage contract.
 
+To look up a past sentence that itself mentions a date, use
+`找原话：“昨晚我们去了书店”`. For a known message date, put it outside the
+quotation, e.g. `10月27号发的那句“昨天我们去了书店”`. The reader checks the
+exact continuous text (3–120 characters, including punctuation), with the
+usual visibility and outer date filters applied before limiting. In this
+mode `temporal_scope.quoted_wording` is true. No paraphrase, topic or vector
+substitutes are added. A matching line can still link to a visible correction.
+An ordinary dated search that misses keeps its date, even when a brief
+`time_word_hint` suggests checking whether the caller meant to quote a line.
+
 Pronoun-only prompts such as `那个事` fail closed with
 `query_clarification.status=required`; the caller should ask for one literal
 topic, name, date, object, or phrase instead of guessing from unrelated archive

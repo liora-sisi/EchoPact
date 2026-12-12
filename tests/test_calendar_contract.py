@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 
 from backend.mcp.readonly_server import ReadonlyGateway
 from backend.memory.adaptive_recall import adaptive_recall
-from backend.memory.event_timeline import resolve_query_calendar_scope
+from backend.memory.event_timeline import query_uses_relative_time, resolve_query_calendar_scope
 from backend.memory.identity import register_agent
 from backend.memory.recall_debug import render_recall_debug, run_recall_debug
 from backend.memory.records_v1 import import_record_package
@@ -132,3 +132,99 @@ def test_coverage_cutoff_uses_chengdu_day_not_utc_day():
     result = _apply_temporal_coverage_guard("2026年11月7日我们做了什么？", response)
     assert result["memories"]
     assert result["temporal_coverage"]["coverage_gap"] is False
+
+
+@pytest.mark.parametrize("query", [
+    "帮我找以前那句「今天我们一起修好了窗边的台灯」",
+    "你说的“今天我们一起修好了窗边的台灯”是哪天的呀？",
+    "『今天我们一起修好了窗边的台灯』这句话是在哪个房间提到的？",
+    '翻一下原话："今天我们一起修好了窗边的台灯"',
+    "我想找原话：今天我们一起修好了窗边的台灯",
+])
+def test_time_words_in_explicit_wording_request_are_text(calendar_db, fixed_clock, query):
+    gw = ReadonlyGateway(str(calendar_db), OWNER)
+    assert not query_uses_relative_time(query)
+    full = gw.recall(dict(query=query))
+    assert full["event_timeline"]["query_clock"]["status"] == "not_requested"
+    assert full["adaptive_recall"]["query_passes_used"] == 1
+    brief = gw.recall(dict(query=query, detail="brief", include_projection=False))
+    for result in (brief, full):
+        assert result["record_time_filter"]["applied"] is False
+        assert result["temporal_scope"]["quoted_wording"]
+        assert result["temporal_scope"]["status"] == "not_requested"
+        assert [m["record_id"] for m in result["memories"]] == ["day-2026-10-26"]
+        assert "day_overview" not in result
+
+
+def test_exact_phrase_only_with_outer_day_across_readers(calendar_db, fixed_clock):
+    query = "10月27号发的那句“昨天，我们在做什么？”是谁写的？"
+    gateway = ReadonlyGateway(str(calendar_db), OWNER)
+    brief = gateway.recall(dict(query=query, detail="brief"))
+    debug = run_recall_debug(query, db_path=str(calendar_db), agent_id=OWNER)
+    client = TestClient(create_readonly_app(ReadonlyApiConfig(str(calendar_db), OWNER)))
+    http = client.post("/recall-debug", json={"query": query})
+    assert http.status_code == 200
+    for packet in (brief, debug, http.json()):
+        assert packet["temporal_scope"]["resolved_on"] == "2026-10-27"
+        assert packet["record_time_filter"]["applied"]
+        assert [m["record_id"] for m in packet["memories"]] == ["day-2026-10-27"]
+        assert "day_overview" not in packet
+    assert debug["event_timeline"]["query_clock"]["resolved_on"] == "2026-10-27"
+    for other in ("10月26号", "昨天", "上周三", "2026年12月15号"):
+        p = gateway.recall(dict(query=query.replace("10月27号", other), detail="brief"))
+        assert not p["memories"] and p["record_time_filter"]["applied"]
+        assert not set(p).intersection({"reviewed_topic", "phrase_hints", "time_word_hint"})
+
+
+@pytest.mark.parametrize("query", [
+    "昨天我们吃月饼了吗？", "昨天那句“今天我们一起修好了窗边的台灯",
+    "昨天说的「今天我们一起修好了窗边的台灯”",
+    "10月27号和10月26号说的那句“昨天，我们在做什么？”",
+    "2026年2月30号说的那句“今天我们一起修好了窗边的台灯”",
+])
+def test_missing_or_conflicting_date_does_not_trigger_wider_search(calendar_db, fixed_clock, query):
+    p = ReadonlyGateway(str(calendar_db), OWNER).recall(dict(query=query, detail="brief"))
+    assert not p["memories"]
+    assert p["temporal_scope"]["status"] != "not_requested"
+    if query == "昨天我们吃月饼了吗？":
+        assert p["temporal_scope"]["resolved_on"] == "2026-11-09"
+        assert "找原话" in p["time_word_hint"]
+
+
+@pytest.mark.parametrize("phrase", [
+    "今天我们整理了橱柜", "昨天,我们在做什么？", "今天我们整理了%架", "2038年1月1日台灯",
+])
+def test_quoted_dates_do_not_activate_coverage_or_topic_expansion(calendar_db, phrase):
+    gw = ReadonlyGateway(str(calendar_db), OWNER)
+    result = gw.recall(dict(query=f"找原话：“{phrase}”", detail="brief"))
+    assert not result["memories"]
+    assert "temporal_coverage" not in result
+    assert "phrase_hints" not in result
+    assert result["temporal_scope"]["quoted_wording"]
+
+
+def test_quoted_search_keeps_exact_offsets_access_and_corrections(tmp_path):
+    from backend.memory.identity import set_owner
+    from scripts.pickup_handoff_demo import archive, utterance
+
+    db = str(tmp_path / "words.sqlite3")
+    register_agent(OWNER, "Reader", actor="test", db_path=db)
+    register_agent("peer", "Peer", actor="test", db_path=db)
+    phrase = "昨晚，我们在玻璃桥上等到了日出"
+    earlier = "昨晚，我们在玻璃桥上等到了日落。" + "桥边风很大。" * 32
+    rows = [
+        utterance("a", 0, earlier + phrase + "。", "2026-11-03T23:55:00+08:00", role="assistant"),
+        utterance("a", 1, "不是日出，是日落。", "2026-11-04T00:05:00+08:00"),
+    ]
+    archive(tmp_path, db, rows, owner=OWNER)
+    gateway = ReadonlyGateway(db, OWNER)
+    query = f"找原话：“{phrase}”"
+    hit, = gateway.recall(dict(query=query, detail="brief"))["memories"]
+    assert phrase in hit["content_preview"]
+    assert hit["preview_start"] <= len(earlier) < hit["preview_end"]
+    correction, = hit["possible_corrections"]
+    assert gateway.expand(correction)["content"] == rows[1]["content"]
+    dated, = gateway.recall(dict(query="11月3号" + query, as_of=REFERENCE, detail="brief"))["memories"]
+    assert "possible_corrections" not in dated
+    set_owner(rows[0]["record_id"], "peer", actor="test", db_path=db)
+    assert not gateway.recall(dict(query=query, detail="brief"))["memories"]

@@ -16,7 +16,7 @@ import re
 import unicodedata
 from calendar import monthrange
 from datetime import date, datetime, timedelta, timezone
-from typing import Any, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Dict, List, Mapping, NamedTuple, Optional, Sequence
 
 
 EVENT_TIMELINE_SCHEMA_VERSION = "echo-pact-event-timeline-v1"
@@ -216,7 +216,7 @@ def short_day_question(compact: str):
 def query_uses_relative_time(query: Any) -> bool:
     """Return whether query scope needs a current Chengdu calendar anchor."""
 
-    compact = re.sub(r"\s+", "", _normalize_text(query))
+    compact = re.sub(r"\s+", "", _normalize_text(calendar_frame(query)))
     if any(marker in compact for marker in _RELATIVE_QUERY_MARKERS):
         return True
     if any(marker in compact for marker in _NAMED_CALENDAR_MARKERS):
@@ -350,6 +350,55 @@ def _calendar_expressions(compact: str) -> List[str]:
     return expressions
 
 
+class CalendarQuote(NamedTuple):
+    phrase: str
+    frame: str
+
+
+_QUOTES = {"“": "”", "「": "」", "『": "』", '"': '"'}
+_QUOTE_MARKS = re.compile(r'[“”「」『』"]')
+
+
+def calendar_quote(query: Any) -> Optional[CalendarQuote]:
+    """Separate the requested words from the date of the message containing them.
+
+    Require one complete quotation with a wording cue, or an explicit literal
+    command. Never reinterpret an ordinary date question just because it missed.
+    """
+    if not isinstance(query, str) or not any(c in query for c in '“「『"：:'):
+        return None
+    marks = list(_QUOTE_MARKS.finditer(query))
+    if len(marks) == 2 and _QUOTES.get(marks[0][0]) == marks[1][0]:
+        left, right = marks
+        before, after = query[:left.start()], query[right.end():]
+        if not (re.search(r"(?:原话|原句|[那这]一?句|(?:说|写)过?的)[，,：:\s]*$", before)
+                or re.match(r"[，,\s]*(?:[那这]一?句|原话|原句)", after)):
+            return None
+        phrase = query[left.end():right.start()].strip()
+        # Keep a separator so numbers on either side cannot form a new date.
+        frame = before + "，" + after
+    elif not marks:
+        command = re.fullmatch(
+            r"\s*(?:帮我|我想)?(?:查|搜|翻|找)?(?:一下)?(?:原话|原句)\s*[:：]\s*([^\r\n]+)", query
+        )
+        if not command:
+            return None
+        phrase, frame = command[1].strip(), ""
+    else:
+        return None
+    if not 3 <= len(phrase) <= 120 or "\x00" in phrase:
+        return None
+    compact = re.sub(r"\s+", "", _normalize_text(phrase))
+    if not _calendar_expressions(compact) and not short_day_question(compact):
+        return None
+    return CalendarQuote(phrase, frame)
+
+
+def calendar_frame(query: Any) -> Any:
+    quote = calendar_quote(query)
+    return quote.frame if quote else query
+
+
 def _named_calendar_expression(compact: str) -> Optional[str]:
     return next(
         (marker for marker in _NAMED_CALENDAR_MARKERS if marker in compact),
@@ -383,7 +432,7 @@ def resolve_query_calendar_scope(
     recalled evidence actually belongs to the resolved date.
     """
 
-    compact = re.sub(r"\s+", "", _normalize_text(query))
+    compact = re.sub(r"\s+", "", _normalize_text(calendar_frame(query)))
     markers = [marker for marker in _RELATIVE_QUERY_MARKERS if marker in compact]
     parsed = _parse_aware_instant(reference_instant)
     local_reference = (
