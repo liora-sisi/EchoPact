@@ -166,6 +166,18 @@ not run a second vector search or promote a failed identity check. These
 positions stay out of the reviewer and the host delivery channel.
 Unopened positions never authorize a send or establish conversational focus.
 
+With the local STDIO reader, repeat the same brief request with
+`include_related=true` for a second look. On a constrained look-back question
+with no supplemental positions, this permits checking groups four through ten
+from the same search. A literal run of at least four Chinese characters in
+the retrospective part must narrow the visible archive to at most ten records
+and still meet the square-root limit. The reader can add up to two
+`via=rare_phrase` positions. If more qualify, it leaves the question open.
+These positions have no preview. They cannot displace a first-page result,
+a linked correction or the existing speaker trace. An ordinary brief keeps
+the original search depth. An explicit request still respects constraints on
+dates, sources, rooms, speech attribution and access.
+
 A constrained question with a clear retrospective sentence can also get a
 `literal_detail` position. The reader checks a distinctive phrase and a
 separate detail in a visible original and in the other speaker's words in
@@ -180,6 +192,21 @@ subject when the existing evidence is insufficient for a quote. No extra
 model call is involved. This rehearsal does not enable unsolicited messages
 or expand a host's permissions.
 
+If a scoped question still has no reading position, the **local dialogue
+rehearsal** can return one or two `via=shared_details` pointers. It compares
+two separate details in the same sentence with those in one original
+passage, in order. Each detail must include a character uncommon in the
+reader's visible messages. It uses up to ten groups from the same scan,
+or the original three when comparing an alternate clause. It never replaces
+an existing result. The pointers have no preview. This fallback stays out
+of manual MCP searches, model review and host delivery.
+
+On both `shared_details` and `rare_phrase`, check `wording_cue` for a possible
+question, condition, retelling or negation and `context_incomplete` for a
+partial passage. These are warning signs only. A speaker might be quoting
+someone else, and the absence of a warning does not establish who acted.
+Open the original and any `possible_correction` before drawing conclusions.
+
 When a supplemental vector hit covers a previously reviewed change, the
 reader can return two consecutive cards with `via=before_change` and
 `via=later_statement`. Both count towards the three-card limit. Each
@@ -192,6 +219,15 @@ Individual vector reading cards can carry a `possible_correction` pointer.
 Expand it and verify the speaker before relying on the preview. The local
 manual reader withholds disputed supplemental excerpts from reviewers that
 can only receive the excerpt by itself.
+
+In local dialogue, a correction can apply to either speaker's statement,
+even after an acknowledgement or a reply split across several messages.
+Read all `via=check_reply` positions in order, including any intervening
+assent. A previous wording match with `response_unverified=true` locates
+only the original. It has no preview and does not confirm what happened
+next. The check covers the rest of the exchange and up to two immediately
+following user messages. A gap, conflicting branches or a longer run can
+prevent verification. Check later history separately for the current state.
 
 For explicit questions about mixing up two unnamed days, the optional local
 reader also checks the visible text index for a short message from the user
