@@ -130,6 +130,14 @@ def _observe(host, result, earlier, cutoff, counts):
     counts["reading_positions"] += len(links)
     # Only fixed counters may leave the rehearsal, never arbitrary audit fields.
     hold = result["audit"].get("reason_for_hold")
+    # Together with quotes and reading-only turns, the next two counts
+    # partition all utterances. Silence is not a label for a true negative.
+    quiet = result.get("reason") == "quiet" and not hold
+    counts["quiet_without_evidence"] += int(not quotes and not links and quiet)
+    counts["held_without_evidence"] += int(not quotes and not links and not quiet)
+    counts["scoped_questions"] += int(hold == "scoped_question")
+    counts["scoped_with_reading"] += int(hold == "scoped_question" and bool(links))
+    counts["literal_detail_positions"] += sum(item.get("via") == "literal_detail" for item in links)
     counts["already_delivered"] += int(hold == "already_delivered")
     counts["no_vector_lane"] += int(hold == "no_vector_lane")
     counts["unavailable"] += int(hold in ("unavailable", "stale_shelf"))
@@ -155,6 +163,8 @@ def replay(earlier, later, factory=EverydayRecall, *, offset=0, maximum=None):
     counts = dict(offset=offset, eligible=0, excluded_repeats=0, messages=0, segments=0,
                   messages_with_quotes=0, checked_quotes=0, messages_with_reading_only=0,
                   reading_positions=0, checked_corrections=0, already_delivered=0,
+                  quiet_without_evidence=0, held_without_evidence=0, scoped_questions=0,
+                  scoped_with_reading=0, literal_detail_positions=0,
                   no_vector_lane=0, unavailable=0)
     with closing(_connect_readonly(str(old_path))) as old, closing(_connect_readonly(str(new_path))) as new:
         old.execute("BEGIN")

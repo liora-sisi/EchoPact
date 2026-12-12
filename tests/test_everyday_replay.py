@@ -60,8 +60,24 @@ def test_real_rehearsal_checks_quotes_cooldown_and_reading_without_delivery(stac
     assert counts["messages_with_quotes"] == counts["checked_quotes"] == 2
     assert counts["messages_with_reading_only"] == counts["reading_positions"] == 1
     assert counts["already_delivered"] == counts["segments"] == 1
+    assert counts["quiet_without_evidence"] == counts["held_without_evidence"] == 1
     assert all(type(v) in (int, bool) for v in counts.values())
     assert before == [sha256(Path(g.db_path).read_bytes()).digest() for g in (earlier, later)]
+
+
+def test_scoped_passages_count_as_reading_or_held_but_never_as_a_receipt(stack, later, monkeypatch):
+    load(later, row(0, TEXT), row(1, "不同的话题。"))
+    link = dict(source=trial.OFFICIAL, role="user", expand=stack.search.points[0], via="literal_detail")
+    results = iter([dict(reason="open_originals", quotes=[], reading_candidates=positions,
+                         audit={"reason_for_hold": "scoped_question", "note": TEXT})
+                    for positions in ([link], [])])
+    monkeypatch.setattr(EverydayRecall, "turn", lambda *a, **k: next(results))
+    counts = trial.replay(stack.gateway, later)
+    assert counts["scoped_questions"] == counts["messages"] == 2
+    assert counts["scoped_with_reading"] == counts["messages_with_reading_only"] == 1
+    assert counts["literal_detail_positions"] == counts["held_without_evidence"] == 1
+    assert counts["messages_with_quotes"] == counts["quiet_without_evidence"] == 0
+    assert TEXT not in str(counts)
 
 
 def test_shared_prefix_is_visited_once_and_never_transfers_between_forks_or_rooms(pair, later):
