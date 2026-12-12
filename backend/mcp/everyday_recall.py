@@ -4,6 +4,8 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from copy import deepcopy
+from math import isqrt
+import os
 import re
 import sqlite3
 
@@ -11,13 +13,13 @@ from backend.memory import evidence_selector, linked_reply, reviewed_topics as t
 from backend.memory.summary_redaction import check_visible
 from backend.memory.summary_window_trial import SECRET_MARKER
 from backend.memory.passage_caretaker import question_guard
-from backend.memory.quote_window import starts_correction
-from backend.memory.identity import visible_record_rowids_query
+from backend.memory.quote_window import query_cues, starts_correction
+from backend.memory.identity import all_visible_rowids, visible_record_rowids_query
 from backend.memory.records_v1 import _connect_readonly, _focused_query_segments
 from backend.memory.query_caretaker import validate_question
 from backend.memory.recent_handoff import NO_LOOKUP, FORGOT
 from backend.memory.dialogue_reference import is_aside, reference
-from backend.memory.semantic_passages import PassageSearch
+from backend.memory.semantic_passages import LOCAL_VECTOR_MIB, PassageSearch, can_locate, comparison_terms
 from . import brief_dialogue as dialogue, semantic_notice, topic_notice
 from .story_trail import add_story_trail, adjacent_correction, story_topic
 from .delivery import DeliveryScope
@@ -35,6 +37,14 @@ _REVISIT = re.compile(
     r"(?:那[家本个把条件张座只])?(?P<topic>[\u3400-\u9fff]{3,12}?)(?:了)?[，,。！!、～~]+(?P<rest>.+)"
 )
 _NON_EVENT = re.compile(r"如果|假如|要是|比如|打算|计划|准备|可能|希望|想要|应该|还没|[没不吗呢谁哪？?]|说错|记错|纠正|改成")
+
+
+def _cache_mib(default):
+    """Only the trusted launch configuration can change the local RAM budget."""
+    value = os.environ.get("ECHO_PACT_MCP_VECTOR_CACHE_MIB")
+    if value is None:
+        return default
+    return min(int(value), LOCAL_VECTOR_MIB) if re.fullmatch(r"[0-9]{1,3}", value) else 0
 
 
 def _result(reason, quotes=(), **audit):
@@ -55,9 +65,12 @@ def _independent_literals(terms, passage):
 
 
 def _covers_clauses(text, quotes):
-    """A reviewed title may match one object shared by otherwise different events."""
+    """A shared object can hide a different event. Check each substantive clause."""
     clauses = []
     for clause in re.split(r"[，,。！？!?；;]", text):
+        if is_aside(clause):
+            continue
+        clause = FORGOT.sub(" ", clause)
         fragments = set()
         for term in _focused_query_segments(clause):
             if term in clause:
@@ -148,6 +161,119 @@ def _listed_ids(packet):
     seen.update(p["record_id"] for m in packet["memories"] for p in m.get("possible_corrections", ()))
     seen.update(p["expand"]["record_id"] for p in packet.get("reviewed_topic", {}).get("originals", ()))
     return seen
+
+
+def _link(point, source, via, rank=1):
+    """A private reading position, never an offer or a dialogue anchor."""
+    return dict(status="unverified_lead", via=via, group_rank=rank, role=point["role"],
+                source=source, expand=dict(point["expand"]))
+
+
+def _locatable(text, reasons):
+    compact = re.sub(r"\s+", "", text)
+    return (can_locate(compact, reasons) and not topics.SCOPED_QUERY.search(compact)
+            and not NO_LOOKUP.search(compact) and not topic_notice._STOP.search(compact)
+            and not starts_correction(compact))
+
+
+def _mentions_title(index, signals):
+    return index and any(topic_notice._distinct(signals & topics._cues(e["topic"]))
+                         for w in index["windows"] for e in w["events"])
+
+
+def _specific_matches(gateway, matches):
+    """Rank the shared wording by how much it narrows this reader's archive."""
+    if not matches:
+        return
+    with closing(_connect_readonly(gateway.db_path)) as conn:
+        conn.execute("BEGIN")
+        visible = all_visible_rowids(conn, gateway.agent_id)
+        # A weak lead should supply at least half the information needed to
+        # locate one record (log N - log df >= log N / 2). Test shared phrases
+        # together. Two common descriptions can identify a distinctive event.
+        limit = isqrt(len(visible))
+        frequency = {}
+        for shared, _ in matches:
+            if shared in frequency:
+                continue
+            expression = " AND ".join('"' + s.replace('"', '""') + '"' for s in sorted(shared))
+            rows = conn.execute("SELECT rowid FROM records_v1_fts WHERE records_v1_fts MATCH ?",
+                                (expression,))
+            count = 0
+            for row in rows:
+                if row[0] in visible:
+                    count += 1
+                    if count > limit:
+                        break
+            frequency[shared] = count
+    for shared, quote in sorted(matches, key=lambda m: frequency[m[0]]):
+        if 0 < frequency[shared] <= limit:
+            yield quote, "wording_match"
+
+
+def _reading_matches(gateway, text, get_search, index, seen):
+    """A reviewed mention limits the search to its own references, even when held."""
+    raw = topics._cues(text) - _FILLER
+    signals = query_cues(text) & raw
+    if not topic_notice._distinct(signals):
+        return
+    if _mentions_title(index, raw):
+        match = topics._find_topic(index, text)
+        if not match:
+            return
+        window, event, _ = match
+        target = window["events"].index(event)
+        # Never split a linked change to make a new lead. The manual brief has
+        # its own pair-aware reader, including when just one side was mentioned.
+        if ("change" in event or "followup" in event or
+                any(e.get("change", {}).get("target") == target for e in window["events"])):
+            return
+        with closing(_connect_readonly(gateway.db_path)) as conn:
+            conn.execute("BEGIN")
+            hint = topics._source_pointers(conn, gateway.agent_id, match)
+        for point in (hint or {}).get("originals", ()):
+            if point["expand"]["record_id"] in seen:
+                continue
+            quote = _read(gateway, point["expand"], point["role"])
+            if topic_notice._distinct(signals & topics._cues(quote["text"])):
+                yield quote, "reviewed_reference"
+        return
+    # Outside the catalog, compare the unchanged utterance. Require independent
+    # adjacent cues from the original wording, not just a similar embedding.
+    phrases = {text[i:i + 4] for i in range(len(text) - 3)
+               if topic_notice._distinct(topics._cues(text[i:i + 4]) & signals)}
+    if not phrases or not comparison_terms(text):
+        return
+    search = get_search()
+    if search is None:
+        return
+    matches = []
+    for group in search.compare_many(text, (), 3)["original"]:
+        choices = (_read(gateway, p) for p in group["pointers"] if p["record_id"] not in seen)
+        best = max(((frozenset(s for s in phrases if s in q["text"]), q) for q in choices),
+                   default=None, key=lambda item: len(item[0]))
+        if best and best[0]:
+            matches.append(best)
+    yield from _specific_matches(gateway, matches)
+
+
+def _reading_positions(gateway, text, get_search, index, packet):
+    seen = _listed_ids(packet) if "memories" in packet else set()
+    cards = []
+    for rank, (quote, via) in enumerate(_reading_matches(gateway, text, get_search, index, seen), 1):
+        parts = _reading_group(gateway, quote["expand"], quote, rank, via, index)
+        if not parts or len(cards) + len(parts) > MAX_QUOTES or any(
+                c["expand"]["record_id"] in seen for c in parts):
+            continue
+        for part in parts:
+            link = _link(part, part["source"], part["via"], part["group_rank"])
+            if "possible_correction" in part:
+                link["possible_correction"] = part["possible_correction"]
+            cards.append(link)
+            seen.add(link["expand"]["record_id"])
+        if len(cards) >= 2:
+            break
+    return cards if cards and _fits_brief({**packet, "reading_candidates": cards}) else []
 
 
 _MIXED_DAYS = re.compile(
@@ -241,16 +367,27 @@ class ManualReadingIndex:
         self.model_directory = model_directory
         self.search = None
 
+    def _search(self):
+        if self.search is None:
+            from backend.memory.semantic_shadow import LocalEncoder
+            self.search = PassageSearch(self.gateway.db_path, self.gateway.agent_id,
+                                        self.index_path, LocalEncoder(self.model_directory),
+                                        cache_mib=_cache_mib(0))
+        return self.search
+
     def supplement(self, packet, arguments):
         text = arguments["query"]
         try:
+            compact = re.sub(r"\s+", "", text)
             if (arguments.get("as_of") is not None or arguments.get("include_projection") is False
                     or packet.get("temporal_scope", {}).get("quoted_wording")
                     or packet.get("query_clarification") or packet.get("event_collection")
-                    or packet.get("named_collection") or NO_LOOKUP.search(text) or topic_notice._STOP.search(text)):
+                    or packet.get("named_collection") or NO_LOOKUP.search(compact) or topic_notice._STOP.search(compact)):
                 return
             activities = _day_activities(text, packet)
-            if not activities and question_guard(text, None)["decision"] != "eligible":
+            guard = question_guard(text, None)
+            held = guard["decision"] != "eligible"
+            if not activities and held and not _locatable(text, guard["reasons"]):
                 return
             path = self.gateway.reviewed_topic_index
             index = topics.load_index(path, self.gateway.agent_id, strict_corrections=True) if path else None
@@ -261,11 +398,14 @@ class ManualReadingIndex:
                 if cards:
                     packet["reading_candidates"] = cards
                 return
-            if self.search is None:
-                from backend.memory.semantic_shadow import LocalEncoder
-                self.search = PassageSearch(self.gateway.db_path, self.gateway.agent_id,
-                                            self.index_path, LocalEncoder(self.model_directory))
-            groups = self.search.compare_many(text, (), 5)["original"]
+            if held:
+                cards = _reading_positions(self.gateway, text, self._search, index, packet)
+                if cards:
+                    packet["reading_candidates"] = cards
+                return
+            if not comparison_terms(text):
+                return
+            groups = self._search().compare_many(text, (), 5)["original"]
             cards = _reading_cards(self.gateway, packet, groups, index, _listed_ids(packet))
             if cards:
                 packet["reading_candidates"] = cards
@@ -298,7 +438,10 @@ class EverydayRecall:
 
     @classmethod
     def local(cls, gateway, index, encoder, *, reviewer=None, story_turns=False, delivery=None):
-        search = PassageSearch(gateway.db_path, gateway.agent_id, index, encoder)
+        # A handheld trial can have one process per conversation. Avoid multiplying
+        # the memory budget by the number of destinations.
+        search = PassageSearch(gateway.db_path, gateway.agent_id, index, encoder,
+                               cache_mib=_cache_mib(LOCAL_VECTOR_MIB) if delivery is None else 0)
         semantic = None
         if gateway.reviewed_topic_index:
             try:
@@ -410,6 +553,34 @@ class EverydayRecall:
         self._last = None
         self.chat.clear()
 
+    def _reading_only(self, text, result, packet=None):
+        """A hold cannot authorize a model request, a send, or a follow-up."""
+        if self.delivery is not None or self.reviewer is not None:
+            return result
+        try:
+            if not _locatable(text, result["audit"].get("constraints", ())):
+                return result
+            path = self.gateway.reviewed_topic_index
+            index = topics.load_index(path, self.gateway.agent_id, strict_corrections=True) if path else None
+            if path and not index:
+                return result
+            cards = _reading_positions(self.gateway, text, lambda: self.search, index, packet or result)
+            if cards:
+                result["reading_candidates"] = cards
+        except _ERRORS:
+            pass  # A broken supplement leaves the original decision untouched.
+        return result
+
+    def _partial(self, result, reason):
+        """Retain already checked positions, without initiating a second search."""
+        self.clear()
+        held = _result("open_originals", **result["audit"], reason_for_hold=reason)
+        if self.delivery is None and self.reviewer is None:
+            links = [_link(q, q["source"], "partial_context") for q in result["quotes"]]
+            if _fits_brief({**held, "reading_candidates": links}):
+                held["reading_candidates"] = links
+        return held
+
     def ask(self, text, *, room, branch, turn, limit=5):
         """Deliberate search. Keep the independent brief intact, add at most two original leads."""
         # A restricted host must not bypass its source list by requesting the raw manual brief.
@@ -429,8 +600,10 @@ class EverydayRecall:
             if not self.search or packet.get("query_clarification") or packet.get("temporal_scope", {}).get("quoted_wording"):
                 return result
             activities = _day_activities(text, packet) if self.reviewer is None else None
-            if not activities and question_guard(text, None)["decision"] != "eligible":
-                return result
+            guard = question_guard(text, None)
+            if not activities and guard["decision"] != "eligible":
+                result["audit"]["constraints"] = guard["reasons"]
+                return self._reading_only(text, result, packet)
             path = self.gateway.reviewed_topic_index
             index = topics.load_index(path, self.gateway.agent_id, strict_corrections=True) if path else None
             if path and not index:
@@ -521,8 +694,7 @@ class EverydayRecall:
                     return result
                 if (result["reason"] == "reviewed_mention" and not result["audit"].get("relation")
                         and semantic_notice.LOOK_BACK.search(text) and not _covers_clauses(text, result["quotes"])):
-                    self.chat.clear()
-                    return _result("open_originals", reason_for_hold="reviewed_missing_detail")
+                    return self._partial(result, "reviewed_missing_detail")
                 return result
             except _ERRORS:
                 self.chat.clear()
@@ -556,8 +728,8 @@ class EverydayRecall:
                 return _result("quiet")
         guard = question_guard(text, None)
         if guard["decision"] != "eligible":
-            return _result("open_originals", reason_for_hold="scoped_question",
-                           constraints=guard["reasons"])
+            return self._reading_only(text, _result("open_originals", reason_for_hold="scoped_question",
+                                                    constraints=guard["reasons"]))
         signals = topics._cues(text) - _FILLER
         if not any(set(a).isdisjoint(b) for a in signals for b in signals):
             return _result("quiet")
@@ -566,14 +738,15 @@ class EverydayRecall:
         index = topics.load_index(path, self.gateway.agent_id, strict_corrections=True) if path else None
         if path and not index:
             return _result("open_originals", reason_for_hold="stale_shelf")
-        if index and any(topic_notice._distinct(signals & topics._cues(e["topic"]))
-                         for w in index["windows"] for e in w["events"]):
-            return _result("quiet")
+        if _mentions_title(index, signals):
+            return self._reading_only(text, _result("quiet", reason_for_hold="reviewed_overlap"))
         try:
             outcome = self._find(text, signals, index, revisit=revisit)
         except _ERRORS:
             return _result("open_originals", reason_for_hold="unavailable")
         if outcome["quotes"]:
+            if not revisit and not _covers_clauses(text, outcome["quotes"]):
+                return self._partial(outcome, "missing_detail")
             pointer = outcome["quotes"][0]["expand"]
             if suppress_repeat and last and last[2] == pointer and (self.reviewer is None or last[4] == text):
                 self._last = scope, turn, pointer, 0, text
@@ -586,9 +759,7 @@ class EverydayRecall:
                   "no_shared_record", "no_qualifying_excerpt", "no_vector_lane"}):
             # A local reading list must not displace a valid ordinary result
             # or enter a reviewer, delivery receipt, or conversation focus.
-            cards = [dict(status="unverified_lead", via="long_exchange", group_rank=1,
-                          role=p["role"], source=reading["source_kind"], expand=p["expand"])
-                     for p in reading["originals"]]
+            cards = [_link(p, reading["source_kind"], "long_exchange") for p in reading["originals"]]
             if _fits_brief({**outcome, "reading_candidates": cards}):
                 outcome["reading_candidates"] = cards
         return outcome

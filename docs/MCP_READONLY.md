@@ -116,16 +116,41 @@ For deliberate local searches with an installed passage index, the STDIO
 server optionally accepts `ECHO_PACT_MCP_PASSAGE_INDEX` (the verified SQLite
 index for this source and agent) and `ECHO_PACT_MCP_MODEL_DIRECTORY` (the
 matching local encoder directory). Set both at startup. The first eligible
-brief search loads the encoder on demand. The original brief still works if
-the index or model is unavailable.
+passage search loads the encoder on demand. Short lookups, date lookups and
+held questions resolved solely through reviewed references skip that load.
+The original brief still works if the index or model is unavailable.
+
+For a single-owner reader on **trusted, immutable local snapshots**, set
+`ECHO_PACT_MCP_VECTOR_CACHE_MIB` to an integer from 0 to 512. This limits
+decoded vector blocks only. Leave room for the local encoder, postings and
+process overhead. STDIO defaults to 0, a standalone `EverydayRecall.local`
+reader defaults to 512, and delivery-bound readers always stream. A missing
+or oversized matrix is scanned in blocks. Reuse requires the same source,
+index, SQLite headers, file identity, size, modification time, principal,
+encoder recipe and complete index state. The first load checks the source
+digest and vector checksums. Each lookup rechecks access and the original
+record hashes. This is a change detector for frozen files, not protection
+against deliberately forged filesystem metadata and file contents. Use 0
+to disable vector reuse. Conversation text and matches are never cached here.
 
 The optional `reading_candidates` list points to passages worth opening.
-It takes at most three entries from the leading two passage groups, including
+An ordinary passage lookup takes at most three entries from the leading two groups, including
 the preceding speaker's question when the selected passage is a reply. Each
 has a role, source, message time, preview of up to 80 characters and an
 `expand_record` pointer. Read the original before inferring what happened.
-These candidates share the brief's existing byte limit. Scoped searches
-(including dates and explicit speaker attribution) retain their ordinary route.
+These candidates share the brief's existing byte limit.
+
+Some questions about speakers, order, counts, or negation can get **positions
+only**, with `status=unverified_lead`, role, source, route and `expand`, without
+a preview or a decision about the constraint. A reviewed topic limits these
+leads to its cited originals. Elsewhere the reader tests literal four-character
+matches in up to three groups from the unchanged question. The combined wording
+must narrow N visible records to at most sqrt(N) records. This heuristic
+affects supplemental positions only. Two positions are normally enough. A
+linked correction may require a third. Constraints involving a date, source
+or room do not gain a broader vector search. The local dialogue rehearsal
+also retains partial matches as positions when a separate detail is missing.
+Unopened positions never authorize a send or establish conversational focus.
 
 When a supplemental vector hit covers a previously reviewed change, the
 reader can return two consecutive cards with `via=before_change` and

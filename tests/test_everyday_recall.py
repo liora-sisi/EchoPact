@@ -4,6 +4,8 @@ from pathlib import Path
 import pytest
 
 from backend.mcp.everyday_recall import EverydayRecall
+from backend.mcp.active_dialogue import ActiveDialogue
+from backend.mcp.delivery import DeliveryScope
 from backend.mcp.readonly_server import StdioMcpServer
 from backend.memory.identity import set_owner
 from scripts.everyday_recall import read_lines
@@ -117,6 +119,130 @@ def test_partial_reviewed_mention_cannot_seed_a_followup(stack, monkeypatch):
     assert not result["quotes"] and result["audit"]["reason_for_hold"] == "reviewed_missing_detail"
     monkeypatch.undo()
     assert not send(stack, "就那个呀", turn=2)["quotes"]
+
+
+def test_a_single_related_clause_is_a_reading_link_not_an_answer(stack):
+    host = ActiveDialogue(stack, rehearsal=True)
+    text = TEXT + "还有隔壁的红砖书店。"
+    held = host.prepare(text, room="A", branch="one", turn=1)
+    assert held["audit"]["reason_for_hold"] == "missing_detail"
+    assert not held["quotes"] and "receipt" not in held
+    card, = held["reading_candidates"]
+    assert card["via"] == "partial_context" and "preview" not in card
+    assert stack.gateway.expand(card["expand"])["content"] == ORIGINAL
+    assert not host.prepare("就那个呀", room="A", branch="one", turn=2)["quotes"]
+    # A social remark and a memory cue aren't separate subject matter.
+    assert host.prepare("嘿嘿，蓝莓花店那把折叠雨伞，都忘了。", room="A",
+                        branch="one", turn=3)["receipt"]
+
+
+@pytest.mark.parametrize("query", ["我记得蓝莓花店那把折叠雨伞，是不是送人了？",
+                                   "我记得那把折叠雨伞，你说要放在哪儿？",
+                                   "第一次说起蓝莓花店那把折叠雨伞是上次吗？"])
+def test_constraints_guide_unmodified_local_reading_only(stack, monkeypatch, query):
+    compare = stack.search.compare_many
+    calls = []
+
+    def inspect(text, variants, limit, **kwargs):
+        calls.append((text, variants))
+        return compare(text, variants, limit, **kwargs)
+
+    monkeypatch.setattr(stack.search, "compare_many", inspect)
+    host = ActiveDialogue(stack, rehearsal=True)
+    result = host.prepare(query, room="A", branch="a", turn=1)
+    assert calls == [(query, ())]
+    assert result["reason"] == "open_originals" and result["audit"]["constraints"]
+    assert not result["quotes"] and "receipt" not in result and ORIGINAL not in str(result)
+    card, = result["reading_candidates"]
+    assert card["status"] == "unverified_lead" and "preview" not in card
+    assert stack.gateway.expand(card["expand"])["content"] == ORIGINAL
+    assert not host.prepare("就那个呀", room="A", branch="a", turn=2)["quotes"]
+    set_owner("fiction-5", "agt-peer", actor="test", db_path=stack.gateway.db_path)
+    assert "reading_candidates" not in host.prepare(query, room="A", branch="a", turn=3)
+
+
+def test_constrained_reading_does_not_cross_model_or_host_boundary(stack, monkeypatch):
+    def blocked(*args, **kwargs):
+        pytest.fail("a reading lead cannot open a new delivery route")
+
+    monkeypatch.setattr(stack.search, "compare_many", blocked)
+    query = "我记得蓝莓花店那把折叠雨伞，是不是送人了？"
+    policy = DeliveryScope.bind(stack.gateway, room="A", branch="one", sources=[("demo", "test", "a")])
+    for options in (dict(reviewer=blocked), dict(delivery=policy)):
+        held = send(EverydayRecall(stack.gateway, search=stack.search, **options), query)
+        assert "reading_candidates" not in held and not held["quotes"]
+    for text in ("不要再翻以前蓝莓花店是不是送人了", "别\n查蓝莓花店那把折叠雨伞",
+                 "我记得上间房蓝莓花店那把折叠雨伞，是不是送人了？", "我记得昨天在蓝莓花店。"):
+        assert "reading_candidates" not in send(stack, text)
+
+
+def test_reading_link_supplement_preserves_mcp_brief_and_holds_back_unrelated_hits(stack, monkeypatch):
+    gateway = stack.gateway
+    monkeypatch.setenv("ECHO_PACT_MCP_PASSAGE_INDEX", "fixture")
+    monkeypatch.setenv("ECHO_PACT_MCP_MODEL_DIRECTORY", "fixture")
+    server = StdioMcpServer(gateway)
+    server.reading_index.search = stack.search
+    add_row(Path(gateway.db_path), 6, "关于蓝莓花店那把折叠雨伞，颜色还没定。", role="user")
+    args = dict(query="我记得蓝莓花店那把折叠雨伞颜色没定。", detail="brief", limit=1)
+    baseline = gateway.recall(args)
+    included = {m["record_id"] for m in baseline["memories"]}
+    assert len(included) == 1
+    server.reading_index.search = Search(gateway, "fiction-5", "fiction-6")
+    packet = server.handle(dict(id=1, method="tools/call", params=dict(
+        name="recall_context", arguments=args)))["result"]["structuredContent"]
+    link, = packet.pop("reading_candidates")
+    assert packet == baseline and link["expand"]["record_id"] not in included
+    assert "preview" not in link and "蓝莓花店" in gateway.expand(link["expand"])["content"]
+    assert "reading_candidates" not in send(stack, "我记得海边的绿色木船，是不是送人了？")
+
+
+def test_common_wording_alone_is_weak_but_its_combination_can_be_specific(stack):
+    db = Path(stack.gateway.db_path)
+    for i in range(6, 9):
+        add_row(db, i, f"蓝莓花店在第{i}条路。", role="user")
+        add_row(db, i + 3, f"折叠雨伞还有{i}把。", role="user")
+    for text in ("我记得蓝莓花店，是不是换了地址？", "我记得折叠雨伞，是不是送人了？"):
+        held = send(stack, text)
+        assert held["audit"]["reason_for_hold"] == "scoped_question"
+        assert "reading_candidates" not in held
+    # One old record contains both. Other owners' copies must not tip the scale.
+    query = "我记得蓝莓花店，折叠雨伞是不是送人了？"
+    for i in range(12, 16):
+        add_row(db, i, f"蓝莓花店，折叠雨伞，编号{i}。", role="user")
+        set_owner(f"fiction-{i}", "agt-peer", actor="test", db_path=str(db))
+    link, = send(stack, query)["reading_candidates"]
+    assert link["expand"]["record_id"] == "fiction-5"
+    for i in range(12, 16):
+        set_owner(f"fiction-{i}", "agt-owner", actor="test", db_path=str(db))
+    assert "reading_candidates" not in send(stack, query)
+
+
+@pytest.mark.parametrize("query", ["别 查，蓝莓花店那把折叠雨伞。", "蓝莓花店", "2040年4月7日做了什么？"])
+def test_manual_supplement_skips_model_for_opt_out_short_or_dated_request(stack, monkeypatch, query):
+    from backend.mcp.everyday_recall import ManualReadingIndex
+
+    reader = ManualReadingIndex(stack.gateway, "fixture", "fixture")
+    monkeypatch.setattr(reader, "_search", lambda: pytest.fail("model should stay unloaded"))
+    packet = {"memories": []}
+    reader.supplement(packet, dict(query=query))
+    assert packet == {"memories": []}
+
+
+def test_held_title_uses_only_its_checked_references_and_never_splits_an_update(pair, monkeypatch):
+    gateway = pair[0]
+    search = Search(gateway, "fiction-5")
+    monkeypatch.setattr(search, "compare_many", lambda *a: pytest.fail("do not guess a different subject"))
+    reader = EverydayRecall(gateway, search=search)
+    monkeypatch.setattr(reader.chat, "listen", lambda *a, **k: None)
+    held = send(reader, "我还记得雨伞挂在门口了。")
+    assert not held["quotes"]
+    link, = held["reading_candidates"]
+    assert link["via"] == "reviewed_reference" and "preview" not in link
+    assert gateway.expand(link["expand"])["content"] == "雨伞挂在门口了。"
+    for query in ("记得展厅的两本相册。", "我记得已经移进纸箱了。"):
+        assert "reading_candidates" not in send(reader, query, turn=2)
+    set_owner("fiction-8", "agt-peer", actor="test", db_path=gateway.db_path)
+    assert "reading_candidates" not in send(reader, "我还记得雨伞挂在门口了。", turn=3)
 
 
 def test_bad_digest_or_unavailable_vector_preserves_baseline(stack, monkeypatch):
