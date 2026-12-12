@@ -8,6 +8,7 @@ import pytest
 from backend.mcp.active_dialogue import ActiveDialogue
 from backend.mcp.delivery import DeliveryScope
 from backend.mcp.everyday_recall import EverydayRecall
+from backend.memory.identity import register_agent, set_owner
 from backend.memory import semantic_shadow, summary_window_trial as trial
 from scripts import summary_topic_index as topics
 from test_everyday_recall import Search
@@ -99,7 +100,7 @@ def test_another_sentence_does_not_disqualify_a_real_statement(tmp_path):
     assert say(chat, "我记得，" + OBJECT + "了。")["quotes"]
 
 
-@pytest.mark.parametrize("lead", ["我又想起", "你还记得", "我记得是"])
+@pytest.mark.parametrize("lead", ["我又想起", "你还记得", "我还记得", "我记得是"])
 def test_the_opening_pronoun_is_not_the_actor(tmp_path, lead):
     chat = dialogue(tmp_path, "我决定把" + OBJECT + "。")
     assert say(chat, lead + "你决定把" + OBJECT + "了。")["quotes"]
@@ -138,6 +139,92 @@ def test_a_speaker_is_not_enough_to_choose_between_two_rooms(tmp_path):
     result = say(chat, "我记得你" + words[1:])
     assert not result["quotes"] and "receipt" not in result
     assert result["reason"] == "ambiguous"
+    assert {p["expand"]["record_id"] for p in result["reading_candidates"]} == {r["record_id"] for r in rows}
+    assert not say(chat, "就是那次嘛", 2)["quotes"]
+
+
+def test_an_unconfirmed_assistant_suggestion_cannot_hide_a_change_of_subject(tmp_path):
+    chat = dialogue(tmp_path, "我建议给这本海风画册的封面换成浅蓝色。")
+    result = say(chat, "我还记得，我建议给这本海风画册的封面换成浅蓝色。")
+    held(chat, result)
+
+
+def test_a_demonstrative_inside_the_action_must_survive_the_check(tmp_path):
+    sentence = "我建议给这本海风画册的封面换成浅蓝色。"
+    chat = dialogue(tmp_path, sentence)
+    result = say(chat, "我记得你" + sentence[1:])
+    quote, = result["quotes"]
+    assert quote["text"] == sentence
+
+
+@pytest.mark.parametrize("lane", ["vector", "words", "retelling"])
+@pytest.mark.parametrize("mode", ["local", "host", "reviewer"])
+def test_one_sided_speaker_evidence_is_only_an_expandable_position(tmp_path, monkeypatch, lane, mode):
+    statement = "我决定把" + OBJECT + "。"
+    rows = [line(0, "assistant", statement),
+            line(1, "user", "我记得你决定把" + OBJECT + "。"),
+            line(2, "user", "我去听一首歌。")]
+    g = gateway(tmp_path, rows)
+    scope = (DeliveryScope.bind(g, room="A", branch="one", sources=[(rows[0]["source_kind"], "A", "main")])
+             if mode == "host" else None)
+    reviewer = (lambda _: pytest.fail("lookup with a single source cannot request review")) if mode == "reviewer" else None
+    target, retold, off_topic = (r["record_id"] for r in rows)
+    search = Search(g, *([target, retold] if lane == "retelling" else [off_topic if lane == "words" else target]))
+    reader = EverydayRecall(g, search=search, reviewer=reviewer, delivery=scope)
+    chat = ActiveDialogue(reader, rehearsal=not scope)
+    original = type(g).recall
+    calls = []
+
+    def lookup(gateway, args, **kw):
+        calls.append(args["query"])
+        packet = original(gateway, args, **kw)
+        packet["memories"] = [m for m in packet["memories"]
+                              if m["record_id"] == (target if lane == "words" else retold)]
+        return packet
+
+    monkeypatch.setattr(type(g), "recall", lookup)
+    result = say(chat, rows[1]["content"])
+    assert not result["quotes"] and "receipt" not in result and statement not in str(result)
+    if mode == "local":
+        positions = result["reading_candidates"]
+        evidence, = [p for p in positions if p["expand"]["record_id"] == target]
+        assert evidence["role"] == "assistant" and evidence["status"] == "unverified_lead"
+        assert g.expand(evidence["expand"])["content"] == statement and "preview" not in evidence
+        if lane == "retelling":
+            assert positions[0]["expand"]["record_id"] == retold
+    else:
+        assert "reading_candidates" not in result
+    assert not say(chat, "就那个呀", 2)["quotes"]
+    assert calls[0] == rows[1]["content"]
+    # The existing disjoint-lane lexical retry may run once, unless reviewing.
+    assert len(calls) == (2 if lane != "retelling" and mode != "reviewer" else 1)
+
+
+@pytest.mark.parametrize("mode", ["changed", "hidden", "denied", "partial", "wrong_role", "different_object"])
+def test_one_sided_positions_must_still_be_verifiable(tmp_path, monkeypatch, mode):
+    rows = [line(0, "assistant", "我决定把" + OBJECT + "。"), line(1, "user", "明天去游泳。")]
+    g = gateway(tmp_path, rows)
+    target = rows[0]["record_id"]
+    prompt = "我记得你决定把" + OBJECT + "。"
+    if mode == "wrong_role":
+        prompt = prompt.replace("你决定", "我决定")
+    if mode == "different_object":
+        prompt = prompt.replace("浅蓝色", "墨蓝色")
+    packet = g.recall(dict(query=prompt, detail="brief"), manual=False)
+    item = next(m for m in packet["memories"] if m["record_id"] == target)
+    if mode == "changed":
+        item["possible_corrections"] = [dict(record_id="later")]
+    if mode == "denied":
+        item["content_sha256"] = "0" * 64
+    if mode == "partial":
+        item["content_chars"] -= 1
+    if mode == "hidden":
+        register_agent("agt-peer", "peer", actor="test", db_path=g.db_path)
+        set_owner(target, "agt-peer", actor="test", db_path=g.db_path)
+    monkeypatch.setattr(type(g), "recall", lambda *a, **kw: packet)
+    reader = EverydayRecall(g, search=Search(g, rows[1]["record_id"]))
+    result = say(ActiveDialogue(reader, rehearsal=True), prompt)
+    assert not result["quotes"] and not result.get("reading_candidates")
 
 
 def test_a_retelling_with_more_matching_words_cannot_hide_the_actual_speaker(tmp_path):

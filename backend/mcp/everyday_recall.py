@@ -66,7 +66,7 @@ def _independent_literals(terms, passage):
 
 def _subject(clause):
     # "你还记得我提议…" and "我又想起你提议…" have two different subjects.
-    clause = re.sub(r"^(?:你(?=还记得)|我(?:又|突然|刚刚)?(?=想起|记起来))", "", clause.strip())
+    clause = re.sub(r"^[我你](?:又|突然|刚刚)?(?=还记得|想起|记起来)", "", clause.strip())
     return semantic_notice.LOOK_BACK.sub(" ", FORGOT.sub(" ", clause)).strip()
 
 
@@ -112,7 +112,8 @@ def _covers_details(text, quotes, topic_span=None):
         if is_aside(clause):
             continue
         subject = _subject(clause)
-        subject = DEMONSTRATIVE.sub(lambda m: " " if len(m[0]) == 2 else m[0], subject)
+        if not speaker_trace.action_claim(subject):
+            subject = DEMONSTRATIVE.sub(lambda m: " " if len(m[0]) == 2 else m[0], subject)
         if not any(_witnessed(claim, body) for q in quotes
                    for claim, body in speaker_trace.witnesses(subject, q, remembering=remembering)):
             return False
@@ -168,6 +169,48 @@ def _reading_group(gateway, pointer, quote, rank, via, index):
         if follow:
             cards[0]["possible_correction"] = follow
     return cards
+
+
+def _speaker_positions(gateway, text, held, packet, groups, index):
+    """Reopen a direct statement from either lane, without casting a vote.
+
+    A retelling can outrank the original, and identical words may occur in
+    multiple rooms. Keep the established list and the original hold. Never
+    turn a new lookup or a clipped snippet into apparent corroboration.
+    """
+    links = list(held.get("reading_candidates", ()))
+    seen = {link["expand"]["record_id"] for link in links}
+    items = {m["record_id"]: m for m in packet["memories"]}
+    points = {p["record_id"]: p for group in groups[:3] for p in group["pointers"]}
+    for rid, m in items.items():
+        if rid not in points and 0 < m.get("content_chars", 0) <= MAX_TEXT:
+            points[rid] = dict(record_id=rid, expected_content_sha256=m["content_sha256"],
+                               offset=0, length=m["content_chars"])
+    for rid, p in points.items():
+        if len(links) >= MAX_QUOTES:
+            break
+        m = items.get(rid)
+        if rid in seen or p["offset"] or (index and not topic_notice.qualifies(index, [p])):
+            continue
+        if m and (m.get("possible_corrections") or m.get("conflict_group_id")
+                  or m["content_sha256"] != p["expected_content_sha256"]):
+            continue
+        try:
+            q = _read(gateway, p, m["role"] if m else None)
+            if (q["excerpt"] or starts_correction(q["text"]) or not _covers_details(text, [q])
+                    or not _covers_clauses(text, [q]) or speaker_trace.disputed_reply(gateway, q) is not None):
+                continue
+            rank = len(links) + 1
+            parts = _reading_group(gateway, p, q, rank, "speaker_wording", index)
+            if len(parts) != 1 or "possible_correction" in parts[0]:
+                continue
+            candidate = _link(q, q["source"], "speaker_wording", rank)
+            if _fits_brief({**held, "reading_candidates": [*links, candidate]}):
+                links.append(candidate)
+        except _ERRORS:
+            continue
+    if links:
+        held["reading_candidates"] = links
 
 
 def _reading_cards(gateway, packet, groups, index, seen):
@@ -973,14 +1016,10 @@ class EverydayRecall:
         if _mentions_title(index, signals):
             return self._reading_only(text, _result("quiet", reason_for_hold="reviewed_overlap"))
         try:
-            outcome = self._check_replies(self._find(text, signals, index, revisit=revisit))
+            outcome = self._find(text, signals, index, revisit=revisit)
         except _ERRORS:
             return _result("open_originals", reason_for_hold="unavailable")
         if outcome["quotes"]:
-            quotes = outcome["quotes"]
-            if ((not revisit and not _covers_clauses(text, quotes))
-                    or (speaker_trace.needs_witness(text, quotes) and not _covers_details(text, quotes))):
-                return self._partial(outcome, "missing_detail")
             pointer = outcome["quotes"][0]["expand"]
             if suppress_repeat and last and last[2] == pointer and (self.reviewer is None or last[4] == text):
                 self._last = scope, turn, pointer, 0, text
@@ -1012,13 +1051,30 @@ class EverydayRecall:
                 except _ERRORS:
                     pass
             packet = future.result()
+        outcome = self._check_replies(self._choose(text, signals, index, packet, vectors, revisit))
+        quotes = outcome["quotes"]
+        if quotes and ((not revisit and not _covers_clauses(text, quotes))
+                       or (speaker_trace.needs_witness(text, quotes) and not _covers_details(text, quotes))):
+            outcome = self._partial(outcome, "missing_detail")
+        if (self.delivery is None and self.reviewer is None and not revisit and not outcome["quotes"]
+                and (outcome["reason"] == "ambiguous" or outcome["audit"].get("reason_for_hold") in
+                     {"no_shared_record", "missing_detail"})
+                and speaker_trace.action_claim(text)):
+            try:
+                _speaker_positions(gateway, text, outcome, packet, vectors["original"], index)
+            except _ERRORS:
+                pass  # Preserve a valid hold and its previous reading positions.
+        return outcome
+
+    def _choose(self, text, signals, index, packet, vectors, revisit):
+        gateway = self.gateway
         items = packet["memories"]
         lexical = {m["record_id"]: m for m in items}
         audit = dict(lexical_count=len(lexical), vector_checked=bool(vectors and vectors["lanes"]),
                      titles=vectors["topics"] if vectors else "unavailable")
         if revisit:
             audit["trigger"] = "repeated_experience"
-            details = topics._cues(revisit["rest"]) - _FILLER - topics._cues(subject)
+            details = topics._cues(revisit["rest"]) - _FILLER - topics._cues(revisit["topic"])
         if not vectors or not vectors["lanes"]:
             return _result("open_originals", reason_for_hold="no_vector_lane", **audit)
         vector_ids = {p["record_id"] for group in vectors["original"] for p in group["pointers"]}
@@ -1060,7 +1116,7 @@ class EverydayRecall:
                 if terms and (not _independent_literals(terms, quote["text"]) or not _covers_clauses(text, [quote])):
                     continue
                 clues = signals & topics._cues(quote["text"])
-                if revisit and (subject not in quote["text"] or len(clues.intersection(details)) < 2):
+                if revisit and (revisit["topic"] not in quote["text"] or len(clues.intersection(details)) < 2):
                     continue
                 if not topic_notice._distinct(clues) or starts_correction(quote["text"]):
                     continue
