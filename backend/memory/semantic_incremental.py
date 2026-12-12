@@ -126,18 +126,11 @@ def _ref_hash(hasher, row_id, rid, sha, spans):
     hasher.update(spans)
 
 
-def _scan_vectors(conn, state, hasher, query=None):
-    """Verify each block once, keeping one float per unique vector and query."""
-    import numpy as np
+def _verified_blocks(conn, state, hasher):
+    """Consume to the end before publishing scores or a reusable generation."""
     count = state["encoded"] + state["reused"]
     if conn.execute("SELECT count(*) FROM vectors").fetchone()[0] != count or count > state["chunks"]:
         raise Error("invalid_vector_count")
-    scores = None
-    if query is not None:
-        if query.ndim not in (1, 2) or (query.ndim == 2 and not 1 <= len(query) <= 3):
-            raise Error("invalid_vector_query_count")
-        queries = np.atleast_2d(query)
-        scores = np.zeros((len(queries), count + 1), dtype="<f4")
     cursor = conn.execute("SELECT id,key,value,checksum FROM vectors ORDER BY id")
     pos = 1
     while rows := cursor.fetchmany(SCAN_BATCH):
@@ -146,13 +139,40 @@ def _scan_vectors(conn, state, hasher, query=None):
                 raise Error("invalid_vector_checkpoint")
             hasher.update(checksum)
             pos += 1
-        if scores is not None:
-            matrix = np.frombuffer(b"".join(r[2] for r in rows), dtype="<f4").reshape(len(rows), -1)
-            for dest, vector in zip(scores, queries):
-                dest[pos-len(rows):pos] = np.einsum("ij,j->i", matrix, vector)
-    if hasher.hexdigest() != state["vectors"] or (scores is not None and not np.isfinite(scores).all()):
+        yield rows
+    if pos != count + 1 or hasher.hexdigest() != state["vectors"]:
         raise Error("invalid_vector_digest")
-    return scores[0] if scores is not None and query.ndim == 1 else scores
+
+
+def _matrices(conn, state, hasher):
+    import numpy as np
+    for rows in _verified_blocks(conn, state, hasher):
+        # Backed by immutable bytes. No keys, SQLite rows or raw text are retained.
+        yield np.frombuffer(b"".join(r[2] for r in rows), dtype="<f4").reshape(len(rows), -1)
+
+
+def _score_matrices(matrices, state, query):
+    import numpy as np
+    if query.ndim not in (1, 2) or (query.ndim == 2 and not 1 <= len(query) <= 3):
+        raise Error("invalid_vector_query_count")
+    queries = np.atleast_2d(query)
+    scores = np.zeros((len(queries), state["encoded"] + state["reused"] + 1), dtype="<f4")
+    pos = 1
+    for matrix in matrices:
+        for dest, vector in zip(scores, queries):
+            dest[pos:pos + len(matrix)] = np.einsum("ij,j->i", matrix, vector)
+        pos += len(matrix)
+    if pos != scores.shape[1] or not np.isfinite(scores).all():
+        raise Error("invalid_vector_digest")
+    return scores[0] if query.ndim == 1 else scores
+
+
+def _scan_vectors(conn, state, hasher, query=None):
+    """The streaming path also works when the index does not fit in RAM."""
+    if query is not None:
+        return _score_matrices(_matrices(conn, state, hasher), state, query)
+    for _ in _verified_blocks(conn, state, hasher):
+        pass
 
 
 def _occurrences(conn, state, visible, hasher):

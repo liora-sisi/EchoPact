@@ -1,4 +1,5 @@
 import json
+import os
 import sqlite3
 
 import numpy as np
@@ -168,3 +169,85 @@ def test_no_partial_generation_or_changed_source(tmp_path):
         conn.execute("PRAGMA user_version=33")
     with pytest.raises(inc.Error):
         runner.compare(q)
+
+
+def test_session_reuses_verified_vectors_but_never_questions_or_answers(tmp_path, monkeypatch):
+    db, enc, index = corpus(tmp_path, long=True), FakeEncoder(), tmp_path / "index"
+    inc.build(db, "owner", index, enc)
+    slow = passages.PassageSearch(db, "owner", index, enc)
+    fast = passages.PassageSearch(db, "owner", index, enc, cache_mib=1)
+    a, b = "以前咱俩去烧烤店吃的是什么呀", "还记得咱们在阳台种了什么吗"
+    expected = [slow.compare_many(a, ()), slow.compare_many(b, (a,))]
+    assert fast.compare_many(a, ()) == expected[0]
+    assert fast._warm and all(not block.flags.writeable for block in fast._warm[3])
+    calls = []
+    read = passages.can_read_record
+
+    def check(*args):
+        calls.append(args[2])
+        return read(*args)
+
+    with monkeypatch.context() as m:
+        m.setattr(inc, "_signature", lambda *a: pytest.fail("rehashed unchanged source"))
+        m.setattr(inc, "_matrices", lambda *a: pytest.fail("reloaded unchanged vectors"))
+        m.setattr(passages, "can_read_record", check)
+        assert fast.compare_many(b, (a,)) == expected[1]
+        assert calls
+        m.setattr(passages, "can_read_record", lambda *a: False)
+        with pytest.raises(inc.Error, match="visibility"):
+            fast.compare(a)
+        assert fast._warm is fast._saved is None
+    assert fast.compare_many(a, ()) == expected[0]
+    fast.clear_cache()
+    assert fast._warm is fast._saved is None
+
+
+@pytest.mark.parametrize("damage", ["source", "index", "model", "journal"])
+def test_session_rejects_changed_inputs_even_at_the_same_write_time(tmp_path, damage):
+    db, enc, index = corpus(tmp_path), FakeEncoder(), tmp_path / "index"
+    inc.build(db, "owner", index, enc)
+    reader = passages.PassageSearch(db, "owner", index, enc, cache_mib=1)
+    q = "以前咱俩去烧烤店吃的是什么呀"
+    reader.compare(q)
+    if damage == "model":
+        enc.fingerprint = "changed"
+    elif damage == "journal":
+        (tmp_path / "index-journal").touch()
+    else:
+        path = db if damage == "source" else index
+        old = path.stat()
+        with sqlite3.connect(path) as conn:
+            conn.execute("PRAGMA user_version=3" if damage == "source" else
+                         "UPDATE vectors SET checksum=zeroblob(32) WHERE id=1")
+        os.utime(path, ns=(old.st_atime_ns, old.st_mtime_ns))
+    with pytest.raises(inc.Error):
+        reader.compare(q)
+    assert reader._warm is reader._saved is None
+
+
+def test_session_keeps_streaming_when_out_of_space_and_checks_ending_version(tmp_path, monkeypatch):
+    db, enc, index = corpus(tmp_path), FakeEncoder(), tmp_path / "index"
+    inc.build(db, "owner", index, enc)
+    reader = passages.PassageSearch(db, "owner", index, enc, cache_mib=1)
+    q = "以前咱俩去烧烤店吃的是什么呀"
+    reader._cache_limit = 1
+    original = reader.compare(q)
+    assert reader._warm is None
+    reader._cache_limit = 1024**2
+    matrices = inc._matrices
+    calls = []
+
+    def once(*args):
+        calls.append(1)
+        if len(calls) == 1:
+            raise MemoryError()
+        return matrices(*args)
+
+    monkeypatch.setattr(inc, "_matrices", once)
+    assert reader.compare(q) == original and reader._warm is None
+    assert reader.compare(q) == original and reader._warm
+    version = iter((reader._version(), None))
+    monkeypatch.setattr(reader, "_version", lambda: next(version))
+    with pytest.raises(inc.Error, match="source_changed_during_query"):
+        reader.compare(q)
+    assert reader._warm is reader._saved is None

@@ -15,10 +15,22 @@ from .semantic_topic_clues import compare_titles
 from .records_v1 import _connect_readonly, _content_phase
 
 MAX_BODIES = 8
+LOCAL_VECTOR_MIB = 512
 # A comparison may locate candidates for these questions. It cannot settle their
 # attribution, polarity or ordering. The ordinary constraint gate remains intact.
 _CHECK = {"negation_or_revision", "order_or_count", "speaker_or_relationship"}
 _STOP = re.compile(r"(?:别|不要|不用|停止|禁止|不许|无需|不想|不准).{0,5}(?:回忆|想起|找|查|搜|提|翻|召回)|排除|除外|仅|只有")
+
+
+def can_locate(query, reasons):
+    """A search may locate the original without resolving its constraints."""
+    return not set(reasons) - _CHECK and not _STOP.search(query)
+
+
+def comparison_terms(text):
+    """Short lookups can keep the ordinary catalog without loading a model."""
+    chars = {ord(ch) for ch in text if "\u4e00" <= ch <= "\u9fff"}
+    return chars if len(chars) >= 8 else set()
 
 
 def _pairs(rows):
@@ -211,18 +223,38 @@ def _interleave(lanes, limit, *, exclude=()):
     return selected, routes
 
 
+def _generation(path):
+    """Detect replacements and SQLite commits even if the write time was restored."""
+    stamp = inc._frozen(path)
+    with path.open("rb") as stream:
+        header = stream.read(100)  # SQLite header, including the file change counter
+    if len(header) != 100 or header[:16] != b"SQLite format 3\x00":
+        raise inc.Error("invalid_snapshot_header")
+    return stamp, header
+
+
 class PassageSearch:
     """Single-owner offline experiment. Reopen on any change of source or generation."""
 
-    def __init__(self, db_path, agent, index_path, encoder, *, ranking="exchange"):
+    def __init__(self, db_path, agent, index_path, encoder, *, ranking="exchange", cache_mib=0):
         if ranking not in ("peak", "exchange"):
             raise ValueError("invalid_passage_ranking")
+        if type(cache_mib) is not int or not 0 <= cache_mib <= LOCAL_VECTOR_MIB:
+            raise ValueError("invalid_vector_cache_limit")
         self._ranking = ranking
         self._source = Path(db_path).absolute()
         self._index = Path(index_path).absolute()
         self._agent = agent
         self._encoder = encoder
+        self._cache_limit = cache_mib * 1024**2
+        self._warm = None
         self._saved = None
+
+    def clear_cache(self):
+        self._warm = self._saved = None
+
+    def _version(self):
+        return _generation(self._source), _generation(self._index)
 
     def compare(self, query, limit=10):
         result = self.compare_many(query, (), limit)
@@ -237,8 +269,8 @@ class PassageSearch:
         reasons = assess_question(query, None)["reasons"]
         result = dict(constraints=reasons, passages=[], production_accepted=False,
                       original=[], routes=[], lanes=0, extra=[], extra_routes=[], topics="off", focus=None)
-        chars = {ord(ch) for ch in query if "\u4e00" <= ch <= "\u9fff"}
-        if len(chars) < 8 or set(reasons) - _CHECK or _STOP.search(query):
+        chars = comparison_terms(query)
+        if not chars or not can_locate(query, reasons):
             return result
         questions, terms = [query], [chars]
         for text in variants:
@@ -246,13 +278,25 @@ class PassageSearch:
                 constraints = assess_question(text, None)["reasons"]
             except PlannerError:
                 continue
-            codes = {ord(ch) for ch in text if "\u4e00" <= ch <= "\u9fff"}
-            if (len(codes) < 8 or set(constraints) != set(reasons) or _STOP.search(text)
+            codes = comparison_terms(text)
+            if (not codes or set(constraints) != set(reasons) or _STOP.search(text)
                     or text.strip() in (s.strip() for s in questions)):
                 continue
             questions.append(text)
             terms.append(codes)
-        signature = inc._signature(self._source)
+        try:
+            return self._compare(query, questions, terms, result, limit, reviewed_index)
+        except Exception:
+            self.clear_cache()
+            raise
+
+    def _compare(self, query, questions, terms, result, limit, reviewed_index):
+        # Only a single-owner local reader with frozen SQLite inputs opts into
+        # reuse. The default, one-off and oversized paths keep streaming.
+        version = self._version() if self._cache_limit else None
+        if self._warm and self._warm[0] != version:
+            self.clear_cache()
+        signature = self._warm[1] if self._warm else inc._signature(self._source)
         with closing(inc._open(self._index)) as index, closing(_connect_readonly(str(self._source))) as db:
             index.execute("BEGIN")
             db.execute("BEGIN")
@@ -261,7 +305,18 @@ class PassageSearch:
             if not state["complete"]:
                 raise inc.Error("incomplete_vector_index")
             q = core.normalized([self._encoder.query(t) for t in questions], self._encoder.dimensions)
-            scores = inc._scan_vectors(index, state, hashlib.sha256(), q)
+            matrices = None
+            if self._warm:
+                if self._warm[2] != state:
+                    raise inc.Error("index_changed_during_query")
+                matrices = self._warm[3]
+            elif version and (state["encoded"] + state["reused"]) * state["dimensions"] * 4 <= self._cache_limit:
+                try:
+                    matrices = tuple(inc._matrices(index, state, hashlib.sha256()))
+                except MemoryError:
+                    pass  # Retry this query through the original bounded scan.
+            scores = (inc._score_matrices(matrices, state, q) if matrices is not None
+                      else inc._scan_vectors(index, state, hashlib.sha256(), q))
             # Saved positions came from a verified generation, never from an
             # unverified replacement. Recheck source, agent and recipe per call.
             if self._saved is None or self._saved[0] != (signature, state):
@@ -306,7 +361,9 @@ class PassageSearch:
             # Zero denotes the separate title lane, never a rewrite of the question.
             base = 0 if result["topics"] == "checked" else 1
             result["extra_routes"] = [(i + base, rank) for i, rank in routes]
-        if inc._signature(self._source) != signature:
-            self._saved = None
+        if ((not self._warm and inc._signature(self._source) != signature)
+                or (version and self._version() != version)):
             raise inc.Error("source_changed_during_query")
+        if matrices is not None:
+            self._warm = version, signature, state, matrices
         return result
