@@ -146,8 +146,10 @@ def test_long_exchange_leads_do_not_override_ranking_or_reach_restricted_hosts(s
         result = reader.turn(MEMORY, room="home", branch="a", turn=1)
         assert not result["quotes"] and "reading_candidates" not in result
     reader = EverydayRecall(gateway, semantic=semantic)
+    # A winning ordinary result carries the verified passage, not just a pointer.
+    passage = dict(text="咱们逛展时纠结怎么收好照片。", expand={"record_id": "other"})
     for ordinary in (dict(reason="ambiguous", quotes=[], audit={}),
-                     dict(reason="lexical_and_vector", quotes=[dict(expand={"record_id": "other"})], audit={})):
+                     dict(reason="lexical_and_vector", quotes=[passage], audit={})):
         monkeypatch.setattr(reader, "_find", lambda *a, **kw: ordinary)
         assert reader.turn(MEMORY, room="home", branch="a", turn=1) == ordinary
 

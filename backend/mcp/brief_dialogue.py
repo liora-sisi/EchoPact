@@ -222,7 +222,11 @@ class BriefDialogue:
                 hint.update(relation=change["relation"], originals=change["originals"])
                 anchor = anchor._replace(offered=tuple(deepcopy(hint["originals"])))
             # A title is a way in, never an assertion to insert into the chat.
-            hint.pop("topic", None)
+            title = hint.pop("topic", None)
+            if title and hint["reason"] == "reviewed_mention" and title in text:
+                # The caller can distinguish an exact catalog label from
+                # details added by the speaker without forwarding the label.
+                hint["topic_span"] = (text.index(title), len(title))
             if not _fits_brief(hint):
                 return None
             self._previous = _Focus(scope, turn, anchor, noticed=True, semantic=paired is not None)

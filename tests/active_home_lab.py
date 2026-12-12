@@ -39,7 +39,8 @@ def _host(reader, question, tmp_path):
     bridge = lab.parents[1] / "scripts" / "home_delivery.mjs"
     files = [lab, bridge, module, module.with_name("turn.mjs"), module.with_name("vault.mjs"), tmp_path]
     cmd = ["node", "--permission", *("--allow-fs-read=" + str(p) for p in files),
-           "--allow-fs-write=" + str(tmp_path), str(lab), module.as_uri(), question, "3", str(tmp_path / "lab-")]
+           "--allow-fs-write=" + str(tmp_path), str(lab), module.as_uri(), question, "3", str(tmp_path / "lab-"),
+           "story" if reader.story_turns else "dialogue"]
     with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           text=True, encoding="utf-8", cwd=tmp_path) as proc:
         timeout = Timer(30, proc.kill)

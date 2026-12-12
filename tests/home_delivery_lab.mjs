@@ -6,7 +6,7 @@ import {DatabaseSync} from 'node:sqlite';
 import {createInterface} from 'node:readline';
 import {homeDelivery} from '../scripts/home_delivery.mjs';
 
-const [context, query, count, temp] = process.argv.slice(2);
+const [context, query, count, temp, mode] = process.argv.slice(2);
 const {MAX_BYTES, ROOM_MODELS} = await import(context);
 const {vault} = await import(new URL('./vault.mjs', context));
 const {conversation, payload} = await import(new URL('./turn.mjs', context));
@@ -56,6 +56,33 @@ async function exercise(model) {
       const base = payload(view);
       assert.equal(base.model, model);
       return {view, base, shaped:structuredClone(base)};
+    }
+    // Route both request formats through the real local pipe. An attached
+    // summary and a quotation must never become a fresh recall request.
+    async function inspectHistory(text, attach) {
+      const {view, shaped} = await plan(text);
+      if (attach) {
+        const last = (shaped.input ?? shaped.messages).at(-1);
+        last.content = JSON.stringify({...content(shaped), earlier_conversation_summary:query,
+          evidence:[{role:'user',text:query}]});
+      }
+      const turns = [];
+      const check = make(MAX_BYTES, async message => {
+        if ('text' in message) turns.push(message);
+        return exchange(message);
+      });
+      const {evidence} = await check.preview(view, shaped);
+      assert.deepEqual(turns, [{room:'demo', branch:'a', turn:current().turn, text}]);
+      await check.cancel();
+      return evidence;
+    }
+    for (const attach of [false, true]) {
+      await exchange({reset:true});
+      assert.equal((await inspectHistory(query, attach)).echo_evidence.length, Number(count));
+      // The preview was cancelled. No focus should survive to the follow-up.
+      for (const text of ['就那个呀', '好呀', '不要翻以前的记录。']) {
+        assert.equal(await inspectHistory(text, attach), null);
+      }
     }
     await exchange({reset:true});
     let bridge = make();
@@ -130,6 +157,10 @@ async function exercise(model) {
       });
       assert.equal(result.delivered, attempt !== 'fail');
       if (!result.delivered) assert.deepEqual(book.load(), before);
+      if (attempt === 'ok' && mode === 'dialogue') {
+        const resumed = await inspectHistory('就那个呀', true);
+        assert.deepEqual(resumed.echo_evidence, view.evidence.echo_evidence);
+      }
     }
     assert.equal(calls, 3);
     // Simulate a saved answer whose final acknowledgement was lost. Do not

@@ -16,8 +16,8 @@ from backend.memory.passage_caretaker import question_guard
 from backend.memory.quote_window import query_cues, starts_correction
 from backend.memory.identity import all_visible_rowids, visible_record_rowids_query
 from backend.memory.records_v1 import _connect_readonly, _focused_query_segments
-from backend.memory.query_caretaker import validate_question
-from backend.memory.recent_handoff import NO_LOOKUP, FORGOT
+from backend.memory.query_caretaker import assess_question, validate_question
+from backend.memory.recent_handoff import DEMONSTRATIVE, NO_LOOKUP, FORGOT, LOOK_BACK
 from backend.memory.dialogue_reference import is_aside, reference
 from backend.memory.semantic_passages import LOCAL_VECTOR_MIB, PassageSearch, can_locate, comparison_terms
 from . import brief_dialogue as dialogue, semantic_notice, topic_notice
@@ -80,6 +80,37 @@ def _covers_clauses(text, quotes):
             clauses.append(fragments)
     return len(clauses) < 2 or all(any(word in q["text"] for word in words for q in quotes)
                                    for words in clauses)
+
+
+def _term_covered(term, body):
+    if term.isascii():
+        return term.casefold() in topics._cues(body)
+    if term in body:
+        return True
+    # A fronted action can follow the intact predicate in the original
+    # (写字要坐在窗前 / 要坐在窗前写). Require the verb right there, not
+    # a single matching character elsewhere in the excerpt.
+    if len(term) < 5 or term[2] not in "要想能会得":
+        return False
+    moved = re.escape(term[2:] + term[0])
+    return re.search(moved + r"(?:$|[\s，,。！？!?；;])", body) is not None
+
+
+def _covers_details(text, quotes, topic_span=None):
+    """One witness per clause. Never stitch qualifiers together across quotes."""
+    if topic_span:
+        start, length = topic_span
+        text = text[:start] + " " + text[start + length:]
+    for clause in re.split(r"[，,。！？!?；;]", text):
+        if is_aside(clause):
+            continue
+        subject = semantic_notice.LOOK_BACK.sub(" ", FORGOT.sub(" ", clause))
+        subject = DEMONSTRATIVE.sub(lambda m: " " if len(m[0]) == 2 else m[0], subject)
+        terms = [s.rstrip("了") for s in _focused_query_segments(subject) if s in subject]
+        details = [s for s in terms if topics._cues(s) - _FILLER]
+        if not any(all(_term_covered(s, q["text"]) for s in details) for q in quotes):
+            return False
+    return True
 
 
 def _read(gateway, pointer, role=None):
@@ -211,6 +242,57 @@ def _specific_matches(gateway, matches):
             yield quote, "wording_match"
 
 
+def _reading_hint(text, reasons):
+    """One intact retrospective clause. Do not detach even a repeated constraint."""
+    options = []
+    for match in re.finditer(r"[^，,。！？!?；;]+", text):
+        clause = match[0].strip()
+        if not (LOOK_BACK.search(clause) or semantic_notice.LOOK_BACK.search(clause) or FORGOT.search(clause)):
+            continue
+        if (len(clause) * 2 > len(text) or not comparison_terms(clause)
+                or question_guard(clause, None)["reasons"] != reasons):
+            continue
+        rest = (text[:match.start()] + " " + text[match.end():]).strip()
+        if len(rest) >= 2 and any(c.isalnum() for c in rest) and not assess_question(rest, None)["reasons"]:
+            options.append(clause)
+    return tuple(options) if len(options) == 1 else ()
+
+
+def _separate_phrases(hint, body, signals):
+    """Consecutive matching pairs from a single phrase count as one clue."""
+    overlap = signals & topics._cues(body)
+    runs = []
+    start = None
+    for i in range(len(hint)):
+        if hint[i:i + 2] in overlap:
+            if start is None:
+                start = i
+        elif start is not None:
+            runs.append(hint[start:i + 1])
+            start = None
+    return frozenset(run[i:i + 3] for run in runs if any(set(run).isdisjoint(other) for other in runs)
+                     for i in range(len(run) - 2) if run[i:i + 3] in body)
+
+
+def _hint_matches(gateway, hint, groups, seen):
+    """A specific trigram and a separate cue in the same verified excerpt."""
+    signals = query_cues(hint) & (topics._cues(hint) - _FILLER)
+    matches = []
+    for group in groups[:2]:
+        choices = []
+        for p in group["pointers"]:
+            if p["record_id"] in seen:
+                continue
+            quote = _read(gateway, p)
+            shared = _separate_phrases(hint, quote["text"], signals)
+            if shared:
+                choices.append((shared, quote))
+        if choices:
+            matches.append(max(choices, key=lambda item: len(item[0])))
+    for quote, _ in _specific_matches(gateway, matches):
+        yield quote, "clause_match"
+
+
 def _reading_matches(gateway, text, get_groups, index, seen):
     """A reviewed mention limits the search to its own references, even when held."""
     raw = topics._cues(text) - _FILLER
@@ -244,14 +326,19 @@ def _reading_matches(gateway, text, get_groups, index, seen):
                if topic_notice._distinct(topics._cues(text[i:i + 4]) & signals)}
     if not phrases or not comparison_terms(text):
         return
+    original, hints, extra = get_groups()
     matches = []
-    for group in get_groups()[:3]:
+    for group in original[:3]:
         choices = (_read(gateway, p) for p in group["pointers"] if p["record_id"] not in seen)
         best = max(((frozenset(s for s in phrases if s in q["text"]), q) for q in choices),
                    default=None, key=lambda item: len(item[0]))
         if best and best[0]:
             matches.append(best)
-    yield from _specific_matches(gateway, matches)
+    primary = list(_specific_matches(gateway, matches))
+    if primary:
+        yield from primary
+    elif hints and extra:
+        yield from _hint_matches(gateway, hints[0], extra, seen)
 
 
 def _reading_positions(gateway, text, get_groups, index, packet):
@@ -421,7 +508,7 @@ class ManualReadingIndex:
                 return
             if held:
                 def groups():
-                    return self._search().compare_many(text, (), 3)["original"]
+                    return self._search().compare_many(text, (), 3)["original"], (), ()
 
                 cards = _reading_positions(self.gateway, text, groups, index, packet)
                 if cards:
@@ -590,9 +677,20 @@ class EverydayRecall:
                 return result
 
             def groups():
-                if compared is not None:
-                    return compared
-                return self.search.compare_many(text, (), 3)["original"] if self.search else ()
+                if compared is not None or not self.search:
+                    return compared or (), (), ()
+                # Keep manual requests, reviewed references and the original
+                # ranking intact. Only the local dialogue can inspect backups.
+                hints = (_reading_hint(text, result["audit"]["constraints"])
+                         if packet is None and result["audit"].get("constraints") else ())
+                try:
+                    data = self.search.compare_many(text, hints, 3)
+                except _ERRORS:
+                    if not hints:
+                        raise
+                    # Only the optional batch failed. Preserve unassisted lookup.
+                    return self.search.compare_many(text, (), 3)["original"], (), ()
+                return data["original"], hints, data.get("extra", ())
 
             cards = _reading_positions(self.gateway, text, groups, index, packet or result)
             if cards:
@@ -723,7 +821,9 @@ class EverydayRecall:
                     self.chat.clear()
                     return result
                 if (result["reason"] == "reviewed_mention" and not result["audit"].get("relation")
-                        and semantic_notice.LOOK_BACK.search(text) and not _covers_clauses(text, result["quotes"])):
+                        and semantic_notice.LOOK_BACK.search(text)
+                        and (not _covers_clauses(text, result["quotes"])
+                             or not _covers_details(text, result["quotes"], notice.get("topic_span")))):
                     return self._partial(result, "reviewed_missing_detail")
                 return result
             except _ERRORS:
@@ -783,6 +883,8 @@ class EverydayRecall:
                 return _result("quiet")
             outcome = self._review(text, outcome)
             if outcome["quotes"]:
+                if not revisit and not _covers_details(text, outcome["quotes"]):
+                    return self._partial(outcome, "missing_detail")
                 self._last = scope, turn, pointer, 0, text
         elif (reading and allow_reading and outcome["reason"] == "open_originals"
               and outcome["audit"].get("reason_for_hold") in {

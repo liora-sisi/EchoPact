@@ -111,6 +111,55 @@ def test_literal_retry_reopens_one_witness_for_the_full_utterance(stack, monkeyp
     assert send(stack, query, turn=3)["audit"]["reason_for_hold"] == "literal_needs_review"
 
 
+@pytest.mark.parametrize("retry", [False, True])
+@pytest.mark.parametrize("detail", ["墨绿色的", "绿色的", "亚麻布的"])
+def test_unwitnessed_detail_in_one_clause_is_only_a_position(stack, monkeypatch, retry, detail):
+    if retry:
+        raw = stack.gateway.recall(dict(query="折叠雨伞", detail="brief", limit=10), manual=False)
+        monkeypatch.setattr(type(stack.gateway), "recall", lambda self, request, *, manual:
+                            raw if '"' in request["query"] else {"memories": []})
+    host = ActiveDialogue(stack, rehearsal=True)
+    query = f"还记得蓝莓花店的{detail}折叠雨伞吗？"
+    held = host.prepare(query, room="A", branch="one", turn=1)
+    assert ("literal_count" in held["audit"]) == retry
+    assert held["audit"]["reason_for_hold"] == "missing_detail"
+    assert not held["quotes"] and "receipt" not in held and ORIGINAL not in str(held)
+    card, = held["reading_candidates"]
+    assert card["via"] == "partial_context" and "preview" not in card
+    assert stack.gateway.expand(card["expand"])["content"] == ORIGINAL
+    assert not host.prepare("就那个呀", room="A", branch="one", turn=2)["quotes"]
+    supported = host.prepare("还记得蓝莓花店的折叠雨伞吗？", room="A", branch="one", turn=3)
+    assert [q["text"] for q in supported["quotes"]] == [ORIGINAL]
+    assert host.finish(supported["receipt"], delivered=True)
+    assert host.prepare("就那个呀", room="A", branch="one", turn=4)["quotes"] == supported["quotes"]
+
+
+def test_qualifiers_need_the_same_witness_and_actions_can_move(stack, monkeypatch):
+    from backend.mcp.everyday_recall import _covers_details
+    query = "还记得蓝莓花店那把墨绿色折叠雨伞吗？"
+    assert not _covers_details(query, [{"text": "蓝莓花店那把绿色折叠雨伞在柜子里。"},
+                                       {"text": "码头收了一把墨绿色折叠雨伞。"}])
+    assert _covers_details(query, [{"text": "蓝莓花店那把墨绿色折叠雨伞在柜子里。"}])
+    assert _covers_details("我记得写字要坐在窗前。", [{"text": "要坐在窗前写。"}])
+    assert not _covers_details("我记得写字要坐在窗前。", [{"text": "要坐在窗前读。"}])
+    assert not _covers_details("我记得写字要坐在窗前。", [{"text": "要坐在窗前写信。"}])
+    pointer = stack.search.points[0]
+    notice = dict(reason="reviewed_mention", originals=[dict(expand=pointer, role="user")])
+    monkeypatch.setattr(stack.chat, "listen", lambda *args, **kwargs: notice)
+    assert send(stack, query)["audit"]["reason_for_hold"] == "reviewed_missing_detail"
+
+
+def test_naming_a_reviewed_title_does_not_certify_extra_details(pair):
+    chat = EverydayRecall(pair[0])
+    original = send(chat, "我又想起雨伞挂在门口了。")
+    assert [q["text"] for q in original["quotes"]] == ["雨伞挂在门口了。"]
+    assert "topic" not in original and "topic_span" not in original
+    chat.clear()
+    changed = send(chat, "我又想起墨绿色的雨伞挂在门口了。", turn=2)
+    assert changed["audit"]["reason_for_hold"] == "reviewed_missing_detail"
+    assert not changed["quotes"] and not send(chat, "就那个呀", turn=3)["quotes"]
+
+
 def test_partial_reviewed_mention_cannot_seed_a_followup(stack, monkeypatch):
     pointer = stack.search.points[0]
     notice = dict(reason="reviewed_mention", originals=[dict(expand=pointer, role="user")])
@@ -159,6 +208,62 @@ def test_constraints_guide_unmodified_local_reading_only(stack, monkeypatch, que
     assert not host.prepare("就那个呀", room="A", branch="a", turn=2)["quotes"]
     set_owner("fiction-5", "agt-peer", actor="test", db_path=stack.gateway.db_path)
     assert "reading_candidates" not in host.prepare(query, room="A", branch="a", turn=3)
+
+
+def test_long_turn_keeps_full_query_and_only_adds_a_verified_reading_position(stack, monkeypatch):
+    gateway = stack.gateway
+    body = "画画用的那只纸风车在这儿。"
+    add_row(Path(gateway.db_path), 6, body, role="user")
+    add_row(Path(gateway.db_path), 7, "那只纸风车在这儿。", role="user")
+    clause = "上次画画时转动纸风车"
+    text = f"整理书桌翻出来一盒水彩笔，{clause}，窗外的树叶也在跟着转。"
+    extra = Search(gateway, "fiction-6").compare_many("", (), 3)["original"]
+    calls = []
+
+    def compare(query, hints, limit):
+        calls.append((query, hints))
+        return dict(original=[], extra=extra if hints else [])
+
+    monkeypatch.setattr(stack.search, "compare_many", compare)
+    host = ActiveDialogue(stack, rehearsal=True)
+    decision = host.prepare(text, room="A", branch="one", turn=1)
+    assert calls == [(text, (clause,))]
+    assert not decision["quotes"] and "receipt" not in decision and body not in str(decision)
+    link, = decision["reading_candidates"]
+    assert link["via"] == "clause_match" and gateway.expand(link["expand"])["content"] == body
+    assert not host.prepare("就那个呀", room="A", branch="one", turn=2)["quotes"]
+    # The isolated covering phrase cannot absorb an independent constraint.
+    for i, prefix in enumerate(("其实我没去，", "你说过，", "还有上次的另一件事，"), 3):
+        assert "reading_candidates" not in host.prepare(prefix + text, room="A", branch="one", turn=i)
+        assert calls[-1] == (prefix + text, ())
+    extra[:] = Search(gateway, "fiction-7").compare_many("", (), 3)["original"]
+    assert "reading_candidates" not in send(stack, text, turn=7)
+    extra[:] = Search(gateway, "fiction-6").compare_many("", (), 3)["original"]
+    set_owner("fiction-6", "agt-peer", actor="test", db_path=gateway.db_path)
+    assert "reading_candidates" not in send(stack, text, turn=8)
+
+
+def test_long_turn_never_spends_a_primary_slot_or_counts_one_continuous_phrase_twice(stack, monkeypatch):
+    gateway = stack.gateway
+    add_row(Path(gateway.db_path), 6, "北岸公园里，风筝挂在树上。", role="user")
+    extra = Search(gateway, "fiction-6").compare_many("", (), 3)["original"]
+    first = stack.search.compare_many("", (), 3)["original"]
+    query = "小城漫长的雨季结束了，上次路过北岸公园放风筝，蓝莓花店那边也是好天气。"
+    calls = []
+
+    def compare(text, hints, limit):
+        calls.append(hints)
+        if hints and len(calls) > 1:
+            raise ValueError("optional lane unavailable")
+        return dict(original=first, extra=extra)
+
+    monkeypatch.setattr(stack.search, "compare_many", compare)
+    for turn in (1, 2):
+        link, = send(stack, query, turn)["reading_candidates"]
+        assert link["via"] == "wording_match" and link["expand"]["record_id"] == "fiction-5"
+    assert calls == [("上次路过北岸公园放风筝",)] * 2 + [()]
+    monkeypatch.setattr(stack.search, "compare_many", lambda *args: dict(original=[], extra=extra))
+    assert "reading_candidates" not in send(stack, query.replace("放风筝", "去散步"), turn=3)
 
 
 def test_constrained_reading_does_not_cross_model_or_host_boundary(stack, monkeypatch):
