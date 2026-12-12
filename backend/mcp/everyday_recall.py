@@ -10,12 +10,13 @@ import re
 import sqlite3
 
 from backend.memory import evidence_selector, linked_reply, reviewed_topics as topics
+from backend.memory.summary_correction_cues import locate as correction_cue
 from backend.memory.summary_redaction import check_visible
 from backend.memory.summary_window_trial import SECRET_MARKER
 from backend.memory.passage_caretaker import question_guard
 from backend.memory.quote_window import query_cues, starts_correction
-from backend.memory.identity import all_visible_rowids, visible_record_rowids_query
-from backend.memory.records_v1 import _connect_readonly, _focused_query_segments
+from backend.memory.identity import all_visible_rowids, can_read_record, visible_record_rowids_query
+from backend.memory.records_v1 import _connect_readonly, _content_phase, _focused_query_segments
 from backend.memory.query_caretaker import assess_question, validate_question
 from backend.memory.recent_handoff import DEMONSTRATIVE, FORGOT, LOOK_BACK
 from backend.memory.dialogue_reference import NO_LOOKUP, is_aside, reference
@@ -23,7 +24,7 @@ from backend.memory.semantic_passages import LOCAL_VECTOR_MIB, PassageSearch, ca
 from . import brief_dialogue as dialogue, semantic_notice, speaker_trace, topic_notice
 from .story_trail import add_story_trail, adjacent_correction, story_topic
 from .delivery import DeliveryScope
-from .recall_packets import _fits_brief
+from .recall_packets import _fits_brief, has_locator
 
 
 MAX_QUOTES = 3
@@ -312,7 +313,7 @@ def _reading_hint(text, reasons):
     return tuple(options) if len(options) == 1 else ()
 
 
-def _separate_phrases(hint, body, signals):
+def _separate_phrases(hint, body, signals, width=3):
     """Consecutive matching pairs from a single phrase count as one clue."""
     overlap = signals & topics._cues(body)
     runs = []
@@ -324,8 +325,8 @@ def _separate_phrases(hint, body, signals):
         elif start is not None:
             runs.append(hint[start:i + 1])
             start = None
-    return frozenset(run[i:i + 3] for run in runs if any(set(run).isdisjoint(other) for other in runs)
-                     for i in range(len(run) - 2) if run[i:i + 3] in body)
+    return frozenset(run[i:i + width] for run in runs if any(set(run).isdisjoint(other) for other in runs)
+                     for i in range(len(run) - width + 1) if run[i:i + width] in body)
 
 
 def _hint_matches(gateway, hint, groups, seen):
@@ -424,11 +425,8 @@ def _unfinished_phrase(text, passage):
     return (phrase, details) if details else None
 
 
-def _complete_position(gateway, text, first, index):
+def _complete_position(gateway, anchor, first, index):
     """Spend one spare reading slot, never a second embedding or a delivery."""
-    anchor = _unfinished_phrase(text, first["text"])
-    if not anchor:
-        return None
     phrase, details = anchor
     packet = gateway.recall(dict(query=f'"{phrase}"', detail="brief", limit=10,
                                  include_projection=False), manual=False)
@@ -451,7 +449,108 @@ def _complete_position(gateway, text, first, index):
     return None
 
 
-def _reading_positions(gateway, text, get_groups, index, packet):
+def _checked_exchange(conn, gateway, point, index):
+    """Include the next prompt in the veto, never in the matching words."""
+    rows = linked_reply.with_responses(conn, gateway, point)
+    if (not rows or rows[0]["phase"] not in (None, "final_answer")
+            or any(correction_cue(r["content"], r["role"])[0] is not None
+                   or speaker_trace.wording(r["content"]) == "dispute_or_revision" for r in rows)):
+        return ()
+    if index and not topic_notice.qualifies(index, [
+            dict(record_id=r["record_id"], offset=0, length=len(r["content"])) for r in rows]):
+        return ()
+    return rows
+
+
+def _exchanged_words(conn, gateway, point, role, first, index):
+    """Verify that the other speaker used the words on this exact path."""
+    rows = _checked_exchange(conn, gateway, point, index)
+    if not rows:
+        return ""
+    if first:
+        # A whole-message hit may be in the very next exchange. Require
+        # an identical connecting prompt on every branch, not a similar title.
+        other = _checked_exchange(conn, gateway, first["expand"], index)
+        if not other or rows[0] not in other and other[0] not in rows:
+            return ""
+    parts = []
+    for i, row in enumerate(rows):
+        if i and row["role"] == "user":
+            break
+        if row["role"] != role and row["phase"] in (None, "final_answer"):
+            parts.append(row["content"])
+    return "\n".join(parts)
+
+
+def _wording_position(gateway, text, index, seen, first):
+    """Use a spare slot for an intact original that the whole-message vector missed.
+
+    The full utterance has already set the constraints. One retrospective
+    sentence can supply search terms, never a new question or permission.
+    With no vector corroboration require two contiguous trigrams AND a
+    separate detail, together in a single short, unquoted source. Its
+    counterpart has to contain the same words in that very exchange.
+    """
+    if speaker_trace.action_claim(text) or _mentions_title(index, topics._cues(text) - _FILLER):
+        return
+    references = [s[m.end():] for s in re.split(r"[。！？!?；;]", text)
+                  if (m := LOOK_BACK.search(s) or semantic_notice.LOOK_BACK.search(s) or FORGOT.search(s))]
+    if len(references) != 1 or correction_cue(text, "user")[0] is not None:
+        return
+    sentence, = references
+    if len(sentence.strip()) < 8 or "negation_or_revision" in assess_question(sentence, None)["reasons"]:
+        return
+    signals = (query_cues(sentence) & topics._cues(sentence)) - _FILLER - topic_notice._SOCIAL
+    phrases = _separate_phrases(sentence, sentence, signals, width=6)
+    if first:
+        phrases = {term for term in phrases if term in first["text"]}
+    if not phrases:
+        return
+    expression = " OR ".join('"' + term.replace('"', '""') + '"' for term in sorted(phrases))
+    match = None
+    with closing(_connect_readonly(gateway.db_path)) as conn:
+        conn.execute("BEGIN")
+        keys = conn.execute("SELECT rowid FROM records_v1_fts WHERE records_v1_fts MATCH ?", (expression,))
+        inspected = 0
+        for key, in keys:
+            if not can_read_record(conn, gateway.agent_id, key):
+                continue
+            inspected += 1
+            if inspected > 24:
+                return  # Do not rank a truncated pool or trawl common expressions.
+            row = conn.execute("SELECT * FROM records_v1 WHERE id=? AND length(content) BETWEEN 1 AND ?",
+                               (key, MAX_TEXT)).fetchone()
+            if (not row or row["role"] not in ("user", "assistant") or row["conflict_group_id"]
+                    or _content_phase(row["source_kind"], row["source_ref"]) not in (None, "final_answer")
+                    or first and (row["source_kind"] != first["source"] or row["role"] == first["role"])):
+                continue
+            body = row["content"]
+            shared = phrases.intersection(_separate_phrases(sentence, body, signals, width=6))
+            if (not shared or speaker_trace.wording(body) in
+                    ("reported_or_quoted", "dispute_or_revision", "question_or_condition")):
+                continue
+            if match or row["record_id"] in seen or not has_locator(dict(row)):
+                return
+            match = row
+            point = dict(record_id=row["record_id"], expected_content_sha256=row["content_sha256"],
+                         offset=0, length=len(body))
+            counterpart = _exchanged_words(conn, gateway, point, row["role"], first, index)
+            both = signals & topics._cues(counterpart)
+            if not any(term in counterpart for term in shared & _separate_phrases(sentence, body, both, width=6)):
+                return
+    if not match:
+        return
+    quote = _read(gateway, point, match["role"])
+    if (quote["excerpt"] or quote["text"] != match["content"] or quote["source"] != match["source_kind"]
+            or speaker_trace.disputed_reply(gateway, quote) is not None):
+        return
+    rank = 2 if first else 1
+    parts = _reading_group(gateway, point, quote, rank, "literal_detail", index)
+    if len(parts) == 1 and "possible_correction" not in parts[0]:
+        return _link(quote, quote["source"], "literal_detail", rank)
+
+
+def _reading_positions(gateway, text, get_groups, index, packet, *, constraints=()):
     seen = _listed_ids(packet) if "memories" in packet else set()
     cards = []
     first = None
@@ -470,16 +569,21 @@ def _reading_positions(gateway, text, get_groups, index, packet):
             seen.add(link["expand"]["record_id"])
         if len(cards) >= 2:
             break
-    if not cards or not _fits_brief({**packet, "reading_candidates": cards}):
+    if cards and not _fits_brief({**packet, "reading_candidates": cards}):
         return []
-    if (first and len(cards) == 1 and "possible_correction" not in cards[0]
-            and packet.get("audit", {}).get("reason_for_hold") == "scoped_question"):
+    if not cards or (first and len(cards) == 1 and "possible_correction" not in cards[0]):
         try:
-            extra = _complete_position(gateway, text, first, index)
+            extra = None
+            anchor = (first and packet.get("audit", {}).get("reason_for_hold") == "scoped_question"
+                      and _unfinished_phrase(text, first["text"]))
+            if anchor:
+                extra = _complete_position(gateway, anchor, first, index)
+            elif constraints and not set(constraints) - {"negation_or_revision", "order_or_count"}:
+                extra = _wording_position(gateway, text, index, seen, first)
             if extra and _fits_brief({**packet, "reading_candidates": [*cards, extra]}):
                 cards.append(extra)
         except _ERRORS:
-            pass  # This optional lookup must not erase the original position.
+            pass  # A broken supplement never erases an existing position.
     return cards
 
 
@@ -633,7 +737,7 @@ class ManualReadingIndex:
                 def groups():
                     return self._search().compare_many(text, (), 3)["original"], (), ()
 
-                cards = _reading_positions(self.gateway, text, groups, index, packet)
+                cards = _reading_positions(self.gateway, text, groups, index, packet, constraints=guard["reasons"])
                 if cards:
                     packet["reading_candidates"] = cards
                 return
@@ -815,7 +919,8 @@ class EverydayRecall:
                     return self.search.compare_many(text, (), 3)["original"], (), ()
                 return data["original"], hints, data.get("extra", ())
 
-            cards = _reading_positions(self.gateway, text, groups, index, packet or result)
+            cards = _reading_positions(self.gateway, text, groups, index, packet or result,
+                                       constraints=result["audit"].get("constraints", ()))
             if cards:
                 result["reading_candidates"] = cards
         except _ERRORS:
