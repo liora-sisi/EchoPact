@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import argparse
-from collections import Counter
+from collections import Counter, defaultdict
 from contextlib import nullcontext
 from decimal import Decimal
 from itertools import groupby
@@ -110,22 +110,36 @@ def _count(view, past, cases):
     return rows, tasks, len(old.keys() - current.keys())
 
 
-def _fold_bounds(tree, *, view=None, edition=trial.EDITION):
+def _fold_bounds(tree, *, view=None, edition=trial.EDITION, legacy_forks=False):
     """Inclusive positions of each exchange with visible process text, per source branch."""
-    bounds = {}
+    turns, folded = defaultdict(list), set()
     for bid, path in tree.paths.items():
         start = 0
         while start < len(path):
             end = start + 1
             while end < len(path) and path[end]["role"] == "assistant":
                 end += 1
-            if (path[start]["role"] == "user" and
-                    any(tree.identities[r["record_id"]][4] in trial.PROCESS_PHASES for r in path[start:end])):
-                # Keep a trailing aside local until the response has a confirmed ending.
-                complete = trial.ends_in_body(path[start:end], branch.SOURCE, edition=edition, view=view)
-                for pos in range(start, end):
-                    bounds[bid, pos] = (start, end - 1) if complete else (-1, end - 1)
+            if path[start]["role"] == "user":
+                rid = path[start]["record_id"]
+                # Old v2 previews grouped each path separately. Replay only.
+                key = (bid, rid) if legacy_forks else rid
+                turns[key].append((bid, start, end))
+                if any(tree.identities[r["record_id"]][4] in trial.PROCESS_PHASES for r in path[start:end]):
+                    folded.add(key)
             start = end
+    bounds = {}
+    for key in folded:
+        # The tree has one parent per record. Equal end IDs therefore mean the
+        # whole exchange is shared. A fork inside it cannot fit one branch scope,
+        # even when the representative path alone has a complete, plain reply.
+        spans = turns[key]
+        endings = {tree.paths[bid][end - 1]["record_id"] for bid, _, end in spans}
+        bid, start, end = spans[0]
+        complete = len(endings) == 1 and trial.ends_in_body(
+            tree.paths[bid][start:end], branch.SOURCE, edition=edition, view=view)
+        for bid, start, end in spans:
+            for pos in range(start, end):
+                bounds[bid, pos] = (start if complete else -1, end - 1)
     return bounds
 
 
@@ -172,7 +186,8 @@ def _split(view, key, tree, rows, revision, holds, *, edition=trial.EDITION, bou
         yield plan, manifests
 
 
-def _select(view, tasks, limit, groups, *, skip_short=False, edition=trial.EDITION, whole_turns=True):
+def _select(view, tasks, limit, groups, *, skip_short=False, edition=trial.EDITION, whole_turns=True,
+            legacy_forks=False):
     staged = []
     for group in groups:
         for row, fresh, occupied in tasks:
@@ -192,7 +207,8 @@ def _select(view, tasks, limit, groups, *, skip_short=False, edition=trial.EDITI
             if len(wanted) != row[group]["pending"]:
                 raise SummaryError("summary_inventory_mismatch")
             revision = tree.revision()
-            bounds = _fold_bounds(tree, view=view, edition=edition) if whole_turns and edition in sparse.EDITIONS else None
+            bounds = (_fold_bounds(tree, view=view, edition=edition, legacy_forks=legacy_forks)
+                      if whole_turns and edition in sparse.EDITIONS else None)
             holds = row.setdefault("exceptions", [])
             for _, path in branch._segments(tree, wanted):
                 pos = 0
@@ -285,6 +301,7 @@ def preview_slice(gateway, cabinet, digest, *, start, budget, expected_batch=Non
         raise SummaryError("archive_preview_changed")
     cases = batch.windows(cabinet, gateway.agent_id)
     remaining, staged, stop = budget, [], start
+    replan_required = False
     with trial.room_snapshot(gateway) as view:
         inventory = room._inventory(view)
         for entry in preview["rooms"][start:]:
@@ -303,10 +320,17 @@ def preview_slice(gateway, cabinet, digest, *, start, budget, expected_batch=Non
             pending = entry["total"] - len(occupied)
             row = dict(room=key, history=dict(pending=pending))
             plans = _select(view, [(row, None, occupied)], pending, ("history",),
-                            skip_short=True, edition=preview["edition"],
-                            whole_turns=preview["schema"] == "echo-summary-archive-preview-v2")
+                            skip_short=True, edition=preview["edition"])
             if batch.describe(gateway.agent_id, plans) != info:
-                raise SummaryError("archive_scope_changed")
+                # Only an exact replay of the pinned selection can explain a
+                # legacy difference. Never freeze a slice containing one.
+                row = dict(room=key, history=dict(pending=pending))
+                plans = _select(view, [(row, None, occupied)], pending, ("history",),
+                                skip_short=True, edition=preview["edition"], legacy_forks=True,
+                                whole_turns=preview["schema"] == "echo-summary-archive-preview-v2")
+                if batch.describe(gateway.agent_id, plans) != info:
+                    raise SummaryError("archive_scope_changed")
+                replan_required = True
             staged.extend(plans)
             remaining -= amount
             stop += 1
@@ -318,10 +342,15 @@ def preview_slice(gateway, cabinet, digest, *, start, budget, expected_batch=Non
     if expected_batch is not None:
         if stamp != expected_batch:
             raise SummaryError("archive_slice_changed")
+        if replan_required:
+            raise SummaryError("archive_replan_required")
         if batch.freeze(cabinet, gateway.agent_id, staged) != stamp:
             raise SummaryError("summary_batch_changed")
-    return dict(preview=digest, start=start, next_start=stop, batch=stamp, frozen=expected_batch is not None,
-                selection={k: selection[k] for k in ("rooms", "records", "windows", "chars", "reserved_usd")})
+    result = dict(preview=digest, start=start, next_start=stop, batch=stamp, frozen=expected_batch is not None,
+                  selection={k: selection[k] for k in ("rooms", "records", "windows", "chars", "reserved_usd")})
+    if replan_required:
+        result["replan_required"] = True
+    return result
 
 
 def whole_room(gateway, cabinet, key, *, edition=trial.EDITION, expected_batch=None):
