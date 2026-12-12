@@ -30,6 +30,7 @@ async function exercise(model) {
       // The host must have reconstructed exactly the approved base. Hand only
       // the prechecked augmented copy to the offline stand-in.
       assert.deepEqual(request, approved.base);
+      assert.equal(request.model, model);
       assert.equal(approved.outgoing.model, request.model);
       assert.deepEqual(content(approved.outgoing).echo_evidence, approved.quotes);
       calls++;
@@ -165,6 +166,9 @@ async function exercise(model) {
 }
 
 try {
+  // The catalogue is the host's. Exercise every entry, including switching
+  // away from it, without freezing the number of models on a particular day.
+  assert(new Set(ROOM_MODELS).size >= 2);
+  assert.equal(new Set(ROOM_MODELS).size, ROOM_MODELS.length);
   for (const model of ROOM_MODELS) await exercise(model);
-  assert.equal(ROOM_MODELS.length, 3);
 } finally { inbox.close(); process.stdin.unref?.(); }

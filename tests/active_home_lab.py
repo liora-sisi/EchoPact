@@ -81,10 +81,14 @@ const {chatView,requestFor,MAX_BYTES,ROOM_MODELS}=await import(process.argv[1]);
 const {q,offer}=JSON.parse(readFileSync(0,'utf8'));
 const bundle=offer.quotes.map(({role,text,recorded_at},n)=>({ref:n+1,role,quote:text,recorded_at,verified:false}));
 assert.equal(bundle.length,3);
+const formats=new Set();
 for(const model of ROOM_MODELS){
  const settings={model,instructions:'Synthetic lab',query:q,transcript:[],context:{limit:2,profile:''},recent:true};
  const view=chatView(settings);
  const request=requestFor(view);
+ assert.equal(request.model,model);
+ assert.notEqual(Array.isArray(request.input),Array.isArray(request.messages));
+ formats.add(Array.isArray(request.input)?'input':'messages');
  const messages=request.input??request.messages;
  const user=messages.at(-1);
  assert.equal(user.role,'user');
@@ -112,7 +116,8 @@ for(const model of ROOM_MODELS){
  assert(!(result.instructions??result.messages[0].content).includes(bundle[0].quote));
  assert.equal(attach(request,Buffer.byteLength(JSON.stringify(request))),request);
 }
-console.log(ROOM_MODELS.length);
+assert.deepEqual(formats,new Set(['input','messages']));
+console.log(JSON.stringify(ROOM_MODELS));
 """
     pending=[]
     def lines():
@@ -122,6 +127,7 @@ console.log(ROOM_MODELS.length);
                 yield json.dumps(dict(receipt=pending[-1]["receipt"],room="demo",branch="a",turn=n))
                 yield json.dumps(pending.pop())
     pipe=host_lines(reader,lines())
+    tested_models = None
     for ok in (False, True):
         ticket=next(pipe)
         assert set(ticket)=={"receipt","needs_target"}
@@ -132,6 +138,10 @@ console.log(ROOM_MODELS.length);
         run=subprocess.run(["node","--permission","--allow-fs-read="+str(module),"--input-type=module","-e",program,module.as_uri()],
                            input=json.dumps(dict(offer=offer,q=question)),capture_output=True,text=True,timeout=12)
         assert run.returncode==0,run.stderr[:450]
-        assert run.stdout.strip()=="3"
+        models = json.loads(run.stdout)
+        assert len(models) == len(set(models)) >= 2
+        if tested_models is not None:
+            assert set(models) == tested_models
+        tested_models = set(models)
         assert next(pipe)=={"accepted":True}
     assert next(pipe)["audit"]["reason_for_hold"]=="already_delivered"
