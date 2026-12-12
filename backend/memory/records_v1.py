@@ -3436,7 +3436,7 @@ def _judge_shared_event_window(
 
     event_rows.sort(
         key=lambda row: (
-            row["created_at"],
+            row["created_at"].rstrip("Z"),
             row["context_position"]
             if "context_position" in row.keys()
             and row["context_position"] is not None
@@ -3980,7 +3980,7 @@ def _bundle_supporting_phases(
             candidates,
             key=lambda item: (
                 item[0],
-                str(item[1].get("created_at") or ""),
+                str(item[1].get("created_at") or "").rstrip("Z"),
                 str(item[1].get("record_id") or ""),
             ),
         )
@@ -4010,7 +4010,7 @@ def _bundle_supporting_phases(
         if supporting:
             supporting.sort(
                 key=lambda item: (
-                    str(item.get("created_at") or ""),
+                    str(item.get("created_at") or "").rstrip("Z"),
                     str(item.get("record_id") or ""),
                 )
             )
@@ -4085,7 +4085,7 @@ def recall_records(
     if (
         normalized_created_at_start
         and normalized_created_at_end
-        and normalized_created_at_start >= normalized_created_at_end
+        and normalized_created_at_start.rstrip("Z") >= normalized_created_at_end.rstrip("Z")
     ):
         raise ValueError(
             "created_at_start must be earlier than created_at_end_exclusive"
@@ -4122,17 +4122,14 @@ def recall_records(
             # Trigram MATCH can fold case. Verify the exact spelling before LIMIT.
             scope_where += "\nAND instr(r.content, ?) > 0"
             scope_params.append(query)
-        # UTC text has optional fractional seconds. ".123Z" sorts before "Z"
-        # within the same second, so compare against a fixed-width boundary.
-        def boundary(value):
-            return value if "." in value else value[:-1] + ".000000Z"
-
-        if normalized_created_at_start:
-            scope_where += "\nAND r.created_at >= ?"
-            scope_params.append(boundary(normalized_created_at_start))
-        if normalized_created_at_end:
-            scope_where += "\nAND r.created_at < ?"
-            scope_params.append(boundary(normalized_created_at_end))
+        # A whole-second prefix sorts before both ".123456Z" and "Z".
+        # Keep indexed range scans for calendar queries. Only fractional
+        # bounds need to strip the suffix from the stored time as well.
+        for op, value in ((">=", normalized_created_at_start), ("<", normalized_created_at_end)):
+            if value:
+                column = "rtrim(r.created_at, 'Z')" if "." in value else "r.created_at"
+                scope_where += f"\nAND {column} {op} ?"
+                scope_params.append(value.rstrip("Z"))
         conn.execute("PRAGMA query_only = ON")
         query_plan = _recall_query_plan(query)
         content_phase_priority_sql = _content_phase_priority_sql(
@@ -4155,7 +4152,7 @@ def recall_records(
                 WHERE records_v1_fts MATCH ?
                 {scope_where}
                 ORDER BY lexical_rank ASC, {content_phase_priority_sql} DESC,
-                         r.created_at {date_direction}
+                         rtrim(r.created_at, 'Z') {date_direction}
                 LIMIT ?
                 """,
                 [expression] + scope_params + [sql_result_limit],
@@ -4176,7 +4173,7 @@ def recall_records(
                 WHERE ({where_sql})
                 {scope_where}
                 ORDER BY lexical_rank DESC, {content_phase_priority_sql} DESC,
-                         r.created_at {date_direction}
+                         rtrim(r.created_at, 'Z') {date_direction}
                 LIMIT ?
                 """,
                 list(patterns)
@@ -4205,7 +4202,7 @@ def recall_records(
                 return conn.execute(
                     f"""
                     WITH slots AS (
-                        SELECT r.id, r.source_kind, r.conversation_id, r.created_at, r.role,
+                        SELECT r.id, r.source_kind, r.conversation_id, rtrim(r.created_at, 'Z') AS created_at, r.role,
                                ((CAST(substr(r.created_at,12,2) AS INTEGER)+8)%24)/6 AS period,
                                CASE WHEN r.role='user' AND length(trim(r.content)) >= 10
                                     THEN 3 ELSE {content_phase_priority_sql} END AS phase,
@@ -4242,7 +4239,7 @@ def recall_records(
                                PARTITION BY r.conversation_id
                                ORDER BY {content_phase_priority_sql} DESC,
                                         length(r.content) DESC,
-                                        r.created_at ASC,
+                                        rtrim(r.created_at, 'Z') ASC,
                                         r.id ASC
                            ) AS overview_round
                     FROM records_v1 AS r
@@ -4251,7 +4248,7 @@ def recall_records(
                 )
                 SELECT *
                 FROM overview_rows
-                ORDER BY overview_round ASC, created_at ASC, id ASC
+                ORDER BY overview_round ASC, rtrim(created_at, 'Z') ASC, id ASC
                 LIMIT ?
                 """,
                 scope_params + [sql_result_limit],
@@ -4347,28 +4344,28 @@ def recall_records(
                 order_sql = (
                     "lexical_rank DESC, "
                     f"{content_phase_priority_sql} DESC, "
-                    "r.created_at ASC, length(r.content) ASC"
+                    "rtrim(r.created_at, 'Z') ASC, length(r.content) ASC"
                 )
             elif query_plan.prefer_oldest:
                 order_sql = (
-                    "r.created_at ASC, lexical_rank DESC, "
+                    "rtrim(r.created_at, 'Z') ASC, lexical_rank DESC, "
                     f"{content_phase_priority_sql} DESC, length(r.content) ASC"
                 )
             elif query_plan.prefer_latest:
                 order_sql = (
-                    "r.created_at DESC, lexical_rank DESC, "
+                    "rtrim(r.created_at, 'Z') DESC, lexical_rank DESC, "
                     f"{content_phase_priority_sql} DESC, length(r.content) ASC"
                 )
             elif prefer_compact:
                 order_sql = (
                     "length(r.content) ASC, lexical_rank DESC, "
-                    f"{content_phase_priority_sql} DESC, r.created_at DESC"
+                    f"{content_phase_priority_sql} DESC, rtrim(r.created_at, 'Z') DESC"
                 )
             else:
                 order_sql = (
                     "lexical_rank DESC, "
                     f"{content_phase_priority_sql} DESC, "
-                    "length(r.content) ASC, r.created_at DESC"
+                    "length(r.content) ASC, rtrim(r.created_at, 'Z') DESC"
                 )
             return conn.execute(
                 f"""
@@ -4419,7 +4416,7 @@ def recall_records(
                 FROM records_v1 AS r
                 WHERE ({score_sql}) >= ?
                 {scope_where}
-                ORDER BY r.created_at ASC, lexical_rank DESC,
+                ORDER BY rtrim(r.created_at, 'Z') ASC, lexical_rank DESC,
                          length(r.content) ASC, r.id ASC
                 LIMIT ?
                 """,
@@ -4461,7 +4458,7 @@ def recall_records(
                         WHERE records_v1_fts MATCH ?
                           AND ({dyadic_where})
                         {scope_where}
-                        ORDER BY r.created_at ASC, r.id ASC
+                        ORDER BY rtrim(r.created_at, 'Z') ASC, r.id ASC
                         LIMIT ?
                         """,
                         [anchor_expression]
@@ -4494,7 +4491,7 @@ def recall_records(
                     WHERE ({dyadic_where})
                       AND ({anchor_where})
                     {scope_where}
-                    ORDER BY r.created_at ASC, r.id ASC
+                    ORDER BY rtrim(r.created_at, 'Z') ASC, r.id ASC
                     LIMIT ?
                     """,
                     dyadic_patterns
@@ -4516,7 +4513,7 @@ def recall_records(
                         JOIN records_v1 AS r ON r.id = records_v1_fts.rowid
                         WHERE records_v1_fts MATCH ?
                         {scope_where}
-                        ORDER BY r.created_at ASC, r.id ASC
+                        ORDER BY rtrim(r.created_at, 'Z') ASC, r.id ASC
                         LIMIT ?
                         """,
                         [anchor_expression] + scope_params + [fetch_limit],
@@ -4542,7 +4539,7 @@ def recall_records(
                     FROM records_v1 AS r
                     WHERE ({where_sql})
                     {scope_where}
-                    ORDER BY r.created_at ASC, r.id ASC
+                    ORDER BY rtrim(r.created_at, 'Z') ASC, r.id ASC
                     LIMIT ?
                     """,
                     patterns + scope_params + [fetch_limit],
@@ -4557,7 +4554,7 @@ def recall_records(
 
             prioritized_ordered = sorted(
                 prioritized.values(),
-                key=lambda row: (row["created_at"], row["id"]),
+                key=lambda row: (row["created_at"].rstrip("Z"), row["id"]),
             )
             remaining = MAX_SHARED_EVENT_CANDIDATES - len(prioritized_ordered)
             filler_ordered = sorted(
@@ -4566,7 +4563,7 @@ def recall_records(
                     for row_id, row in discovered.items()
                     if row_id not in prioritized
                 ),
-                key=lambda row: (row["created_at"], row["id"]),
+                key=lambda row: (row["created_at"].rstrip("Z"), row["id"]),
             )
             if remaining < 0 or len(filler_ordered) > max(remaining, 0):
                 truncated = True

@@ -97,6 +97,27 @@ def test_whole_and_fractional_seconds_use_chronological_order(later, patch_after
     assert coverage["coverage_gap"] is patch_after
 
 
+@pytest.mark.parametrize("query", ["青瓷封面", "青瓷"])
+def test_half_open_intervals_and_tied_hits_use_exact_utc_instants(later, query):
+    at = _stamp(4)
+    after = at[:-1] + ".000001Z"
+    load(later, row(0, "青瓷封面", clock=at), row(1, "青瓷封面", clock=after))
+
+    def hits(start=None, end=None, *, overview=False, limit=2):
+        packet = recall_records(query, db_path=later.db_path, agent_id=later.agent_id, limit=limit,
+                                read_only=True, created_at_start=start, created_at_end_exclusive=end,
+                                calendar_overview=overview)
+        return [r["record_id"] for r in packet["memories"]]
+
+    assert hits(at, after) == hits(end=after) == ["new-0"]
+    assert hits("2040-04-08T13:00:04.000001+08:00", _stamp(5)) == ["new-1"]
+    assert hits(after) == ["new-1"]
+    assert hits(_stamp(3), _stamp(5), overview=True) == ["new-0", "new-1"]
+    assert hits(limit=1) == ["new-1"]
+    with pytest.raises(ValueError, match="earlier"):
+        hits(after, at)
+
+
 @pytest.mark.parametrize("query,mode", [("青瓷封面", "sqlite_fts5"), ("青瓷", "sqlite_like")])
 def test_hidden_hits_cannot_displace_a_visible_hit_or_enter_its_context(later, query, mode):
     db = later.db_path
