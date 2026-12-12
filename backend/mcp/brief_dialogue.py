@@ -170,7 +170,7 @@ class BriefDialogue:
             return None
         return scope, prior
 
-    def listen(self, text, *, room, branch, turn, suppress_repeat=True):
+    def listen(self, text, *, room, branch, turn, suppress_repeat=True, allow_reading=False):
         """Optional conversational turn. Return pointers only. Use ask for deliberate searches."""
         state = self._begin(text, room, branch, turn)
         if not state or not self._gateway.reviewed_topic_index or len(text) > MAX_CHARS:
@@ -206,6 +206,9 @@ class BriefDialogue:
             if not found:
                 return None
             index, hint, paired = found
+            if hint.get("use") == "manual_reading_only":
+                # No anchor, follow-up or cooldown for an unopened reading list.
+                return hint if allow_reading and _fits_brief(hint) else None
             anchor = (_Anchor(*paired, frozenset(), tuple(deepcopy(hint["originals"]))) if paired
                       else _anchor(index, text, hint))
             if not anchor:

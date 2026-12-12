@@ -8,6 +8,9 @@ import sqlite3
 import pytest
 
 from backend.mcp.brief_dialogue import BriefDialogue
+from backend.mcp.active_dialogue import ActiveDialogue
+from backend.mcp.delivery import DeliveryScope
+from backend.mcp.everyday_recall import EverydayRecall, MAX_TEXT
 from backend.mcp.readonly_server import ReadonlyGateway
 from backend.mcp.semantic_notice import ReviewedExchanges
 from backend.memory import reviewed_topics as topics
@@ -53,27 +56,100 @@ def _catalog(db, index):
 
 @pytest.fixture
 def shelf(tmp_path):
+    return make_shelf(tmp_path, BODIES)
+
+
+def make_shelf(tmp_path, bodies):
     db = tmp_path / "archive.db"
     register_agent("agt-owner", "Owner", actor="test", db_path=str(db))
     register_agent("agt-peer", "Peer", actor="test", db_path=str(db))
-    for i, text in enumerate(BODIES):
+    for i, text in enumerate(bodies):
         add_row(db, i, text, role="user" if i in (0, 4) else "assistant",
                 phase="thoughts" if i == 2 else "final_answer")
     with closing(_connect_readonly(str(db))) as conn:
         scope = ("fiction-branch", "fiction-room", "chatgpt-official-export-v1")
         digest = topics.branch_fingerprint(conn, scope)
-    spans = [[i, 0, len(text)] for i, text in enumerate(BODIES)]
-    first = [*spans[:3], [3, 0, 240], [3, 240, len(BODIES[3]) - 240]]
+    spans = [[i, 0, len(text)] for i, text in enumerate(bodies)]
+    size = len(bodies[3])
+    first = spans[:3] + [[3, start, min(240, size - start)] for start in range(0, size, 240)]
     events = [dict(topic=NAME, spans=first), dict(topic="重复标题", spans=first),
               dict(topic="沿河散步", spans=spans[4:])]
-    window = dict(branch=scope[0], room=scope[1], source=scope[2], start=0, count=len(BODIES),
-                  members=[[f"fiction-{i}", hashlib.sha256(s.encode()).hexdigest()] for i, s in enumerate(BODIES)],
+    window = dict(branch=scope[0], room=scope[1], source=scope[2], start=0, count=len(bodies),
+                  members=[[f"fiction-{i}", hashlib.sha256(s.encode()).hexdigest()] for i, s in enumerate(bodies)],
                   events=events, branch_sha256=digest)
     return _catalog(db, dict(windows=[window], principal="agt-owner", schema=topics.SCHEMA))
 
 
 def listen(chat, text=MEMORY, turn=1, room="room", branch="branch"):
     return chat.listen(text, room=room, branch=branch, turn=turn)
+
+
+@pytest.fixture
+def split_shelf(tmp_path, request):
+    # The reply crosses a vector chunk, but is fully cited in consecutive spans.
+    budget = getattr(request, "param", MAX_TEXT + 1)
+    size = budget - len(BODIES[0]) - len(BODIES[1])
+    ending = "照片" + "一" * (size - 8) + "已放进相册里"
+    assert len(ending) == size
+    bodies = (*BODIES[:3], ending, *BODIES[4:])
+    gateway = make_shelf(tmp_path, bodies)
+    enc = Encoder()
+    for start, end in semantic_shadow.chunks(ending, enc):
+        enc.scores[ending[start:end]] = [1., 0.]
+    return gateway, ReviewedExchanges(gateway, enc), bodies
+
+
+@pytest.mark.parametrize("split_shelf", [MAX_TEXT], indirect=True)
+def test_vector_chunk_size_never_truncates_a_fitting_exchange(split_shelf):
+    gateway, semantic, bodies = split_shelf
+    reader = EverydayRecall(gateway, semantic=semantic)
+    result = reader.turn(MEMORY, room="home", branch="a", turn=1)
+    assert result["reason"] == "semantic_exchange"
+    assert sum(len(q["text"]) for q in result["quotes"]) == MAX_TEXT
+    assert result["quotes"][-1]["text"] == bodies[3]
+
+
+@pytest.mark.parametrize("split_shelf", [MAX_TEXT + 1, 1200], indirect=True)
+def test_oversize_exchange_is_only_a_manual_reading_list(split_shelf):
+    gateway, semantic, bodies = split_shelf
+    assert semantic.counts()["reading_only"] == 1
+    assert not listen(BriefDialogue(gateway, semantic=semantic))
+    reader = EverydayRecall(gateway, semantic=semantic)
+    host = ActiveDialogue(reader, rehearsal=True)
+    result = host.prepare(MEMORY, room="home", branch="a", turn=1)
+    assert not result["quotes"] and "receipt" not in result
+    cards = result["reading_candidates"]
+    assert [c["role"] for c in cards] == ["user", "assistant", "assistant"]
+    assert all(set(c["expand"]) == {"record_id", "expected_content_sha256"} for c in cards)
+    assert all(c["via"] == "long_exchange" and c["status"] == "unverified_lead" for c in cards)
+    assert bodies[3] not in str(result)
+    assert not host.prepare("就那回呀", room="home", branch="a", turn=2)["quotes"]
+    assert [gateway.expand(c["expand"])["content"] for c in cards] == [bodies[i] for i in (0, 1, 3)]
+    assert [r["content"] for r in reader.open_turn(cards[-1]["expand"])] == list(bodies[:4])
+    set_owner("fiction-3", "agt-peer", actor="test", db_path=gateway.db_path)
+    with pytest.raises(ValueError):
+        reader.open_turn(cards[-1]["expand"])
+    assert "reading_candidates" not in host.prepare(MEMORY, room="home", branch="a", turn=3)
+
+
+def test_long_exchange_leads_do_not_override_ranking_or_reach_restricted_hosts(split_shelf, monkeypatch):
+    gateway, semantic, _ = split_shelf
+    policy = DeliveryScope.bind(gateway, room="home", branch="a", sources=[("other", "other", "other")])
+    reader = EverydayRecall(gateway, semantic=semantic)
+    reference = reader.turn(MEMORY, room="home", branch="a", turn=1)["reading_candidates"][0]["expand"]
+    assert EverydayRecall(gateway, delivery=policy).open_turn(reference) is None
+    with monkeypatch.context() as m:
+        m.setattr("backend.mcp.everyday_recall._fits_brief", lambda p: len(p.get("reading_candidates", [])) < 3)
+        assert "reading_candidates" not in reader.turn(MEMORY, room="home", branch="a", turn=2)
+    for opts in ({"delivery": policy}, {"reviewer": lambda *_: pytest.fail("no reviewer")}):
+        reader = EverydayRecall(gateway, semantic=semantic, **opts)
+        result = reader.turn(MEMORY, room="home", branch="a", turn=1)
+        assert not result["quotes"] and "reading_candidates" not in result
+    reader = EverydayRecall(gateway, semantic=semantic)
+    for ordinary in (dict(reason="ambiguous", quotes=[], audit={}),
+                     dict(reason="lexical_and_vector", quotes=[dict(expand={"record_id": "other"})], audit={})):
+        monkeypatch.setattr(reader, "_find", lambda *a, **kw: ordinary)
+        assert reader.turn(MEMORY, room="home", branch="a", turn=1) == ordinary
 
 
 def test_shadow_titles_require_cited_original_and_current_permissions(shelf):

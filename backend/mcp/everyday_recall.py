@@ -25,7 +25,7 @@ from .recall_packets import _fits_brief
 
 
 MAX_QUOTES = 3
-MAX_TEXT = 480
+MAX_TEXT = semantic_notice.MAX_EXCHANGE_CHARS
 _ERRORS = (OSError, ValueError, TypeError, KeyError, IndexError, RuntimeError, sqlite3.Error, ImportError)
 _FILLER = semantic_notice._GENERIC | topics._cues(
     "我又 又想 想起 起了 起来 那趟 记不 记得 还记 以前 上次 那次 来着 说起 说过 讨论 怎么 应该 还在")
@@ -395,7 +395,14 @@ class EverydayRecall:
 
     def open_turn(self, pointer):
         """Explicit local expansion only. Recheck access to the whole interleaved reply."""
-        _read(self.gateway, pointer)
+        if self.delivery is not None:
+            return None  # The delivery policy only authorizes the checked excerpts.
+        # A reading link for a whole record intentionally contains no excerpt.
+        # Check its role, content phase, access and digest before following it.
+        if set(pointer) == {"record_id", "expected_content_sha256"}:
+            _read(self.gateway, dict(pointer, offset=0, length=1))
+        else:
+            _read(self.gateway, pointer)
         return linked_reply.read_turn(self.gateway, pointer)
 
     def clear(self):
@@ -502,10 +509,16 @@ class EverydayRecall:
             except ValueError:
                 self.chat.clear()
                 return _result("quiet")
-        notice = self.chat.listen(text, room=room, branch=branch, turn=turn, suppress_repeat=suppress_repeat)
-        if notice:
+        allow_reading = self.delivery is None and self.reviewer is None
+        notice = self.chat.listen(text, room=room, branch=branch, turn=turn,
+                                  suppress_repeat=suppress_repeat, allow_reading=allow_reading)
+        reading = notice if notice and notice.get("use") == "manual_reading_only" else None
+        if notice and not reading:
             try:
                 result = _reviewed(self.gateway, notice)
+                if not result["quotes"]:
+                    self.chat.clear()
+                    return result
                 if (result["reason"] == "reviewed_mention" and not result["audit"].get("relation")
                         and semantic_notice.LOOK_BACK.search(text) and not _covers_clauses(text, result["quotes"])):
                     self.chat.clear()
@@ -568,6 +581,16 @@ class EverydayRecall:
             outcome = self._review(text, outcome)
             if outcome["quotes"]:
                 self._last = scope, turn, pointer, 0, text
+        elif (reading and allow_reading and outcome["reason"] == "open_originals"
+              and outcome["audit"].get("reason_for_hold") in {
+                  "no_shared_record", "no_qualifying_excerpt", "no_vector_lane"}):
+            # A local reading list must not displace a valid ordinary result
+            # or enter a reviewer, delivery receipt, or conversation focus.
+            cards = [dict(status="unverified_lead", via="long_exchange", group_rank=1,
+                          role=p["role"], source=reading["source_kind"], expand=p["expand"])
+                     for p in reading["originals"]]
+            if _fits_brief({**outcome, "reading_candidates": cards}):
+                outcome["reading_candidates"] = cards
         return outcome
 
     def _find(self, text, signals, index, *, revisit=None):

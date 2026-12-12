@@ -19,6 +19,8 @@ from . import topic_notice
 # Development gates for the local BGE experiment, not probabilities of truth.
 MIN_SCORE = 0.53
 MIN_LEAD = 0.03
+# A budget for the whole reply shown in chat, independent of encoder chunks.
+MAX_EXCHANGE_CHARS = 480
 LOOK_BACK = re.compile(r"想起|还记得|我记得|记起来|以前|那[回次阵]|当时|曾经|印象里")
 _GENERIC = topic_notice._SOCIAL | topics._cues("那种 那件 那个 那些 那样 事情 怎么 什么 还是 咱们 咱俩 我俩")
 
@@ -88,8 +90,7 @@ def _inventory(conn, agent, index):
                     withheld.add(rid)
             for group in groups:
                 if (not 2 <= len(group) <= 3
-                        or any(len(bodies[i]) > core.MAX_CHARS or not _covered(len(bodies[i]), ranges[i])
-                               for i in group)):
+                        or not all(_covered(len(bodies[i]), ranges[i]) for i in group)):
                     continue
                 ids = tuple(rows[i]["record_id"] for i in group)
                 matches.setdefault(ids, (wi, ei, group))
@@ -151,12 +152,16 @@ class ReviewedExchanges:
                 conn.execute("BEGIN")
                 records, self._pairs = _inventory(conn, gateway.agent_id, index)
             self._roles = {rid: role for rid, (role, _, _) in records.items()}
+            self._reading_count = sum(sum(len(records[rid][2]) for rid in ids) > MAX_EXCHANGE_CHARS
+                                      for ids in self._pairs)
             self._vectors, self._positions = _matrix(records, encoder, donor)
         if _scope(gateway, encoder) != self._scope:
             raise ValueError("source changed while preparing reviewed exchanges")
 
     def counts(self):
-        return dict(records=len(self._roles), pieces=len(self._vectors), exchanges=len(self._pairs))
+        return dict(records=len(self._roles), pieces=len(self._vectors),
+                    exchanges=len(self._pairs) - self._reading_count,
+                    **({"reading_only": self._reading_count} if self._reading_count else {}))
 
     def comparisons(self):
         return self._attempted, self._scored
@@ -223,10 +228,19 @@ class ReviewedExchanges:
             for span in window["events"][ei]["spans"]:
                 if span[0] in group:
                     topic_notice._passage(conn, gateway.agent_id, window, span)
-            points = [dict(role=rows[i]["role"], expand=dict(
-                record_id=rows[i]["record_id"], expected_content_sha256=rows[i]["content_sha256"],
-                offset=0, length=len(bodies[i]))) for i in group]
+            reading = sum(len(bodies[i]) for i in group) > MAX_EXCHANGE_CHARS
+            points = []
+            for i in group:
+                point = dict(record_id=rows[i]["record_id"], expected_content_sha256=rows[i]["content_sha256"])
+                if not reading:
+                    point.update(offset=0, length=len(bodies[i]))
+                points.append(dict(role=rows[i]["role"], expand=point))
         if _scope(gateway, self._encoder) != self._scope:
             return None
+        if reading:
+            # No excerpt, even of the opening question. A reader must open
+            # the originals explicitly, with another visibility check.
+            return wi, ei, dict(source_kind=window["source"], reason="long_exchange",
+                                use="manual_reading_only", originals=points)
         return wi, ei, dict(source_kind=window["source"], reason="semantic_exchange",
                             use="prior_words_only", originals=points)
