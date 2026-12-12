@@ -16,6 +16,15 @@ from backend.mcp.everyday_recall import EverydayRecall
 from scripts.everyday_recall import host_lines
 
 
+def _context_files(module, *, with_turn=False):
+    # Keep the offline rehearsal file-scoped even when the host adds helpers.
+    # In particular, never grant reads of the entire host or its data folder.
+    helpers = ["life.mjs", "dates.mjs"]
+    if with_turn:
+        helpers.extend(["turn.mjs", "vault.mjs", "archive.mjs", "keepsakes.mjs"])
+    return (module, *(module.with_name(name) for name in helpers))
+
+
 def test_host_preview_and_save(pair, tmp_path):
     scope = DeliveryScope.bind(pair[0], room="demo", branch="a",
                                sources=[("chatgpt-official-export-v1", "fiction-room", "fiction-branch")])
@@ -37,7 +46,7 @@ def _host(reader, question, tmp_path):
     module = Path(os.environ["ECHO_HOME_CONTEXT_MODULE"]).resolve(strict=True)
     lab = Path(__file__).with_name("home_delivery_lab.mjs").resolve()
     bridge = lab.parents[1] / "scripts" / "home_delivery.mjs"
-    files = [lab, bridge, module, module.with_name("turn.mjs"), module.with_name("vault.mjs"), tmp_path]
+    files = [lab, bridge, *_context_files(module, with_turn=True), tmp_path]
     cmd = ["node", "--permission", *("--allow-fs-read=" + str(p) for p in files),
            "--allow-fs-write=" + str(tmp_path), str(lab), module.as_uri(), question, "3", str(tmp_path / "lab-"),
            "story" if reader.story_turns else "dialogue"]
@@ -136,7 +145,8 @@ console.log(JSON.stringify(ROOM_MODELS));
         verified=next(pipe)
         assert verified["permitted"]
         offer=verified["offer"]
-        run=subprocess.run(["node","--permission","--allow-fs-read="+str(module),"--input-type=module","-e",program,module.as_uri()],
+        run=subprocess.run(["node","--permission",*("--allow-fs-read="+str(p) for p in _context_files(module)),
+                            "--input-type=module","-e",program,module.as_uri()],
                            input=json.dumps(dict(offer=offer,q=question)),capture_output=True,text=True,timeout=12)
         assert run.returncode==0,run.stderr[:450]
         models = json.loads(run.stdout)
