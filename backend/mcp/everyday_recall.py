@@ -38,6 +38,7 @@ _REVISIT = re.compile(
     r"(?:那[家本个把条件张座只])?(?P<topic>[\u3400-\u9fff]{3,12}?)(?:了)?[，,。！!、～~]+(?P<rest>.+)"
 )
 _NON_EVENT = re.compile(r"如果|假如|要是|比如|打算|计划|准备|可能|希望|想要|应该|还没|[没不吗呢谁哪？?]|说错|记错|纠正|改成")
+_REMEMBER = re.compile(r"^(?:(?:老公|老婆)[，,\s]*)?你?(?:还)?记(?:不记)?得[，,\s]*")
 
 
 def _cache_mib(default):
@@ -69,6 +70,45 @@ def _subject(clause):
     # "你还记得我提议…" and "我又想起你提议…" have two different subjects.
     clause = re.sub(r"^[我你](?:又|突然|刚刚)?(?=还记得|想起|记起来)", "", clause.strip())
     return semantic_notice.LOOK_BACK.sub(" ", FORGOT.sub(" ", clause)).strip()
+
+
+def _memory_subject(text, reasons):
+    """Only the leading question frame can account for the negative marker.
+
+    Recheck the complete remainder. Neither search sees a rewrite and the
+    shared planner still blocks constrained questions at model boundaries.
+    """
+    prefix = _REMEMBER.match(text)
+    if not prefix or (reasons and (reasons != ["negation_or_revision"] or "记不记得" not in prefix[0])):
+        return None
+    subject = text[prefix.end():].strip().rstrip("？?。！!").removesuffix("吗").removesuffix("呀").strip()
+    if (len(subject) < 2 or not any(c.isalnum() for c in subject)
+            or re.search(r"[我你他她它谁哪。，,；;！!]", subject) or _NON_EVENT.search(subject)
+            or correction_cue(subject, "user")[0] is not None or speaker_trace.action_claim(text)
+            or question_guard(subject, None)["decision"] != "eligible"
+            or not topic_notice._distinct(query_cues(subject) - _FILLER - topic_notice._SOCIAL)):
+        return None
+    return subject
+
+
+def _mentions_object(subject, body):
+    """Keep an owner next to the object. A classifier can take the place of 的."""
+    def wording(text):
+        return DEMONSTRATIVE.sub(lambda m: "的" if len(m[0]) == 2 else m[0], text)
+
+    return subject in body or wording(subject) in wording(body)
+
+
+def _direct_original(quote):
+    """An invitation alone cannot certify a disputed, clipped or reported line."""
+    body = quote["text"]
+    try:
+        check_visible(body)
+    except ValueError:
+        return False
+    return (not quote["excerpt"] and not SECRET_MARKER.search(body)
+            and not _NON_EVENT.search(body) and speaker_trace.wording(body) == "other"
+            and correction_cue(body, quote["role"])[0] is None)
 
 
 def _covers_clauses(text, quotes):
@@ -172,18 +212,22 @@ def _reading_group(gateway, pointer, quote, rank, via, index):
     return cards
 
 
-def _speaker_positions(gateway, text, held, packet, groups, index):
+def _held_positions(gateway, text, held, packet, groups, index, *, subject=None):
     """Reopen a direct statement from either lane, without casting a vote.
 
     A retelling can outrank the original, and identical words may occur in
     multiple rooms. Keep the established list and the original hold. Never
-    turn a new lookup or a clipped snippet into apparent corroboration.
+    turn a new lookup or a clipped snippet into apparent corroboration. For
+    simple object questions only the complete subject in a lexical hit counts.
     """
     links = list(held.get("reading_candidates", ()))
     seen = {link["expand"]["record_id"] for link in links}
     items = {m["record_id"]: m for m in packet["memories"]}
-    points = {p["record_id"]: p for group in groups[:3] for p in group["pointers"]}
+    points = {} if subject else {p["record_id"]: p for group in groups[:3] for p in group["pointers"]}
+    via = "exact_subject" if subject else "speaker_wording"
     for rid, m in items.items():
+        if subject and m.get("content_truncated") is False and subject not in m.get("content_preview", ""):
+            continue
         if rid not in points and 0 < m.get("content_chars", 0) <= MAX_TEXT:
             points[rid] = dict(record_id=rid, expected_content_sha256=m["content_sha256"],
                                offset=0, length=m["content_chars"])
@@ -198,14 +242,19 @@ def _speaker_positions(gateway, text, held, packet, groups, index):
             continue
         try:
             q = _read(gateway, p, m["role"] if m else None)
+            if subject:
+                if subject not in q["text"] or not _direct_original(q):
+                    continue
+                if not _unchanged(gateway, p, index):
+                    continue
             if (q["excerpt"] or starts_correction(q["text"]) or not _covers_details(text, [q])
                     or not _covers_clauses(text, [q]) or speaker_trace.disputed_reply(gateway, q) is not None):
                 continue
             rank = len(links) + 1
-            parts = _reading_group(gateway, p, q, rank, "speaker_wording", index)
+            parts = _reading_group(gateway, p, q, rank, via, index)
             if len(parts) != 1 or "possible_correction" in parts[0]:
                 continue
-            candidate = _link(q, q["source"], "speaker_wording", rank)
+            candidate = _link(q, q["source"], via, rank)
             if _fits_brief({**held, "reading_candidates": [*links, candidate]}):
                 links.append(candidate)
         except _ERRORS:
@@ -449,9 +498,9 @@ def _complete_position(gateway, anchor, first, index):
     return None
 
 
-def _checked_exchange(conn, gateway, point, index):
+def _checked_exchange(conn, gateway, point, index, *, allow_unanswered=False):
     """Include the next prompt in the veto, never in the matching words."""
-    rows = linked_reply.with_responses(conn, gateway, point)
+    rows = linked_reply.for_verification(conn, gateway, point, allow_unanswered=allow_unanswered)
     if (not rows or rows[0]["phase"] not in (None, "final_answer")
             or any(correction_cue(r["content"], r["role"])[0] is not None
                    or speaker_trace.wording(r["content"]) == "dispute_or_revision" for r in rows)):
@@ -460,6 +509,12 @@ def _checked_exchange(conn, gateway, point, index):
             dict(record_id=r["record_id"], offset=0, length=len(r["content"])) for r in rows]):
         return ()
     return rows
+
+
+def _unchanged(gateway, point, index):
+    with closing(_connect_readonly(gateway.db_path)) as conn:
+        conn.execute("BEGIN")
+        return bool(_checked_exchange(conn, gateway, point, index, allow_unanswered=True))
 
 
 def _exchanged_words(conn, gateway, point, role, first, index):
@@ -1070,7 +1125,7 @@ class EverydayRecall:
                     self.chat.clear()
                     return result
                 check = (result["reason"] == "reviewed_mention" and not result["audit"].get("relation")
-                         and semantic_notice.LOOK_BACK.search(text))
+                         and (semantic_notice.LOOK_BACK.search(text) or "记不记得" in text))
                 if ((check or speaker_trace.needs_witness(text, result["quotes"]))
                         and (not _covers_clauses(text, result["quotes"])
                              or not _covers_details(text, result["quotes"], notice.get("topic_span")))):
@@ -1107,7 +1162,8 @@ class EverydayRecall:
             if not revisit or len(topics._cues(revisit["rest"]) - _FILLER - topics._cues(revisit["topic"])) < 2:
                 return _result("quiet")
         guard = question_guard(text, None)
-        if guard["decision"] != "eligible":
+        subject = _memory_subject(text, guard["reasons"]) if allow_reading and self.search and not revisit else None
+        if guard["decision"] != "eligible" and not subject:
             return self._reading_only(text, _result("open_originals", reason_for_hold="scoped_question",
                                                     constraints=guard["reasons"]))
         signals = topics._cues(text) - _FILLER
@@ -1121,7 +1177,7 @@ class EverydayRecall:
         if _mentions_title(index, signals):
             return self._reading_only(text, _result("quiet", reason_for_hold="reviewed_overlap"))
         try:
-            outcome = self._find(text, signals, index, revisit=revisit)
+            outcome = self._find(text, signals, index, revisit=revisit, subject=subject)
         except _ERRORS:
             return _result("open_originals", reason_for_hold="unavailable")
         if outcome["quotes"]:
@@ -1131,7 +1187,7 @@ class EverydayRecall:
                 return _result("quiet")
             outcome = self._review(text, outcome)
             if outcome["quotes"]:
-                if not revisit and not _covers_details(text, outcome["quotes"]):
+                if not revisit and not subject and not _covers_details(text, outcome["quotes"]):
                     return self._partial(outcome, "missing_detail")
                 self._last = scope, turn, pointer, 0, text
         elif (reading and allow_reading and outcome["reason"] == "open_originals"
@@ -1144,11 +1200,11 @@ class EverydayRecall:
                 outcome["reading_candidates"] = cards
         return outcome
 
-    def _find(self, text, signals, index, *, revisit=None):
+    def _find(self, text, signals, index, *, revisit=None, subject=None):
         gateway = self.gateway
-        subject = revisit["topic"] if revisit else text
+        query = revisit["topic"] if revisit else text
         with ThreadPoolExecutor(max_workers=1) as pool:
-            future = pool.submit(gateway.recall, dict(query=subject, detail="brief", limit=10), manual=False)
+            future = pool.submit(gateway.recall, dict(query=query, detail="brief", limit=10), manual=False)
             vectors = None
             if self.search is not None:
                 try:
@@ -1158,15 +1214,28 @@ class EverydayRecall:
             packet = future.result()
         outcome = self._check_replies(self._choose(text, signals, index, packet, vectors, revisit))
         quotes = outcome["quotes"]
-        if quotes and ((not revisit and not _covers_clauses(text, quotes))
-                       or (speaker_trace.needs_witness(text, quotes) and not _covers_details(text, quotes))):
+        if subject and quotes and not all(_direct_original(q) for q in quotes):
+            self.clear()
+            outcome = _result("open_originals", reason_for_hold="invitation_needs_review")
+        elif quotes and ((not revisit and not _covers_clauses(text, quotes))
+                         or (subject and not all(_mentions_object(subject, q["text"]) for q in quotes))
+                         or ((subject or speaker_trace.needs_witness(text, quotes)) and not _covers_details(text, quotes))):
             outcome = self._partial(outcome, "missing_detail")
+        elif subject and quotes:
+            if all(_unchanged(gateway, q["expand"], index) for q in quotes):
+                outcome["audit"]["trigger"] = "direct_memory_question"
+            else:
+                self.clear()
+                return _result("open_originals", reason_for_hold="exchange_needs_review")
+        elif subject and outcome["reason"] == "ambiguous":
+            # Preserve the old scoped reading positions without picking a winner.
+            return self._reading_only(text, outcome, compared=vectors["original"])
         if (self.delivery is None and self.reviewer is None and not revisit and not outcome["quotes"]
                 and (outcome["reason"] == "ambiguous" or outcome["audit"].get("reason_for_hold") in
-                     {"no_shared_record", "missing_detail"})
-                and speaker_trace.action_claim(text)):
+                     {"no_shared_record", "missing_detail", "invitation_needs_review"})
+                and (subject or speaker_trace.action_claim(text))):
             try:
-                _speaker_positions(gateway, text, outcome, packet, vectors["original"], index)
+                _held_positions(gateway, text, outcome, packet, vectors["original"], index, subject=subject)
             except _ERRORS:
                 pass  # Preserve a valid hold and its previous reading positions.
         return outcome
