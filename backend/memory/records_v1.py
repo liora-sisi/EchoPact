@@ -2543,6 +2543,15 @@ def _focused_query_segments(normalized: str) -> List[str]:
     return _unique_text(segments)
 
 
+_QUOTED_WORDING = re.compile(r'“[^”]{1,80}”|"[^"\r\n]{1,80}"|「[^」]{1,80}」|『[^』]{1,80}』')
+
+
+def _quoted_wording_anchors(normalized: str) -> List[str]:
+    """Words supplied by the caller, distinct from titles and inferred topics."""
+    return [m[0][1:-1].strip() for m in _QUOTED_WORDING.finditer(normalized)
+            if m[0][1:-1].strip()]
+
+
 def _explicit_query_anchors(normalized: str) -> List[str]:
     """Return only literal anchors the caller explicitly supplied.
 
@@ -2554,16 +2563,9 @@ def _explicit_query_anchors(normalized: str) -> List[str]:
     introduced here.
     """
 
-    anchors: List[str] = []
-    for pattern in (
-        r"“([^”]{1,80})”",
-        r'"([^"\r\n]{1,80})"',
-        r"《([^》]{1,80})》",
-    ):
-        for match in re.finditer(pattern, normalized):
-            value = re.sub(r"\s+", " ", match.group(1)).strip()
-            if value:
-                anchors.append(value)
+    anchors = _quoted_wording_anchors(normalized)
+    anchors.extend(m[1].strip() for m in re.finditer(r"《([^》]{1,80})》", normalized)
+                   if m[1].strip())
 
     if not anchors:
         anchors.extend(
@@ -2581,7 +2583,7 @@ def _explicit_query_anchors(normalized: str) -> List[str]:
     anchors.extend(
         token
         for token in re.findall(
-            r"[^\x00-\x7F\u3400-\u9fff\s，。！？、；：…—“”‘’《》【】（）()]+",
+            r"[^\x00-\x7F\u3400-\u9fff\s，。！？、；：…—“”‘’「」『』《》【】（）()]+",
             normalized,
         )
         if 1 <= len(token) <= 16
@@ -2844,7 +2846,9 @@ def _life_arrival_subject(normalized: str) -> Optional[str]:
 def _original_speaker_roles(normalized: str) -> List[str]:
     """Bind an explicitly attributed original statement to its source role."""
 
-    compact = re.sub(r"\s+", "", normalized)
+    # Pronouns inside the requested words belong to the old conversation.
+    # A separator prevents joining fragments on opposite sides of a quote.
+    compact = re.sub(r"\s+", "", _QUOTED_WORDING.sub("，", normalized))
     user_markers = (
         "我的原话",
         "我说过",
@@ -2865,11 +2869,11 @@ def _original_speaker_roles(normalized: str) -> List[str]:
         "你写过",
         "你告诉过我",
     )
-    if any(marker in compact for marker in user_markers):
-        return ["user"]
-    if any(marker in compact for marker in assistant_markers):
-        return ["assistant"]
-    return []
+    user = any(marker in compact for marker in user_markers)
+    assistant = any(marker in compact for marker in assistant_markers)
+    if user == assistant:
+        return []  # Unspecified, or a question weighing both speakers.
+    return ["user" if user else "assistant"]
 
 
 def _procedure_query_subject(normalized: str) -> Optional[str]:
@@ -4896,6 +4900,12 @@ def recall_records(
             and not literal_only
             and _wants_original_evidence(query_plan.normalized_query)
             and not suppress_original_trace_for_latest_composite
+            # A quotation supplied by the caller already identifies the
+            # wording. Following a different line in the same hit can bury
+            # every direct match beneath unrelated copies of that line.
+            and not set(query_plan.intent_required_all_like_terms).intersection(
+                _quoted_wording_anchors(query_plan.normalized_query)
+            )
         ):
             anchors = _original_trace_anchors(rows)
             if anchors:

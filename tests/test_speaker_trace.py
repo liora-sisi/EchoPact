@@ -10,6 +10,12 @@ from backend.memory.identity import register_agent, set_owner
 from scripts.pickup_handoff_demo import OWNER, archive, utterance
 
 
+@pytest.fixture(autouse=True)
+def isolate_manual_checks(monkeypatch):
+    for name in ("ECHO_PACT_MCP_PASSAGE_INDEX", "ECHO_PACT_MCP_MODEL_DIRECTORY"):
+        monkeypatch.delenv(name, raising=False)
+
+
 def line(pos, role, text, *, room="A", branch="main", day=1):
     return utterance(room, pos, text, f"2026-07-{day:02d}T12:00:00+08:00",
                      role=role, branch=branch)
@@ -90,6 +96,22 @@ def test_forwarded_message_does_not_become_the_senders_proposal(tmp_path):
     assert not p["speaker_trace"]["attribution_confirmed"]
 
 
+@pytest.mark.parametrize("frame,roles", [
+    ("“{}”这句原话是谁说的？", {"user", "assistant"}),
+    ("是我说过还是你说过「{}」？", {"user", "assistant"}),
+    ('你说过还是我说过"{}"？', {"user", "assistant"}),
+    ("我的原话『{}』", {"user"}),
+    ("你的原话“{}”", {"assistant"}),
+])
+@pytest.mark.parametrize("phrase", ["你说过以后慢慢试", "我说过以后慢慢试"])
+def test_only_unambiguous_speaker_outside_the_quote_can_narrow_search(tmp_path, frame, roles, phrase):
+    rows = [line(0, "user", phrase), line(1, "assistant", "原话是：" + phrase)]
+    g = gateway(tmp_path, rows)
+    packet = call(StdioMcpServer(g), "recall_context", query=frame.format(phrase), detail="brief")
+    assert {m["role"] for m in packet["memories"]} == roles
+    assert all(phrase in m["content_preview"] for m in packet["memories"])
+
+
 def test_ordinary_recall_not_padded(tmp_path):
     g = gateway(tmp_path, [line(0, "assistant", "海风画册的封面是蓝色的。"),
                            line(1, "user", "在吃东西。")])
@@ -117,6 +139,9 @@ def test_ordinary_recall_not_padded(tmp_path):
     ("我之前说过，按你说的来。", "reported_or_quoted"),
     ("我决定了吗？", "question_or_condition"),
     ("我决定不了，交给你。", "other"),
+    ("我收回刚才那句“好呀”，这版先别做。", "dispute_or_revision"),
+    ("她说‘我收回那句话’。", "reported_or_quoted"),
+    ("我撤回刚才那句“好呀”了吗？", "reported_or_quoted"),
 ])
 def test_cues_never_promote_a_quotation_or_a_question(text, cue):
     assert speaker_trace.wording(text) == cue
@@ -246,3 +271,224 @@ def test_many_groups_do_not_displace_ranked_results_or_overrun_both_byte_limits(
     assert 1 <= len(trace["groups"]) <= speaker_trace.MAX_GROUPS
     assert all(len(group) == 2 for group in trace["groups"])
     assert packet == g.recall(args, manual=False)
+
+
+def exchange():
+    rows = [
+        line(0, "user", "你自己决定吧。"),
+        line(1, "assistant", "我再看看。"),
+        line(2, "assistant", "已思考 6 秒"),
+        line(3, "assistant", "我提议把海风画册的封面换成浅蓝色。"),
+        line(4, "assistant", "我正在比较两份材料。"),
+        line(5, "assistant", "已思考 8 秒"),
+        line(6, "assistant", "我来处理这件事。"),
+        line(7, "user", "好呀，就按你说的办。", day=2),
+        line(8, "user", "不对，我收回刚刚那句。", day=2),
+    ]
+    for row, phase in zip(rows, ("", "thoughts", "reasoning_recap", "final_answer",
+                                  "commentary", "reasoning_recap", "final_answer", "", ""), strict=True):
+        row.update(source_kind="chatgpt-official-export-v1", source_ref=f"synthetic://phase={phase}")
+    return rows
+
+
+@pytest.mark.parametrize("detail", ["brief", "full"])
+def test_read_proposal_and_withdrawal_across_a_split_answer(tmp_path, detail):
+    rows = exchange()
+    g = gateway(tmp_path, rows)
+    args = dict(query=QUESTION, detail=detail, limit=1)
+    packet = call(StdioMcpServer(g), "recall_context", **args)
+    trace = packet.pop("speaker_trace")
+    assert packet == g.recall(args, manual=False)
+    assert json_bytes(trace) <= speaker_trace.MAX_TRACE_BYTES
+    group, = trace["groups"]
+    assert [p["cue"] for p in group] == [
+        "delegation", "supporting_part", "proposal", "supporting_part",
+        "intention_to_act", "assent", "dispute_or_revision"]
+    assert [g.expand(p["expand"])["content"] for p in group] == [
+        rows[i]["content"] for i in (0, 1, 3, 4, 6, 7, 8)]
+    assert not trace["attribution_confirmed"]
+
+
+@pytest.mark.parametrize("fault", ["hidden", "fork", "secret", "gap", "time", "date", "unrelated"])
+def test_split_reply_cannot_bridge_a_bad_position(tmp_path, fault):
+    rows = exchange()
+    args = dict(query=QUESTION, detail="brief", limit=1)
+    if fault == "fork":
+        for i, row in enumerate(rows[:7]):
+            row["branch_memberships"].append(dict(branch_id="alt", position=i))
+        alt = line(7, "user", "明天再说。", branch="alt")
+        alt.update(source_kind=rows[0]["source_kind"])
+        rows.append(alt)
+    if fault == "secret":
+        rows[4]["content"] = "password=" + "demo" * 5
+    if fault == "time":
+        args["as_of"] = "2026-07-01T23:59:59+08:00"
+    if fault == "date":
+        args["query"] = "2026年7月1日" + QUESTION
+    if fault == "gap":
+        rows.pop(5)
+    if fault == "unrelated":
+        rows[7]["content"] = "明天再说。"
+    g = gateway(tmp_path, rows)
+    if fault == "hidden":
+        register_agent("peer", "peer", actor="test", db_path=g.db_path)
+        set_owner(rows[5]["record_id"], "peer", actor="test", db_path=g.db_path)
+    packet = g.recall(args)
+    assert packet["memories"][0]["record_id"] == rows[3]["record_id"]
+    assert "A-main-8" not in str(packet["speaker_trace"])
+    assert "A-main-9" not in str(packet["speaker_trace"])
+
+
+def test_unverified_replies_do_not_fall_back_to_a_partial_yes(tmp_path):
+    rows = exchange()
+    rows[6]["content"] = rows[3]["content"]
+    rows[3]["content"] = "先来看看。"
+    rows[8]["content"] = "我同意。"
+    end = line(9, "user", "我撤回刚才那句“好呀”。", day=2)
+    end["source_kind"] = rows[0]["source_kind"]
+    g = gateway(tmp_path, [*rows, end])
+    trace = g.recall(dict(query=QUESTION, detail="brief", limit=1))["speaker_trace"]
+    group, = trace["groups"]
+    assert [p["cue"] for p in group] == ["proposal"]
+
+
+@pytest.mark.parametrize("query,hit", [("就按你说的办是谁说的", 7), ("收回刚刚那句是谁说的", 8)])
+def test_reply_alone_can_recover_the_proposal_and_change(tmp_path, query, hit):
+    rows = exchange()
+    extra = line(9, "assistant", "后来我决定再买一本。", day=2)
+    extra.update(source_kind=rows[0]["source_kind"], source_ref="synthetic://phase=final_answer")
+    g = gateway(tmp_path, [*rows, extra])
+    args = dict(query=query, detail="brief", limit=1)
+    packet = call(StdioMcpServer(g), "recall_context", **args)
+    assert packet["memories"][0]["record_id"] == rows[hit]["record_id"]
+    group, = packet.pop("speaker_trace")["groups"]
+    assert packet == g.recall(args, manual=False)
+    assert [g.expand(p["expand"])["content"] for p in group] == [
+        rows[i]["content"] for i in (0, 1, 3, 4, 6, 7, 8)]
+
+
+@pytest.mark.parametrize("matches", [True, False])
+def test_reverse_read_keeps_the_actual_replaced_words_only_when_found(tmp_path, monkeypatch, matches):
+    rows = exchange()[:8]
+    rows[0]["content"] = "封面呢？"
+    rows[3]["content"] = "下一本封面换成浅蓝色。" if matches else "下一本封面换成白色。"
+    rows[6]["content"] = "接下来还有插图。"
+    rows[7]["content"] = "哎呀，不是浅蓝色，是深绿色。"
+    g = gateway(tmp_path, rows)
+    args = dict(query="深绿色是谁说的", detail="brief", limit=1)
+    trace = g.recall(args)["speaker_trace"]
+    if not matches:
+        assert rows[3]["record_id"] not in str(trace)
+        return
+    # Leave space only for the disputed words and the matching correction.
+    pair = [p for p in trace["groups"][0] if p["expand"]["record_id"] in
+            (rows[3]["record_id"], rows[7]["record_id"])]
+    assert len(pair) == 2
+    monkeypatch.setattr(speaker_trace, "MAX_TRACE_BYTES", json_bytes(dict(trace, groups=[pair])))
+    group, = g.recall(args)["speaker_trace"]["groups"]
+    assert group == pair
+    assert g.expand(group[0]["expand"])["content"] == rows[3]["content"]
+
+
+@pytest.mark.parametrize("statement,kind", [
+    ("我同意你说的“封面换成浅蓝色”。", "reported_or_quoted"),
+    ("我撤回对「封面换成浅蓝色」的同意。", "dispute_or_revision"),
+])
+def test_reverse_read_keeps_quoted_conclusion_withdrawal_and_correct_direction(tmp_path, monkeypatch, statement, kind):
+    rows = exchange()[:8]
+    rows[0]["content"] = "画册怎么改？"
+    rows[3]["content"] = "封面换成浅蓝色。"
+    rows[6]["content"] = "我建议内页用白色。"
+    rows[7]["content"] = statement
+    for pos, (text, phase) in enumerate([("看看还有什么。", "commentary"),
+                                          ("我建议下册换成粉色。", "final_answer")], 8):
+        extra = line(pos, "assistant", text)
+        extra.update(source_kind=rows[0]["source_kind"], source_ref=f"synthetic://phase={phase}")
+        rows.append(extra)
+    g = gateway(tmp_path, rows)
+    args = dict(query="同意你说的这句谁提议的" if "我同意" in statement else "撤回对谁说的",
+                detail="brief", limit=1)
+    packet = g.recall(args)
+    assert packet["memories"][0]["record_id"] == rows[7]["record_id"]
+    trace = packet["speaker_trace"]
+    group, = trace["groups"]
+    assert group[-1]["cue"] == kind
+    wanted = [rows[i]["record_id"] for i in (3, 6, 7)]
+    keep = [p for p in group if p["expand"]["record_id"] in wanted]
+    assert [p["expand"]["record_id"] for p in keep] == wanted
+    for p in keep:
+        p.pop("preview", None)
+    monkeypatch.setattr(speaker_trace, "MAX_TRACE_BYTES", json_bytes(dict(trace, groups=[keep])))
+    assert g.recall(args)["speaker_trace"]["groups"] == [keep]
+
+
+@pytest.mark.parametrize("fault", ["owner", "gap", "time", "alternate", "secret", "third"])
+def test_starting_from_change_must_not_reach_unverified_proposal(tmp_path, fault):
+    rows = exchange()
+    proposal = rows[3]
+    query = "收回刚刚那句是谁说的"
+    if fault == "gap":
+        rows.pop(2)
+    elif fault == "secret":
+        rows[1]["content"] = "password=" + "demo" * 6
+    elif fault == "time":
+        query = "2026年7月2日" + query
+    elif fault == "alternate":
+        for i, row in enumerate(rows):
+            if i != 3:
+                row["branch_memberships"].append(dict(branch_id="alt", position=i))
+        other = line(3, "assistant", "我提议先收起来。", branch="alt")
+        other.update(source_kind=rows[0]["source_kind"], source_ref=proposal["source_ref"])
+        rows.append(other)
+    elif fault == "third":
+        extra = line(9, "user", "再等一下。", day=2)
+        extra.update(source_kind=rows[0]["source_kind"])
+        rows.append(extra)
+    g = gateway(tmp_path, rows)
+    if fault == "owner":
+        register_agent("peer", "peer", actor="test", db_path=g.db_path)
+        set_owner(rows[1]["record_id"], "peer", actor="test", db_path=g.db_path)
+    group, = g.recall(dict(query=query, detail="brief", limit=1))["speaker_trace"]["groups"]
+    assert [p["cue"] for p in group] == ["dispute_or_revision"]
+
+
+def test_tight_budget_keeps_a_dispute_with_the_assent_and_links_the_fold(tmp_path, monkeypatch):
+    rows = exchange()
+    g = gateway(tmp_path, rows)
+    args = dict(query=QUESTION, detail="brief", limit=1)
+    full = g.recall(args)["speaker_trace"]
+    for point in full["groups"][0]:
+        point.pop("preview", None)
+    monkeypatch.setattr(speaker_trace, "MAX_TRACE_BYTES", json_bytes(full) - 1)
+    compact = g.recall(args)["speaker_trace"]
+    group, = compact["groups"]
+    assert [p["cue"] for p in group] == [
+        "delegation", "proposal", "intention_to_act", "assent", "dispute_or_revision"]
+    parts = g.expand(group[1]["expand"], with_links=True)["same_turn"]
+    assert [p["expand"]["record_id"] for p in parts] == [rows[i]["record_id"] for i in (0, 1, 3, 4, 6)]
+    assert json_bytes(compact) <= speaker_trace.MAX_TRACE_BYTES
+
+
+def test_later_corrections_have_room_before_expanding_the_first_turn(tmp_path):
+    rows = []
+    for n in range(3):
+        sample = exchange()[:8]
+        sample[0]["content"] = "要什么颜色？"
+        sample[3]["content"] = f"这本海风画册最后换成浅蓝色，放在柜子第{n+1}层。"
+        sample[6]["content"] = "翻过来还有一页。"
+        sample[7]["content"] = "哈哈，不是浅蓝色，是深绿色。"
+        for i, row in enumerate(sample):
+            row.update(conversation_id=f"series-{n}", record_id=f"{n}-{i}-" + "x" * 70,
+                       message_id=f"m{n}-{i}")
+        rows.extend(sample)
+    g = gateway(tmp_path, rows)
+    args = dict(query=QUESTION, detail="brief", limit=3)
+    packet = g.recall(args)
+    trace = packet.pop("speaker_trace")
+    assert packet == g.recall(args, manual=False)
+    assert len(trace["groups"]) == 3 and json_bytes(trace) <= speaker_trace.MAX_TRACE_BYTES
+    for hit, group in zip(packet["memories"], trace["groups"], strict=True):
+        ids = [p["expand"]["record_id"] for p in group]
+        assert hit["record_id"] in ids
+        assert ids[-1] == hit["record_id"].replace("-3-", "-7-")
+        assert g.expand(group[-1]["expand"])["content"] == "哈哈，不是浅蓝色，是深绿色。"

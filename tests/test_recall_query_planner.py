@@ -455,6 +455,19 @@ def test_original_wording_query_traces_retelling_back_to_earlier_source(query_db
     assert response["memories"][0]["role"] == "assistant"
 
 
+@pytest.mark.parametrize("left,right", [("“", "”"), ('"', '"'), ("「", "」"), ("『", "』")])
+def test_caller_quotation_cannot_be_replaced_by_another_quote_in_the_hit(query_db, left, right):
+    # The second half repeats a much older sentence without the supplied words.
+    # That older sentence is helpful when searching by topic alone, never
+    # evidence of the speaker of this particular quotation.
+    phrase = "后来整理第一次跨窗口承诺时"
+    response = recall_records(
+        f"{left}{phrase}{right}这句原话是谁说的？", limit=1, db_path=str(query_db)
+    )
+    assert [m["record_id"] for m in response["memories"]] == ["window-promise-retelling"]
+    assert response["recall_mode"] != "sqlite_original_wording_trace"
+
+
 def test_retelling_query_keeps_retelling_relevant_without_original_wording_intent(
     query_db,
 ):

@@ -6,12 +6,13 @@ from datetime import datetime
 import re
 import sqlite3
 
+from backend.memory import linked_reply
 from backend.memory.identity import IdentityError, filter_visible_records
 from backend.memory.quote_window import body_start, starts_correction
-from backend.memory.records_v1 import _connect_readonly, _content_phase
-from backend.memory.reply_parts import MAX_MEMBERSHIPS, SECRET_MARKER, process_record_kind
+from backend.memory.records_v1 import _connect_readonly, _content_phase, _quoted_wording_anchors
+from backend.memory.reply_parts import MAX_MEMBERSHIPS, SECRET_MARKER, SOURCE_KINDS, process_record_kind
 from backend.memory.reviewed_topics import BRANCH_ROWS
-from backend.memory.summary_correction_cues import CLARIFY
+from backend.memory.summary_correction_cues import CLARIFY, reply_replaces_preview
 from .recall_packets import MAX_RECORD_ID_CHARS, _fits_brief, content_hash, json_bytes
 
 
@@ -31,6 +32,7 @@ _REPORT = re.compile(
     re.I,
 )
 _REVISE = re.compile(r"收回|撤回|取消|否决|反对|不同意|不答应|并非|不是我|没(?:有)?(?:说|让|提|同意|决定)")
+_WITHDRAW = re.compile(r"^我(?:现在|刚才|刚刚|要|先|还是|决定)?(?:收回|撤回)")
 _ACK = r"(?:(?:好(?:的|啦|呀|啊|吧)?|嗯+|行(?:吧|啊)?|可以)[，,。\s]*)?"
 _ASSENT = re.compile(_ACK + r"那?就?(?:(?:按照?|照)你说的[来办做]?|听你的|这么办|这样办|我?同意|我赞成)[吧啦呀啊了]?")
 _PASS = re.compile(_ACK + r"那?就?(?:交给你[啦了]?[，,。\s]*)?(?:你(?:自己|来)?(?:决定|定|安排|看着办)|由你决定)[吧啦呀啊]?|"
@@ -52,6 +54,10 @@ _FIRST = (
 def wording(content):
     """Cues describe literal wording only. Avoid reading a quoted 'I' as the sender."""
     text = content[body_start(content):].strip()
+    # A withdrawal can name the quoted words it is retracting. Never use
+    # a first person inside that quotation as evidence of who withdrew it.
+    if _WITHDRAW.match(text) and not re.search(r"[？?]|(?:吗|么)[。！!]*$", text):
+        return "dispute_or_revision"
     if _QUOTE.search(text):
         return "reported_or_quoted"
     if starts_correction(content) or CLARIFY.search(text) or _REVISE.search(text):
@@ -117,11 +123,105 @@ def _same_path(conn, agent, anchor, group):
 
 
 def _cue(row):
-    phase = _content_phase(row.get("source_kind"), row.get("source_ref"))
+    phase = row["phase"] if "phase" in row else _content_phase(row.get("source_kind"), row.get("source_ref"))
     if phase in (None, "final_answer"):
         return wording(row["content"])
     kind = process_record_kind(dict(row, phase=phase))
     return "display" if kind in ("elapsed_time", "activity_label") else "supporting_part"
+
+
+def _exchange(conn, gateway, point, raw, *, from_response=False):
+    """Check an entire reply, including display-only parts, before crossing to the next speaker."""
+    rows = linked_reply.with_responses(conn, gateway, point, from_response=from_response)
+    if not rows or any(not _eligible(dict(r, created_at=r["recorded_at"]), raw) for r in rows):
+        return None
+    group = [(r, _cue(r)) for r in rows]
+    visible = [(r, label) for r, label in group if label != "display"]
+    last = max(i for i, (r, _) in enumerate(visible) if r["role"] == "assistant")
+    if visible[last][0]["phase"] != "final_answer":
+        return None
+    return visible[:last+1], visible[last+1:]
+
+
+def _referenced_in(group):
+    """Protect earlier words challenged or quoted in a subsequent response."""
+    parts, required = [], set()
+    for row, _ in group:
+        if row["role"] == "assistant":
+            parts.append(row)
+        elif parts:
+            text = row["content"]
+            required.update(p["record_id"] for p in parts if reply_replaces_preview(p["content"], text))
+            for phrase in _quoted_wording_anchors(text)[:4]:
+                if len(phrase) < 3:
+                    continue
+                matches = [p["record_id"] for p in parts if phrase in p["content"]]
+                if len(matches) == 1:
+                    required.add(matches[0])
+    return required
+
+
+def _split_group(conn, gateway, row, cue, raw, asked):
+    if (row.get("source_kind") not in SOURCE_KINDS or
+            not asked and cue not in _INITIATIVE):
+        return None
+    point = dict(record_id=row["record_id"], expected_content_sha256=content_hash(row["content"]))
+    if asked and row["role"] == "user":
+        # A remembered reply may be the only search hit. Start at the prior
+        # answer in that case, without treating a new answer as its cause.
+        previous = _exchange(conn, gateway, point, raw, from_response=True)
+        if previous:
+            reply, following = previous
+            response = cue in {"assent", "acknowledgement", "dispute_or_revision", "delegation"}
+            if following and ((response and following[0][1] in _REPLIES) or _referenced_in(reply + following)):
+                return reply + following
+    exchange = _exchange(conn, gateway, point, raw)
+    if not exchange:
+        # In particular, a fork or long run of replies may hide a withdrawal
+        # beyond the ordinary two neighbours. Do not present a partial yes.
+        return [(row, cue)]
+    reply, following = exchange
+    if len(reply) < 3:
+        return None
+    # The next user turn may change the subject. Cross the boundary only for
+    # a recognizable response to an initiative, never just because it is next.
+    if following and (
+            (following[0][1] in _REPLIES and (asked or any(label in _INITIATIVE for _, label in reply[1:])))
+            or (row["role"] == "assistant" and row["record_id"] in _referenced_in(reply + following))):
+        reply.extend(following)
+    return reply
+
+
+def disputed_reply(gateway, quote):
+    """Return local pointers for a challenged reply. None permits the ordinary path."""
+    if quote.get("role") != "assistant" or quote.get("source") not in SOURCE_KINDS:
+        return None
+    initiative = wording(quote["text"]) in _INITIATIVE
+    with closing(_connect_readonly(gateway.db_path)) as conn:
+        conn.execute("BEGIN")
+        exchange = _exchange(conn, gateway, quote["expand"], {})
+    if exchange is None:
+        return [] if initiative else None
+    reply, following = exchange
+    anchor = next(i for i, (r, _) in enumerate(reply) if r["record_id"] == quote["expand"]["record_id"])
+    if initiative and reply[anchor][1] not in _INITIATIVE:
+        return []  # The excerpt may have cut the speaker's quotation or condition.
+    changes = [(r, label) for r, label in reply[anchor+1:]
+               if label == "dispute_or_revision" and (initiative or starts_correction(r["content"]))]
+    if following:
+        replaced = any(reply_replaces_preview(quote["text"], r["content"]) for r, _ in following)
+        disputed = any(label == "dispute_or_revision" for _, label in following)
+        if replaced or (disputed and (
+                (following[0][1] in _REPLIES and (initiative or len(following) == 2))
+                or quote["expand"]["record_id"] in _referenced_in(reply + following))):
+            changes.extend(following)
+    if not changes:
+        return None
+    if len(changes) > 2:
+        return []
+    return [dict(role=r["role"], expand=dict(record_id=r["record_id"],
+                                             expected_content_sha256=r["expected_content_sha256"]))
+            for r, _ in [reply[anchor], *changes]]
 
 
 def _neighbours(anchor, raw):
@@ -184,6 +284,47 @@ def _point(row, cue, primary):
     return p
 
 
+def _choices(group, primary, *, linked):
+    """Full to compact. Only fold parts reachable by expanding the same turn."""
+    full = [_point(r, cue, primary) for r, cue in group]
+    links = [{k: v for k, v in p.items() if k != "preview"} for p in full]
+    yield full
+    if links != full:
+        yield links
+    if not linked or sum(p["role"] == "assistant" for p in links) < 2:
+        return
+    required = primary | _referenced_in(group)
+    spoken = [p for p in links if p["cue"] != "supporting_part" or p["expand"]["record_id"] in required]
+    if len(spoken) < len(links):
+        yield spoken
+    # The initial prompt and other parts of the assistant reply can be opened
+    # via same_turn. Never trim a response or hide an explicit change of mind.
+    essential = [p for i, p in enumerate(spoken)
+                 if p["expand"]["record_id"] in required or p["cue"] in _INITIATIVE | _REPLIES
+                 or (i and p["role"] == "user")]
+    if len(essential) < len(spoken) and any(p["role"] == "assistant" for p in essential):
+        yield essential
+
+
+def _pack(trace, packet, options):
+    """Reserve whole exchanges first, then spend the spare bytes in ranking order."""
+    groups = [variants[-1] for variants in options]
+
+    def fits():
+        result = dict(trace, groups=groups)
+        return json_bytes(result) <= MAX_TRACE_BYTES and (
+            packet.get("detail") != "brief" or _fits_brief({**packet, "speaker_trace": result}))
+
+    if not fits():
+        return None
+    for i, variants in enumerate(options):
+        for candidate in variants:
+            groups[i] = candidate
+            if fits():
+                break
+    return groups
+
+
 def add_speaker_trace(packet, raw, query, gateway):
     """Use only already visible records. Keep the normal hits, ranking and corrections intact."""
     primary = {m["record_id"] for m in packet.get("memories", ())}
@@ -203,9 +344,9 @@ def add_speaker_trace(packet, raw, query, gateway):
     if not candidates:
         return
     trace = dict(attribution_confirmed=False, exhaustive=False,
-                 notice="role 只标发言人。组内按原文顺序，邻近未必有关。核对引用、提议、赞同、决定、执行和改口。转述、点头和折叠片段不能单独证明归属。",
+                 notice="role 只标发言人。组内按原文顺序，邻近未必有关。展开看同轮、引用、提议、同意、决定、执行和改口。转述、同意和折叠片段不能单独证明归属。",
                  groups=[])
-    seen = set()
+    seen, options = set(), []
     try:
         with closing(_connect_readonly(gateway.db_path)) as conn:
             conn.execute("BEGIN")
@@ -214,13 +355,18 @@ def add_speaker_trace(packet, raw, query, gateway):
             for row, cue in sorted(candidates, key=lambda pair: pair[1] not in _INITIATIVE):
                 if row["record_id"] in seen:
                     continue
-                group = _group(conn, gateway.agent_id, row, cue, raw, asked, seen)
-                points = [_point(r, label, primary) for r, label in group]
-                trace["groups"].append(points)
-                if json_bytes(trace) > MAX_TRACE_BYTES or (
-                        packet.get("detail") == "brief" and not _fits_brief({**packet, "speaker_trace": trace})):
-                    trace["groups"].pop()
+                group = _split_group(conn, gateway, row, cue, raw, asked)
+                linked = group is not None and len(group) > 1
+                if group is None:
+                    group = _group(conn, gateway.agent_id, row, cue, raw, asked, seen)
+                if any(r["record_id"] in seen for r, _ in group):
                     continue
+                versions = list(_choices(group, primary, linked=linked))
+                groups = _pack(trace, packet, [*options, versions])
+                if not groups:
+                    continue
+                options.append(versions)
+                trace["groups"] = groups
                 seen.update(r["record_id"] for r, _ in group)
                 if len(trace["groups"]) == MAX_GROUPS:
                     break

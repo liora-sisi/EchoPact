@@ -63,6 +63,92 @@ def test_original_reopens_and_keeps_author_and_offsets(stack):
     assert not send(stack, "就那个呀", 4)["quotes"]
 
 
+@pytest.mark.parametrize("mode", ["local", "review", "host"])
+def test_do_not_carry_a_proposal_after_assent_was_withdrawn(tmp_path, mode):
+    from test_speaker_trace import exchange, gateway
+    rows = exchange()
+    g = gateway(tmp_path, rows)
+    delivery = DeliveryScope.bind(g, room="A", branch="one",
+                                  sources=[(rows[0]["source_kind"], "A", "main")]) if mode == "host" else None
+    reviewer = (lambda _: pytest.fail("must not forward a revoked proposal")) if mode == "review" else None
+    chat = EverydayRecall(g, search=Search(g, rows[3]["record_id"]), reviewer=reviewer, delivery=delivery)
+    host = ActiveDialogue(chat, rehearsal=delivery is None)
+    result = host.prepare("我又想起海风画册的封面换成浅蓝色了。", room="A", branch="one", turn=1)
+    assert not result["quotes"] and "receipt" not in result
+    assert result["audit"]["reason_for_hold"] == "reply_needs_review"
+    assert all(row["content"] not in str(result) for row in rows)
+    assert not host.prepare("就那个呀", room="A", branch="one", turn=2)["quotes"]
+    if mode == "local":
+        cards = result["reading_candidates"]
+        assert [g.expand(p["expand"])["content"] for p in cards] == [
+            rows[i]["content"] for i in (3, 7, 8)]
+    else:
+        assert "reading_candidates" not in result
+
+
+@pytest.mark.parametrize("closing,offer", [
+    (None, True),
+    ("她说‘我收回那句话’。", True),
+    ("我收回刚才那句“好呀”，这版先别做。", False),
+])
+def test_completed_reply_distinguishes_own_withdrawal_from_someone_elses_words(tmp_path, closing, offer):
+    from test_speaker_trace import exchange, gateway
+    rows = exchange()
+    if closing:
+        rows[8]["content"] = closing
+    else:
+        rows.pop()
+    g = gateway(tmp_path, rows)
+    reader = EverydayRecall(g, search=Search(g, rows[3]["record_id"]))
+    result = send(reader, "我又想起海风画册的封面换成浅蓝色了。")
+    assert bool(result["quotes"]) is offer
+    assert bool(send(reader, "就那个呀", 2)["quotes"]) is offer
+
+
+@pytest.mark.parametrize("what,offer", [("海风画册的封面换成浅蓝色", False), ("另外的书换成白色", True)])
+def test_cited_withdrawal_can_reach_a_non_proposal_in_a_split_answer(tmp_path, what, offer):
+    from test_speaker_trace import exchange, gateway
+    rows = exchange()[:8]
+    rows[3]["content"] = "这次海风画册的封面换成浅蓝色。"
+    rows[7]["content"] = f"我撤回对“{what}”的同意。"
+    g = gateway(tmp_path, rows)
+    reader = EverydayRecall(g, search=Search(g, rows[3]["record_id"]))
+    result = send(reader, "我又想起海风画册的封面换成浅蓝色了。")
+    assert bool(result["quotes"]) is offer
+    if not offer:
+        assert result["audit"]["reason_for_hold"] == "reply_needs_review"
+        assert [p["expand"]["record_id"] for p in result["reading_candidates"]] == [
+            rows[3]["record_id"], rows[7]["record_id"]]
+
+
+@pytest.mark.parametrize("route", ["joint", "reviewed", "continued"])
+@pytest.mark.parametrize("old_word,held", [("浅蓝色", True), ("柠檬黄", False)])
+def test_replacement_must_match_the_actual_words_across_a_split_reply(tmp_path, monkeypatch, route, old_word, held):
+    from test_speaker_trace import exchange, gateway
+    rows = exchange()[:-1]
+    rows[3]["content"] = "之前海风画册的封面换成浅蓝色了。"
+    rows[7]["content"] = f"哈哈，不是{old_word}，是深绿色。"
+    g = gateway(tmp_path, rows)
+    reader = EverydayRecall(g, search=Search(g, rows[3]["record_id"]))
+    prompt = "我又想起海风画册的封面换成浅蓝色了。"
+    if route == "reviewed":
+        notice = dict(reason="reviewed_mention", originals=[dict(role="assistant", expand=reader.search.points[0])])
+        monkeypatch.setattr(reader.chat, "listen", lambda *a, **k: notice)
+    if route == "continued":
+        # A prior offer cannot authorize an unchecked re-use.
+        with monkeypatch.context() as patch:
+            patch.setattr(reader, "_check_replies", lambda x: x)
+            assert send(reader, prompt)["quotes"]
+        result = send(reader, "就那个呀", 2)
+    else:
+        result = send(reader, prompt)
+    assert bool(result["quotes"]) is not held
+    if held:
+        assert result["audit"]["reason_for_hold"] == "reply_needs_review"
+        assert [p["expand"]["record_id"] for p in result["reading_candidates"]] == [
+            rows[3]["record_id"], rows[7]["record_id"]]
+
+
 @pytest.mark.parametrize("kw", [dict(room="other"), dict(branch="other"), dict(turn=4)])
 def test_carry_is_never_cross_room_or_gap(stack, kw):
     assert send(stack)["quotes"]

@@ -20,7 +20,7 @@ from backend.memory.query_caretaker import assess_question, validate_question
 from backend.memory.recent_handoff import DEMONSTRATIVE, NO_LOOKUP, FORGOT, LOOK_BACK
 from backend.memory.dialogue_reference import is_aside, reference
 from backend.memory.semantic_passages import LOCAL_VECTOR_MIB, PassageSearch, can_locate, comparison_terms
-from . import brief_dialogue as dialogue, semantic_notice, topic_notice
+from . import brief_dialogue as dialogue, semantic_notice, speaker_trace, topic_notice
 from .story_trail import add_story_trail, adjacent_correction, story_topic
 from .delivery import DeliveryScope
 from .recall_packets import _fits_brief
@@ -709,6 +709,25 @@ class EverydayRecall:
                 held["reading_candidates"] = links
         return held
 
+    def _check_replies(self, result):
+        """An unpaired withdrawal cannot enter a review, receipt, or later reference."""
+        for quote in result["quotes"]:
+            disputed = speaker_trace.disputed_reply(self.gateway, quote)
+            if disputed is None:
+                continue
+            # A complete reviewed change may already include all the replies.
+            present = {q["expand"]["record_id"] for q in result["quotes"] if not q["excerpt"]}
+            if disputed and all(p["expand"]["record_id"] in present for p in disputed[1:]):
+                continue
+            self.clear()
+            held = _result("open_originals", reason_for_hold="reply_needs_review", **result["audit"])
+            if disputed and self.delivery is None and self.reviewer is None:
+                links = [_link(p, quote["source"], "check_reply") for p in disputed]
+                if _fits_brief({**held, "reading_candidates": links}):
+                    held["reading_candidates"] = links
+            return held
+        return result
+
     def ask(self, text, *, room, branch, turn, limit=5):
         """Deliberate search. Keep the independent brief intact, add at most two original leads."""
         # A restricted host must not bypass its source list by requesting the raw manual brief.
@@ -758,6 +777,8 @@ class EverydayRecall:
                 if not any(set(a).isdisjoint(b) for a in matches for b in matches):
                     continue
                 follow = _followup(self.gateway, quote)
+                if self.reviewer is not None and speaker_trace.disputed_reply(self.gateway, quote) is not None:
+                    continue
                 if follow:
                     if self.reviewer is not None:
                         continue  # A reviewer sees excerpts only, never their attached pointers.
@@ -816,7 +837,7 @@ class EverydayRecall:
         reading = notice if notice and notice.get("use") == "manual_reading_only" else None
         if notice and not reading:
             try:
-                result = _reviewed(self.gateway, notice)
+                result = self._check_replies(_reviewed(self.gateway, notice))
                 if not result["quotes"]:
                     self.chat.clear()
                     return result
@@ -843,7 +864,7 @@ class EverydayRecall:
             if not last or not follow.resume:
                 return _result("quiet")
             try:
-                return _result("resume_original", [_read(self.gateway, last[2])])
+                return self._check_replies(_result("resume_original", [_read(self.gateway, last[2])]))
             except _ERRORS:
                 return _result("open_originals")
         revisit = None
@@ -871,7 +892,7 @@ class EverydayRecall:
         if _mentions_title(index, signals):
             return self._reading_only(text, _result("quiet", reason_for_hold="reviewed_overlap"))
         try:
-            outcome = self._find(text, signals, index, revisit=revisit)
+            outcome = self._check_replies(self._find(text, signals, index, revisit=revisit))
         except _ERRORS:
             return _result("open_originals", reason_for_hold="unavailable")
         if outcome["quotes"]:

@@ -23,7 +23,7 @@ def _at(view, scope, position):
                 expected_content_sha256=row["content_sha256"], recorded_at=row["created_at"])
 
 
-def _exchange(view, scope, position, key, *, limit=None):
+def _exchange(view, scope, position, key, *, limit=None, minimum=3):
     # Stop at boundaries, never jump over an inaccessible or missing position.
     if type(position) is not int:
         return None
@@ -50,7 +50,7 @@ def _exchange(view, scope, position, key, *, limit=None):
             end = start + len(rows) - 1
             # The export can split a reply into two final_answer rows even
             # when no process text was emitted. Count parts, not phase names.
-            if len(rows) >= 3 and body and end >= position and ends_turn(view.conn, view.gateway.agent_id, scope, end):
+            if len(rows) >= minimum and body and end >= position and ends_turn(view.conn, view.gateway.agent_id, scope, end):
                 if rows[-1]["phase"] != "final_answer":
                     rows[-1]["ending"] = "ends_in_process_no_confirmed_conclusion"
                 return rows
@@ -83,7 +83,49 @@ def _same_exchange(view, scope, start, rows):
     return found[-1][0] > end and ends_turn(view.conn, view.gateway.agent_id, scope, end)
 
 
-def _read(view, point, branch, *, limit=None):
+def _responses(view, room, source, places, distance):
+    """Only consecutive user replies common to every path of the anchor."""
+    common = None
+    for bid, pos in places:
+        scope = bid, room, source
+        start = pos + distance
+        found = view.conn.execute(
+            "SELECT b.position,r.role " + BRANCH_ROWS + " AND b.position>=? ORDER BY b.position LIMIT 3",
+            (*scope, start)).fetchall()
+        responses = []
+        for i, (position, role) in enumerate(found):
+            if position != start + i or (i + 1 < len(found) and found[i+1][0] == position):
+                return None
+            if role != "user":
+                break
+            # A longer run might retract a previously visible 'yes'. Do not
+            # cut it at a convenient point or choose a fork by display order.
+            if i == 2:
+                return None
+            row = _at(view, scope, position)
+            if not row or row["phase"] not in (None, "final_answer"):
+                return None
+            responses.append(row)
+        if common is not None and responses != common:
+            return None
+        common = responses
+    return common
+
+
+def _preceding(view, scope, pos):
+    """A response can be the first or second user message after an answer."""
+    for step in (1, 2):
+        if pos < step:
+            break
+        row = _at(view, scope, pos - step)
+        if not row or row["role"] not in ("assistant", "user"):
+            break
+        if row["role"] == "assistant":
+            return row["id"], step
+    return None
+
+
+def _read(view, point, branch, *, limit=None, responses=False, from_response=False):
     anchor = view.conn.execute("SELECT id,source_kind,conversation_id,content_sha256 FROM records_v1 "
                                "WHERE record_id=?", (point["record_id"],)).fetchone()
     if (not anchor or anchor["source_kind"] not in parts.SOURCE_KINDS
@@ -97,17 +139,36 @@ def _read(view, point, branch, *, limit=None):
         return None
     room, source = anchor["conversation_id"], anchor["source_kind"]
     bid, pos = places[0]
-    rows = _exchange(view, (bid, room, source), pos, anchor["id"], limit=limit)
+    if type(pos) is not int:
+        return None
+    scope = bid, room, source
+    if from_response:
+        preceding = _preceding(view, scope, pos)
+        if not preceding:
+            return None
+        key, step = preceding
+    else:
+        key, step = anchor["id"], 0
+    rows = _exchange(view, scope, pos - step, key,
+                     limit=limit, minimum=2 if responses else 3)
     if not rows:
         return None
-    offset = next(i for i, row in enumerate(rows) if row["id"] == anchor["id"])
+    offset = next(i for i, row in enumerate(rows) if row["id"] == key) + step
     for bid, pos in places[1:]:
         if type(pos) is not int or not _same_exchange(view, (bid, room, source), pos - offset, rows):
             return None
+    if responses:
+        following = _responses(view, room, source, places, len(rows) - offset)
+        if following is None:
+            return None
+        rows.extend(following)
+        if offset >= len(rows) or rows[offset]["id"] != anchor["id"]:
+            return None
     for row in rows:
-        found = view.conn.execute("SELECT content FROM records_v1 WHERE id=? AND (? IS NULL OR length(content)<=?)",
+        found = view.conn.execute("SELECT content,conflict_group_id FROM records_v1 "
+                                  "WHERE id=? AND (? IS NULL OR length(content)<=?)",
                                   (row.pop("id"), limit, 32000)).fetchone()
-        if not found:
+        if not found or (responses and found[1]):
             return None
         text = found[0]
         if (hashlib.sha256(text.encode()).hexdigest() != row["expected_content_sha256"]
@@ -120,6 +181,12 @@ def _read(view, point, branch, *, limit=None):
         if last and last["phase"] == "final_answer":
             rows[-1].pop("ending")
     return rows
+
+
+def with_responses(conn, gateway, point, *, from_response=False):
+    """Private attribution check. Never append the next prompt to normal expansion."""
+    return _read(SimpleNamespace(conn=conn, gateway=gateway), point, None,
+                 limit=12, responses=True, from_response=from_response)
 
 
 def related_parts(conn, gateway, point):

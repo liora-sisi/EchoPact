@@ -325,17 +325,29 @@ full result can point to both. Use each point's `expand` with `expand_record`.
   `exhaustive=false`. Absence says nothing about what happened. The Chinese
   wording checks can miss, or misread, indirect speech and mixed messages.
   There is no new model call, claim, memory write or automatic delivery.
-- Only the existing visible hits and their local context are considered.
-  A group can include one record before a hit and two after it. Adjacent
-  positions must agree across the hit's branches, in one source and room,
-  under the same access, date and as-of limits. A display timer is checked
-  for continuity but contributes no speech. Supporting text is never labelled
-  as a decision. Short, recognizable replies outside the hit list may appear
-  in full (at most 96 characters). Other neighbours use pointers.
+- For a quoted wording search, a speaker marker inside the quotation
+  belongs to the historical text. Only an unambiguous marker outside it
+  can narrow the original speaker. When the supplied quotation is already
+  required for a match, a secondary quotation in a hit cannot displace it.
+- Each group starts from a visible hit. For official ChatGPT and Codex
+  records Echo can check a whole exchange of up to 12 positions, including
+  the prompt and split reply, and up to two consecutive user responses.
+  When checking attribution from an assent or correction, follow the
+  preceding answer too. An ambiguous fork, gap or longer run of responses
+  cannot establish that a short “yes” stood. Simple exchanges and other
+  formats use local context of up to one record before and two after.
+- All linked positions must agree across the hit's branches, in one source
+  and room, under the same access, date and as-of limits. A display timer
+  is checked for continuity but contributes no speech. Supporting text
+  carries no decision label. Short, recognizable replies outside the hit
+  list may appear in full (at most 96 characters). Other neighbours use
+  pointers. A normal `same_turn` expansion still ends at the reply.
 - The trace takes up to three groups and 2,000 UTF-8 bytes. It cannot replace
   normal hits, corrections, story pointers or local reading candidates. If a
-  group will not fit, omit it whole. Follow the original links or check the
-  full audit view when evidence is incomplete.
+  group is tight, reserve space for responses and corrections before
+  optional previews. Open `same_turn` for the other parts of a split answer.
+  Omit a group if even the linked version cannot fit. Check the full audit
+  view when evidence is incomplete.
 
 ### Bounded discovery and exact expansion (2026-11-13)
 
