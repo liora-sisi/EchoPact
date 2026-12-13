@@ -226,3 +226,137 @@ def test_long_room_uses_pinned_tail_and_declining_lookup_is_quiet(tmp_path):
     assert room.follow("先别查了，今天就去拿行吗？", **params)["action"] == "skip"
     assert [e["quote"] for e in room.follow(ASK, **params)["evidence"]] == [s for _, s in EXAMPLE[:2]]
     assert room.follow(ASK, through=params["through"], as_of="2027-03-12T12:00:00Z")["action"] == "clarify"
+
+
+# Both independently written stories failed on first use. They are regression
+# fixtures now. The questions omit the item and the reason mentions a person.
+MULTI_CLAUSE = [
+    ("我跟琴行约好了，周五去拿修好的小提琴。",
+     "刚接到通知，周五要加班，我跟琴行改约到周六了。",
+     "我今天过去拿合适吗？", "我已经拿回来了。", "我当时为啥改到周六来着？", "修好的小提琴"),
+    ("今天周四，我跟花店约好了，周五去取那盆栀子花。",
+     "我周五得替同事顶班，刚跟花店说了，改到周六去取。",
+     "我今天去取合适吗？", "取回来了。", "我当初为啥改期来着？", "栀子花"),
+    ("跟巷口的木工铺说好了，我周五去取小板凳。",
+     "师傅刚说桐油还没干透，我就跟他改好周六去拿了。",
+     "哎，那我今天去拿行不行呀？", "拿回来啦。", "对了，咱们当时是为啥改的日子来着？", "小板凳"),
+]
+
+
+@pytest.mark.parametrize("start,move,ask,done,why,noun", MULTI_CLAUSE)
+def test_speaker_and_action_clause_are_distinct_from_the_reason(tmp_path, start, move, ask, done, why, noun):
+    story = [(at, text) for (at, _), text in zip(EXAMPLE, (start, move, ask, done, why))]
+    _, friday, _, sunday = replay(tmp_path, story)
+    assert friday["action"] == sunday["action"] == "recall"
+    assert friday["event"] == dict(item=noun, original_day="2026-12-11", day="2026-12-12",
+                                   days_from_today=1, status="待取")
+    assert sunday["event"]["status"] == "已办完"
+    assert [(e["quote"], e["kind"], e["when"]) for e in sunday["evidence"]] == [
+        (start, "计划", "周五"), (move, "更正", "周六"), (done, "完成", None)]
+
+
+@pytest.mark.parametrize("lead", [
+    "今天周三，我跟店铺约好了，周五去取茶杯。",
+    "同事跟店铺约好了，我周五去取茶杯。",
+    "我跟花店约好了，周五去照相馆取照片。",
+    "跟巷口的木工铺说好了，周五去取小板凳。",
+    "我没跟店铺说好，周五去取茶杯。",
+    "我跟店铺约好了，周五去取茶杯吗？",
+])
+def test_unconfirmed_or_inconsistent_introduction_never_sets_a_plan(tmp_path, lead):
+    result = replay(tmp_path, [(EXAMPLE[0][0], lead), EXAMPLE[2]])[-1]
+    assert result["action"] != "recall" and not result["evidence"]
+
+
+@pytest.mark.parametrize("change", [
+    "我周五得替同事顶班，刚跟相机店说了，改到周六去取。",
+    "我周五得加班，刚跟相机店说了，改到周六去取。",
+    "刚接到通知，周五要加班，我跟相机店改约到周六了。",
+    "同事周五得替我顶班，刚跟花店说了，改到周六去取。",
+    "同事替我去取，刚跟花店说了，改到周六去取。",
+    "我替同事取另一份，刚跟花店说了，改到周六去取。",
+    "我周五得帮朋友跑腿，刚跟花店说了，要不改到周六去取？",
+    "我周五得替同事顶班，他就跟我改好周六去拿了。",
+    "师傅刚说桐油还没干透，他就跟我改好周六去拿了。",
+    "我就跟他改好周六去拿了吗？",
+    "我周五替同事顶班，刚跟花店说了，没有改到周六去取。",
+])
+def test_different_venue_or_speaker_must_not_move_the_date(tmp_path, change):
+    result = replay(tmp_path, [(EXAMPLE[0][0], "我周五去花店取百合。"), (EXAMPLE[1][0], change), EXAMPLE[2]])[-1]
+    assert result["action"] == "clarify"
+    assert not result["event"] or result["event"]["day"] == "2026-12-11"
+
+
+def test_date_suggested_in_a_question_does_not_become_a_fact(tmp_path):
+    room, rows = setup_room(tmp_path)
+    scope = dict(through=rows[-1]["record_id"], as_of=EXAMPLE[-1][0])
+    for word in ("周五", "下周六", "明天"):
+        result = room.follow(f"我当时为啥改到{word}来着？", **scope)
+        assert result["action"] == "clarify" and not result["evidence"]
+    assert room.follow("我当时为啥改到周六来着？", **scope)["action"] == "recall"
+
+
+LITERAL = (
+    "明天周五，下了班我去裁缝铺取那件外套。",
+    "师傅刚打电话说拉链得周五晚上才到，我跟他约好了改到周六去拿。",
+    "刚拿回来啦。",
+)
+
+
+def test_literal_route_is_opt_in_read_only_and_without_inferred_state(tmp_path):
+    lines = [(EXAMPLE[i][0], line) for i, line in zip((0, 1, 3), LITERAL)]
+    room, rows = setup_room(tmp_path, lines)
+    scope = dict(through=rows[-1]["record_id"], as_of=EXAMPLE[-1][0])
+    for value in (False, "true", 1):
+        assert not room.follow(WHY, **scope, allow_quotes=value)["evidence"]
+    result = room.follow(WHY, **scope, allow_quotes=True)
+    assert result["action"] == "quotes" and result["event"] is None
+    assert [(e["record_id"], e["kind"], e["when"], e["quote"]) for e in result["evidence"]] == [
+        (r["record_id"], "原话", None, q) for r, q in zip(rows, LITERAL)]
+    assert result == room.follow(WHY, **scope, allow_quotes=True)
+    for line in ("怎么改到周日了？", "别查了，为什么改期？", "今天天气如何？", "今天去拿货吗？", "她今天去取吗？"):
+        assert not room.follow(line, **scope, allow_quotes=True)["evidence"]
+    assert not room.follow(WHY, through=scope["through"], as_of="2026-12-14T00:01:00+08:00",
+                           allow_quotes=True)["evidence"]
+    with pytest.raises(ValueError, match="时间"):
+        room.follow(WHY, through=scope["through"], as_of=EXAMPLE[2][0], allow_quotes=True)
+    handle = room.leave(scope["through"])
+    other = PickupContinuity(room.db_path, OWNER, SOURCE, "new", BRANCH, handle)
+    assert not other.follow(WHY, through=None, as_of=scope["as_of"], allow_quotes=True)["evidence"]
+
+
+@pytest.mark.parametrize("index,value", [
+    (0, "我姐周五下午去裁缝铺取外套。"),
+    (0, "我让妈妈周五下午去裁缝铺取外套。"),
+    (0, "明天周六，下了班我去裁缝铺取那件外套。"),
+    (0, "听说我周五下午去裁缝铺取外套。"),
+    (1, "拉链还没到，她改到周六去拿。"),
+    (1, "周五公司聚餐，我改到周六。"),
+    (1, "提货码在手机上，我改到周六去取。"),
+    (1, "约的时间我没改到周六去取。"),
+    (1, "我改到周六去取，不过还没定。"),
+    (1, "我改到周六去取。" + "字" * 160),
+    (2, "我姐刚拿回来啦。"),
+    (2, "刚拿回来啦，拿错了。"),
+    (2, "刚拿回来啦，不是外套。"),
+    (3, "我说错了，其实没取。"),
+    (3, "我再去取本书。"),
+    (3, "算了，不去了。"),
+    (3, "作废了。"),
+])
+def test_literal_recovery_does_not_bypass_attribution_or_corrections(tmp_path, index, value):
+    texts = [*LITERAL, "天晴了。"]
+    texts[index] = value
+    room, rows = setup_room(tmp_path, [(EXAMPLE[i][0], text) for i, text in zip((0, 1, 3, 4), texts)])
+    result = room.follow(WHY, through=rows[-1]["record_id"], as_of=EXAMPLE[-1][0], allow_quotes=True)
+    assert not result["evidence"] and result["event"] is None
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_uncertain_pickup_and_recognized_errand_are_ambiguous_in_either_order(tmp_path, reverse):
+    plans = [LITERAL[0], "我周五去书店拿课本。"]
+    if reverse:
+        plans.reverse()
+    room, rows = setup_room(tmp_path, [(at, text) for (at, _), text in zip(EXAMPLE, plans)])
+    result = room.follow(ASK, through=rows[-1]["record_id"], as_of=EXAMPLE[2][0], allow_quotes=True)
+    assert result["action"] == "clarify" and not result["evidence"]
